@@ -27,6 +27,22 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   NOK_CACHE_DIR: /home/runner/.cache/nokos
+  # Gives the workspace back to the runner user if a container left files owned
+  # by another UID (e.g. root). The runner has no sudo, but it is in the docker
+  # group, so chown runs in a pinned busybox container. Used before checkout
+  # (recovers a workspace broken by an earlier run) and at the end of every job.
+  # `cargo xtask builder run` already runs as the host UID; this is a safety net.
+  RESTORE_OWNERSHIP: |
+    ws="$GITHUB_WORKSPACE"
+    [ -d "$ws" ] || exit 0
+    if [ -n "$(find "$ws" ! -user "$(id -u)" -print -quit 2>/dev/null)" ]; then
+      echo "restoring ownership of $ws to $(id -un)"
+      docker run --rm -v "$ws:/w" \
+        busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec \
+        chown -R "$(id -u):$(id -g)" /w
+    else
+      echo "workspace ownership OK"
+    fi
 
 jobs:
   builder-image:
@@ -35,6 +51,8 @@ jobs:
     runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 60
     steps:
+      - name: Restore workspace ownership (before checkout)
+        run: bash -c "$RESTORE_OWNERSHIP"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -52,6 +70,9 @@ jobs:
       - name: Prune dangling images
         if: always()
         run: docker image prune -f
+      - name: Restore workspace ownership
+        if: always()
+        run: bash -c "$RESTORE_OWNERSHIP"
 
   vm-boot:
     name: VM boot test
@@ -59,6 +80,8 @@ jobs:
     runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 20
     steps:
+      - name: Restore workspace ownership (before checkout)
+        run: bash -c "$RESTORE_OWNERSHIP"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -75,6 +98,9 @@ jobs:
           name: vm-boot-console
           path: target/xtask/test-vm/console.log
           if-no-files-found: ignore
+      - name: Restore workspace ownership
+        if: always()
+        run: bash -c "$RESTORE_OWNERSHIP"
 
   cluster:
     name: test cluster (WBS 0.7)
@@ -85,6 +111,8 @@ jobs:
     runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 60
     steps:
+      - name: Restore workspace ownership (before checkout)
+        run: bash -c "$RESTORE_OWNERSHIP"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -106,3 +134,6 @@ jobs:
       - name: Cluster down
         if: always()
         run: cargo xtask cluster down
+      - name: Restore workspace ownership
+        if: always()
+        run: bash -c "$RESTORE_OWNERSHIP"

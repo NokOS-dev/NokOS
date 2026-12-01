@@ -40,7 +40,16 @@ cargo xtask builder run cargo deny check all
 cargo xtask builder run bash                      # 대화형 쉘
 ```
 
-빌더 안의 빌드 산출물은 호스트와 섞이지 않도록 `target/builder/`에 생깁니다.
+빌더 컨테이너는 **호스트 사용자의 UID/GID로 실행**됩니다(`--user $(id -u):$(id -g)`). 그래서 작업 폴더에 생기는 파일이 root 소유가 되지 않습니다. root 소유 파일이 남으면 다음 CI 작업의 checkout이 실패합니다. 이미지 안에는 그 UID의 계정이 없으므로 `HOME`과 `CARGO_HOME`을 작업 폴더 아래로 지정합니다.
+
+| 경로 (컨테이너 안) | 용도 |
+|---|---|
+| `/src/target/builder/` | 빌드 산출물 (`CARGO_TARGET_DIR`), 호스트와 섞이지 않게 분리 |
+| `/src/target/builder/home` | `HOME` |
+| `/src/target/builder/cargo-home` | `CARGO_HOME` (크레이트 캐시, 실행 사이에 유지) |
+| `/src/target/builder/cache` | 커널·VM 이미지 다운로드 캐시 (`NOK_CACHE_DIR`) |
+
+툴체인은 이미지의 `RUSTUP_HOME`, 도구(cargo-nextest, cargo-deny)는 `/usr/local/cargo/bin`에 있습니다. `/dev/kvm`이 있으면 장치와 그 그룹(`--group-add`)을 함께 넘깁니다.
 
 ## 4. VM 실행
 
