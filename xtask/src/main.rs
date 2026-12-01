@@ -147,28 +147,82 @@ fn main() -> Result<()> {
         }
         Cmd::Builder {
             action: BuilderAction::Run { cmd: args },
-        } => {
-            let root = workspace_root();
-            let mut cmd = Command::new("docker");
-            cmd.args(["run", "--rm"]);
-            if std::io::stdin().is_terminal() {
-                cmd.arg("-it");
-            }
-            // Pass /dev/kvm through when the host has it (VM tests in the builder).
-            if vm::kvm_available() {
-                cmd.args(["--device", "/dev/kvm"]);
-            }
-            // Separate target dir so Linux artifacts don't clobber the host's.
-            cmd.arg("-v")
-                .arg(format!("{}:/src", root.display()))
-                .args(["-e", "CARGO_TARGET_DIR=/src/target/builder"])
-                .args(["-e", "NOK_CACHE_DIR=/src/target/builder/cache"])
-                .args(["-w", "/src", BUILDER_IMAGE])
-                .args(args);
-            run(cmd)
-        }
+        } => builder_run(args),
         Cmd::Cluster { action } => cluster::run(action),
     }
+}
+
+/// Host identity and devices used to start the builder container.
+#[derive(Debug)]
+struct BuilderUser {
+    uid: u32,
+    gid: u32,
+    /// Group owning /dev/kvm, when the host has KVM.
+    kvm_gid: Option<u32>,
+}
+
+/// Runs `args` in the builder as the invoking host user, so files written to
+/// the bind-mounted workspace stay owned by that user (a root-owned
+/// `target/builder/` breaks the next CI job's checkout).
+fn builder_run(args: Vec<String>) -> Result<()> {
+    let root = workspace_root();
+    let id = |flag: &str| -> Result<u32> {
+        let mut cmd = Command::new("id");
+        cmd.arg(flag);
+        Ok(util::output(cmd)?.trim().parse()?)
+    };
+    let user = BuilderUser {
+        uid: id("-u")?,
+        gid: id("-g")?,
+        kvm_gid: vm::kvm_available()
+            .then(|| std::fs::metadata("/dev/kvm").ok())
+            .flatten()
+            .map(|m| std::os::unix::fs::MetadataExt::gid(&m)),
+    };
+    // Create the writable directories on the host first. If Docker or the
+    // container created them, they could end up owned by another user.
+    for dir in ["home", "cargo-home", "cache"] {
+        std::fs::create_dir_all(root.join("target/builder").join(dir))?;
+    }
+    run(builder_run_command(
+        &root,
+        &user,
+        std::io::stdin().is_terminal(),
+        &args,
+    ))
+}
+
+fn builder_run_command(
+    root: &std::path::Path,
+    user: &BuilderUser,
+    tty: bool,
+    args: &[String],
+) -> Command {
+    let mut cmd = Command::new("docker");
+    cmd.args(["run", "--rm"]);
+    if tty {
+        cmd.arg("-it");
+    }
+    cmd.args(["--user", &format!("{}:{}", user.uid, user.gid)]);
+    // Pass /dev/kvm through (VM tests in the builder). The device keeps its
+    // host group, so the container user must join that group to open it.
+    if let Some(gid) = user.kvm_gid {
+        cmd.args(["--device", "/dev/kvm", "--group-add", &gid.to_string()]);
+    }
+    // The host UID usually has no passwd entry in the image, so HOME would be
+    // "/" (not writable). Point HOME and CARGO_HOME into the workspace; the
+    // crate cache then also survives between runs. Toolchains stay in the
+    // image's RUSTUP_HOME and binaries in /usr/local/cargo/bin (on PATH).
+    // A separate target dir keeps Linux artifacts away from the host's.
+    cmd.arg("-v")
+        .arg(format!("{}:/src", root.display()))
+        .args(["-e", "HOME=/src/target/builder/home"])
+        .args(["-e", "CARGO_HOME=/src/target/builder/cargo-home"])
+        .args(["-e", "CARGO_TARGET_DIR=/src/target/builder"])
+        .args(["-e", "NOK_CACHE_DIR=/src/target/builder/cache"])
+        .args(["-w", "/src", BUILDER_IMAGE])
+        .args(args);
+    cmd
 }
 
 pub(crate) fn build(arch: Arch, debug: bool) -> Result<()> {
@@ -199,5 +253,47 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn builder_runs_as_host_user_with_writable_home() {
+        let user = BuilderUser {
+            uid: 1001,
+            gid: 1002,
+            kvm_gid: Some(993),
+        };
+        let line = render(&builder_run_command(
+            std::path::Path::new("/w"),
+            &user,
+            false,
+            &["cargo".into(), "test".into()],
+        ));
+        assert!(line.contains("--user 1001:1002"), "{line}");
+        assert!(line.contains("--device /dev/kvm --group-add 993"), "{line}");
+        assert!(line.contains("-e HOME=/src/target/builder/home"), "{line}");
+        assert!(
+            line.contains("-e CARGO_HOME=/src/target/builder/cargo-home"),
+            "{line}"
+        );
+        assert!(!line.contains("-it"), "{line}");
+        assert!(line.ends_with("nokos-builder:dev cargo test"), "{line}");
+    }
+
+    #[test]
+    fn builder_without_kvm_has_no_device() {
+        let user = BuilderUser {
+            uid: 501,
+            gid: 20,
+            kvm_gid: None,
+        };
+        let line = render(&builder_run_command(
+            std::path::Path::new("/w"),
+            &user,
+            true,
+            &[],
+        ));
+        assert!(line.contains("--user 501:20 "), "{line}");
+        assert!(!line.contains("/dev/kvm"), "{line}");
+        assert!(line.contains("-it"), "{line}");
     }
 }
