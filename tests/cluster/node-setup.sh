@@ -2,6 +2,10 @@
 # Runs once inside each test-cluster VM (cloud-init runcmd). Rendered by `cargo xtask cluster up`.
 set -euxo pipefail
 
+# cloud-init runcmd runs without HOME. `cilium install` (Helm cache) fails with
+# "neither $XDG_CACHE_HOME nor $HOME are defined" when it is missing.
+export HOME=/root
+
 ROLE="@@ROLE@@"
 STATE=/var/lib/nok-cluster
 mkdir -p "${STATE}"
