@@ -1,0 +1,26 @@
+# Rust 빌드 산출물
+/target/
+**/target/
+**/*.rs.bk
+
+# 디스크/부트 이미지
+*.img
+*.qcow2
+*.iso
+
+# 커널 소스 (별도로 받아서 사용, 저장소에 포함하지 않음)
+/linux/
+/linux-*/
+/kernel/src/
+
+# 에디터·OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Claude Code 개인 설정
+.claude/settings.local.json
+
+# 원본 계획서 PDF (docs/plan.md로 변환됨)
+/*.pdf
