@@ -1,0 +1,4 @@
+self-hosted-runner:
+  # Custom label of the nokos-ci runner (docs/ci-runner-security.md).
+  labels:
+    - kvm

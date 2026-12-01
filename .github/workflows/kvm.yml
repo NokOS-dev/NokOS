@@ -1,0 +1,108 @@
+# KVM jobs on the self-hosted runner nokos-ci (labels: self-hosted, linux, x64, kvm).
+#
+# Security (docs/ci-runner-security.md): this workflow must never run code from
+# pull requests. Only manual dispatch and pushes to main trigger it. Do not add
+# pull_request or pull_request_target triggers here.
+name: KVM
+
+on:
+  workflow_dispatch:
+    inputs:
+      cluster:
+        description: "Run the test cluster job (takes ~20 minutes)"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One host with 10 GB RAM: run KVM workflows one at a time and never cancel a
+# running one halfway (the cluster job must reach its cleanup step).
+concurrency:
+  group: kvm-host
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  NOK_CACHE_DIR: /home/runner/.cache/nokos
+
+jobs:
+  builder-image:
+    name: builder image (x86_64)
+    if: github.repository == 'NokOS-dev/NokOS'
+    runs-on: [self-hosted, linux, x64, kvm]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+      - name: Build builder image
+        run: cargo xtask builder image
+      - name: Tests, cargo-deny and musl build inside the builder
+        run: |
+          cargo xtask builder run cargo nextest run --workspace --locked
+          cargo xtask builder run cargo deny check all
+          cargo xtask builder run cargo xtask build
+      - name: Prune dangling images
+        if: always()
+        run: docker image prune -f
+
+  vm-boot:
+    name: VM boot test
+    if: github.repository == 'NokOS-dev/NokOS'
+    runs-on: [self-hosted, linux, x64, kvm]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+      - name: Boot nok-init as PID 1
+        run: cargo xtask test vm --timeout-secs 120
+      - name: Upload console log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vm-boot-console
+          path: target/xtask/test-vm/console.log
+          if-no-files-found: ignore
+
+  cluster:
+    name: test cluster (WBS 0.7)
+    needs: vm-boot
+    if: >-
+      github.repository == 'NokOS-dev/NokOS' &&
+      (github.event_name == 'push' || inputs.cluster)
+    runs-on: [self-hosted, linux, x64, kvm]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+      - name: Clean up leftovers from an interrupted run
+        run: cargo xtask cluster down
+      - name: Cluster up (control plane 3 GB + 1 worker 2 GB)
+        run: cargo xtask cluster up --workers 1 --timeout-min 40
+      - name: Status
+        run: cargo xtask cluster status
+      - name: Smoke test
+        run: cargo xtask cluster smoke
+      - name: Logs on failure
+        if: failure()
+        run: cargo xtask cluster logs --lines 100
+      - name: Cluster down
+        if: always()
+        run: cargo xtask cluster down

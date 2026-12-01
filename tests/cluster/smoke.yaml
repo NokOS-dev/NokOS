@@ -1,0 +1,51 @@
+# Applied by `cargo xtask cluster smoke`: a server on the worker, reached from
+# another Pod through the Service name (cluster DNS + Service routing + CNI).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: nok-smoke
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: server
+  namespace: nok-smoke
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: server }
+  template:
+    metadata:
+      labels: { app: server }
+    spec:
+      containers:
+        - name: agnhost
+          image: registry.k8s.io/e2e-test-images/agnhost:@@AGNHOST_VERSION@@
+          args: ["netexec", "--http-port=8080"]
+          ports: [{ containerPort: 8080 }]
+          readinessProbe:
+            httpGet: { path: /, port: 8080 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: server
+  namespace: nok-smoke
+spec:
+  selector: { app: server }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: client
+  namespace: nok-smoke
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: agnhost
+          image: registry.k8s.io/e2e-test-images/agnhost:@@AGNHOST_VERSION@@
+          args: ["connect", "server.nok-smoke.svc.cluster.local:8080", "--timeout=5s"]

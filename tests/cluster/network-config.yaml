@@ -1,0 +1,13 @@
+version: 2
+ethernets:
+  nat0:
+    match:
+      macaddress: "@@NAT_MAC@@"
+    set-name: nat0
+    dhcp4: true
+  cluster0:
+    match:
+      macaddress: "@@CLUSTER_MAC@@"
+    set-name: cluster0
+    dhcp4: false
+    addresses: ["@@NODE_IP@@/24"]
