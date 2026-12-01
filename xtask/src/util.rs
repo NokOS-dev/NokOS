@@ -132,3 +132,115 @@ pub fn which(bin: &str) -> bool {
         .map(|paths| std::env::split_paths(&paths).any(|p| p.join(bin).is_file()))
         .unwrap_or(false)
 }
+
+/// Fails with a helpful message unless `/dev/kvm` is usable.
+pub fn require_kvm(what: &str) -> Result<()> {
+    if fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_err()
+    {
+        bail!(
+            "{what} needs KVM (/dev/kvm is missing or not accessible). \
+             Run it on the self-hosted runner via .github/workflows/kvm.yml"
+        );
+    }
+    Ok(())
+}
+
+/// Standard base64 (RFC 4648) with padding.
+pub fn base64(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(TABLE[((n >> (18 - 6 * i)) & 0x3f) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Random lowercase alphanumeric string from the OS RNG.
+pub fn random_alnum(len: usize) -> Result<String> {
+    const CHARS: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut bytes = vec![0u8; len * 2];
+    std::io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut bytes)?;
+    // 36 does not divide 256; reject values >= 252 to avoid modulo bias.
+    let s: String = bytes
+        .iter()
+        .filter(|&&b| b < 252)
+        .take(len)
+        .map(|&b| char::from(CHARS[usize::from(b) % CHARS.len()]))
+        .collect();
+    if s.len() < len {
+        bail!("not enough random bytes");
+    }
+    Ok(s)
+}
+
+/// Replaces `@@KEY@@` placeholders and fails if any remain.
+pub fn render_template(template: &str, vars: &[(&str, &str)]) -> Result<String> {
+    let mut out = template.to_owned();
+    for (key, value) in vars {
+        out = out.replace(&format!("@@{key}@@"), value);
+    }
+    if let Some(pos) = out.find("@@") {
+        let rest = &out[pos..];
+        let end = rest
+            .get(2..)
+            .and_then(|r| r.find("@@"))
+            .map_or(rest.len(), |e| e + 4);
+        bail!("unreplaced placeholder {}", &rest[..end.min(rest.len())]);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        let cases = [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(base64(input.as_bytes()), expected, "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn template_replaces_and_rejects_leftovers() {
+        let out = render_template("a=@@A@@ b=@@B@@", &[("A", "1"), ("B", "2")]).unwrap();
+        assert_eq!(out, "a=1 b=2");
+        let err = render_template("x=@@MISSING@@", &[]).unwrap_err();
+        assert!(err.to_string().contains("@@MISSING@@"), "{err}");
+    }
+
+    #[test]
+    fn random_alnum_has_requested_length_and_charset() {
+        let s = random_alnum(16).unwrap();
+        assert_eq!(s.len(), 16);
+        assert!(
+            s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        );
+    }
+}

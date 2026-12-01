@@ -3,6 +3,7 @@
 //! Every build step is reachable from here so CI and developers run the same
 //! commands (docs/plan.md §8).
 
+mod cluster;
 mod test_vm;
 mod util;
 mod vm;
@@ -70,10 +71,10 @@ enum Cmd {
         #[command(subcommand)]
         action: BuilderAction,
     },
-    /// Test cluster (control plane VM + workers). Not implemented yet (WBS 0.7).
+    /// Local Kubernetes test cluster on QEMU/KVM (control plane + workers).
     Cluster {
-        #[arg(value_parser = ["up", "down", "status"])]
-        action: String,
+        #[command(subcommand)]
+        action: cluster::ClusterCmd,
     },
 }
 
@@ -166,9 +167,7 @@ fn main() -> Result<()> {
                 .args(args);
             run(cmd)
         }
-        Cmd::Cluster { action } => {
-            anyhow::bail!("`cargo xtask cluster {action}` is not implemented yet (WBS 0.7)")
-        }
+        Cmd::Cluster { action } => cluster::run(action),
     }
 }
 

@@ -1,0 +1,29 @@
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+bootstrapTokens:
+  - token: "@@TOKEN@@"
+    ttl: "24h0m0s"
+localAPIEndpoint:
+  advertiseAddress: "@@NODE_IP@@"
+  bindPort: 6443
+nodeRegistration:
+  name: "@@NAME@@"
+  criSocket: unix:///run/containerd/containerd.sock
+  kubeletExtraArgs:
+    - name: node-ip
+      value: "@@NODE_IP@@"
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: "v@@K8S_VERSION@@"
+controlPlaneEndpoint: "@@CP_IP@@:6443"
+apiServer:
+  # 127.0.0.1 lets the host reach the API through QEMU port forwarding.
+  certSANs: ["127.0.0.1", "@@CP_IP@@"]
+networking:
+  podSubnet: 10.244.0.0/16
+  serviceSubnet: 10.96.0.0/12
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
