@@ -3,12 +3,20 @@
 //! Every build step is reachable from here so CI and developers run the same
 //! commands (docs/plan.md §8).
 
-use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod test_vm;
+mod util;
+mod vm;
 
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use std::io::IsTerminal;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+
+use crate::util::{env_or, render, run, target_dir, workspace_root};
+use crate::vm::{Arch, DirectBoot};
 
 /// Binaries that end up in the OS image.
 const IMAGE_BINARIES: &[&str] = &["nok-init", "nokd", "nokctl"];
@@ -52,15 +60,32 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Run VM-level tests.
+    Test {
+        #[command(subcommand)]
+        what: TestCmd,
+    },
     /// Manage the pinned builder container.
     Builder {
         #[command(subcommand)]
         action: BuilderAction,
     },
-    /// Test cluster (control plane VM + NokOS workers). Not implemented yet.
+    /// Test cluster (control plane VM + workers). Not implemented yet (WBS 0.7).
     Cluster {
         #[arg(value_parser = ["up", "down", "status"])]
         action: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TestCmd {
+    /// Boot nok-init as PID 1 under a pinned Ubuntu kernel and check the console.
+    Vm {
+        /// Use this kernel instead of the pinned Ubuntu kernel.
+        #[arg(long)]
+        kernel: Option<PathBuf>,
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
     },
 }
 
@@ -75,21 +100,6 @@ enum BuilderAction {
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Arch {
-    X86_64,
-    Aarch64,
-}
-
-impl Arch {
-    fn musl_target(self) -> &'static str {
-        match self {
-            Arch::X86_64 => "x86_64-unknown-linux-musl",
-            Arch::Aarch64 => "aarch64-unknown-linux-musl",
-        }
-    }
-}
-
 fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Build { arch, debug } => build(arch, debug),
@@ -102,14 +112,15 @@ fn main() -> Result<()> {
             memory_mb,
             dry_run,
         } => {
-            let cmd = qemu_command(
+            let cmd = vm::direct_boot_command(&DirectBoot {
                 arch,
-                &kernel,
-                initrd.as_deref(),
-                disk.as_deref(),
-                &append,
+                kernel: &kernel,
+                initrd: initrd.as_deref(),
+                disk: disk.as_deref(),
+                append: &append,
                 memory_mb,
-            );
+                serial_log: None,
+            });
             if dry_run {
                 println!("{}", render(&cmd));
                 Ok(())
@@ -117,6 +128,12 @@ fn main() -> Result<()> {
                 run(cmd)
             }
         }
+        Cmd::Test {
+            what: TestCmd::Vm {
+                kernel,
+                timeout_secs,
+            },
+        } => test_vm::run(kernel, Duration::from_secs(timeout_secs)),
         Cmd::Builder {
             action: BuilderAction::Image,
         } => {
@@ -136,22 +153,26 @@ fn main() -> Result<()> {
             if std::io::stdin().is_terminal() {
                 cmd.arg("-it");
             }
+            // Pass /dev/kvm through when the host has it (VM tests in the builder).
+            if vm::kvm_available() {
+                cmd.args(["--device", "/dev/kvm"]);
+            }
             // Separate target dir so Linux artifacts don't clobber the host's.
             cmd.arg("-v")
                 .arg(format!("{}:/src", root.display()))
                 .args(["-e", "CARGO_TARGET_DIR=/src/target/builder"])
+                .args(["-e", "NOK_CACHE_DIR=/src/target/builder/cache"])
                 .args(["-w", "/src", BUILDER_IMAGE])
                 .args(args);
             run(cmd)
         }
-        Cmd::Cluster { action } => bail!(
-            "`cargo xtask cluster {action}` is not implemented yet (WBS 0.7). \
-             It needs a Linux host with KVM; see docs/development.md"
-        ),
+        Cmd::Cluster { action } => {
+            anyhow::bail!("`cargo xtask cluster {action}` is not implemented yet (WBS 0.7)")
+        }
     }
 }
 
-fn build(arch: Arch, debug: bool) -> Result<()> {
+pub(crate) fn build(arch: Arch, debug: bool) -> Result<()> {
     let target = arch.musl_target();
     let mut cmd = Command::new(env_or("CARGO", "cargo"));
     cmd.current_dir(workspace_root())
@@ -164,92 +185,11 @@ fn build(arch: Arch, debug: bool) -> Result<()> {
     }
     run(cmd)?;
     let profile = if debug { "debug" } else { "release" };
-    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| workspace_root().join("target"));
-    let out = target_dir.join(target).join(profile);
+    let out = target_dir().join(target).join(profile);
     for bin in IMAGE_BINARIES {
         println!("{}", out.join(bin).display());
     }
     Ok(())
-}
-
-fn qemu_command(
-    arch: Arch,
-    kernel: &Path,
-    initrd: Option<&Path>,
-    disk: Option<&Path>,
-    append: &str,
-    memory_mb: u32,
-) -> Command {
-    let kvm = Path::new("/dev/kvm").exists();
-    let (binary, machine, console) = match arch {
-        Arch::X86_64 => ("qemu-system-x86_64", "q35", "ttyS0"),
-        Arch::Aarch64 => ("qemu-system-aarch64", "virt", "ttyAMA0"),
-    };
-    let mut cmd = Command::new(binary);
-    cmd.args([
-        "-machine",
-        machine,
-        "-m",
-        &memory_mb.to_string(),
-        "-smp",
-        "2",
-        "-nographic",
-    ]);
-    if kvm {
-        cmd.args(["-accel", "kvm", "-cpu", "host"]);
-    } else {
-        cmd.args(["-accel", "tcg", "-cpu", "max"]);
-    }
-    cmd.arg("-kernel").arg(kernel);
-    if let Some(initrd) = initrd {
-        cmd.arg("-initrd").arg(initrd);
-    }
-    if let Some(disk) = disk {
-        cmd.arg("-drive")
-            .arg(format!("if=virtio,file={}", disk.display()));
-    }
-    cmd.args([
-        "-netdev",
-        "user,id=n0",
-        "-device",
-        "virtio-net-pci,netdev=n0",
-    ]);
-    cmd.args(["-device", "virtio-rng-pci"]);
-    let cmdline = format!("console={console} panic=-1 {append}");
-    cmd.args(["-append", cmdline.trim(), "-no-reboot"]);
-    cmd
-}
-
-fn run(mut cmd: Command) -> Result<()> {
-    eprintln!("+ {}", render(&cmd));
-    let status = cmd
-        .status()
-        .with_context(|| format!("failed to start {:?}", cmd.get_program()))?;
-    if !status.success() {
-        bail!("command failed with {status}");
-    }
-    Ok(())
-}
-
-fn render(cmd: &Command) -> String {
-    std::iter::once(cmd.get_program())
-        .chain(cmd.get_args())
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn env_or(key: &str, default: &str) -> String {
-    std::env::var(key).unwrap_or_else(|_| default.to_owned())
-}
-
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 #[cfg(test)]
@@ -260,21 +200,5 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn qemu_command_includes_kernel_and_console() {
-        let cmd = qemu_command(
-            Arch::X86_64,
-            Path::new("bzImage"),
-            None,
-            None,
-            "quiet",
-            1024,
-        );
-        let line = render(&cmd);
-        assert!(line.starts_with("qemu-system-x86_64 "));
-        assert!(line.contains("-kernel bzImage"));
-        assert!(line.contains("console=ttyS0 panic=-1 quiet"));
     }
 }

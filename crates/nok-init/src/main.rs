@@ -15,8 +15,10 @@
 
 fn main() {
     // Phase 1 (WBS 1.2): initial mounts, console and /dev/kmsg logging.
+    // `cargo xtask test vm` checks for "started as pid 1" on the serial console.
     eprintln!(
-        "nok-init {}: skeleton, nothing to do yet",
-        env!("CARGO_PKG_VERSION")
+        "nok-init {}: started as pid {} (skeleton)",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
     );
 }
