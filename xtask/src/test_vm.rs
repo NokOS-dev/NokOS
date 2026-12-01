@@ -54,7 +54,10 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         kernel: &kernel,
         initrd: Some(&initrd),
         disk: None,
-        append: "rdinit=/init",
+        // `quiet` keeps informational kernel messages from interleaving with
+        // nok-init's line on the shared console (seen on nokos-ci with KVM).
+        // Warnings and panics are still printed.
+        append: "rdinit=/init quiet",
         memory_mb: 512,
         serial_log: Some(log.clone()),
     });
