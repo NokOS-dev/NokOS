@@ -793,6 +793,18 @@ mod tests {
     }
 
     #[test]
+    fn node_setup_defines_home_before_cilium() {
+        // cloud-init runcmd has no HOME; `cilium install` needs it for its cache.
+        let home = NODE_SETUP
+            .find("export HOME=/root")
+            .expect("node-setup.sh must export HOME");
+        let cilium = NODE_SETUP
+            .find("KUBECONFIG=/etc/kubernetes/admin.conf cilium install")
+            .unwrap();
+        assert!(home < cilium);
+    }
+
+    #[test]
     fn qemu_command_links_nodes_on_multicast_network() {
         let nodes = layout(1, 3072, 2048);
         let cp = util::render(&qemu_command(&nodes[0], 2, Path::new("/s")));
