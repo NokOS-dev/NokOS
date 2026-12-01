@@ -1,0 +1,14 @@
+[package]
+name = "nok-runtime"
+description = "Container creation, supervision and cgroup v2 management"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
