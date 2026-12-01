@@ -1,0 +1,100 @@
+# 자체 호스팅 러너 보안 설정
+
+빌드·CI 서버 `nokos-ci`를 GitHub Actions 자체 호스팅 러너로 쓸 때의 보안 설정입니다. 처음 등록할 때와 설정을 바꿀 때 이 문서를 기준으로 확인합니다.
+
+## 1. 왜 따로 관리해야 하나
+
+- GitHub 기본 러너는 작업마다 새 VM에서 돌고 끝나면 지워집니다. 자체 호스팅 러너는 **같은 서버에서 계속** 돕니다. 한 작업이 남긴 파일·프로세스가 다음 작업에 영향을 줄 수 있습니다.
+- 러너는 워크플로에 적힌 코드를 그대로 실행합니다. **누군가 러너에서 임의의 코드를 실행할 수 있으면, 그 사람은 서버를 장악한 것과 같습니다.**
+- `runner` 사용자는 `docker` 그룹에 속합니다. docker 그룹은 사실상 root 권한과 같습니다(컨테이너로 호스트 파일시스템을 마운트할 수 있음). 그래서 이 서버는 **CI 전용**으로만 쓰고 다른 서비스를 올리지 않습니다.
+
+따라서 핵심 원칙은 하나입니다. **신뢰할 수 없는 코드(외부 PR 등)가 이 러너에 도달할 경로를 없앤다.**
+
+## 2. 워크플로 수준 방어 (저장소에 이미 적용됨)
+
+| 설정 | 위치 | 효과 |
+|---|---|---|
+| PR 트리거 없음 | `.github/workflows/kvm.yml` | `workflow_dispatch`(수동)와 `main` 푸시만. PR 코드는 머지되기 전까지 러너에서 돌지 않음 |
+| `pull_request_target` 금지 | `CLAUDE.md` 규칙 | PR 코드를 base 저장소 권한으로 실행하는 트리거라 특히 위험 |
+| 저장소 확인 | 각 job의 `if: github.repository == 'NokOS-dev/NokOS'` | 포크에 복사된 워크플로가 실행되지 않음 |
+| 최소 권한 토큰 | `permissions: contents: read` | 작업 중 GITHUB_TOKEN으로 저장소를 바꿀 수 없음 |
+| 자격 증명 미보관 | `actions/checkout`의 `persist-credentials: false` | 토큰이 작업 디렉터리의 `.git/config`에 남지 않음 |
+| 시크릿 없음 | — | KVM 워크플로는 시크릿을 쓰지 않음. 앞으로도 이 러너 작업에는 시크릿을 넘기지 않음 |
+| 한 번에 하나 | `concurrency: kvm-host` | 메모리 10GB 서버에서 VM 작업이 겹치지 않음 |
+
+PR 검사(`ci.yml`)는 계속 GitHub 기본 러너(`ubuntu-24.04`)에서 돕니다. 외부 PR 코드는 그쪽에서만 실행됩니다.
+
+### 남는 위험: 브랜치 푸시로 워크플로 바꾸기
+
+`push` 이벤트는 **푸시된 커밋에 들어 있는 워크플로 파일**을 씁니다. 저장소 쓰기 권한이 있는 사람은 `kvm.yml`의 `branches: [main]`을 지운 브랜치를 푸시해 러너에서 코드를 실행할 수 있습니다. 아래 저장소 설정으로 막습니다.
+
+## 3. GitHub 저장소·조직 설정 (직접 해야 함)
+
+### 3.1 외부 PR이 승인 없이 실행되지 않게 하기
+
+**Settings → Actions → General**
+
+1. **Fork pull request workflows in private repositories** (현재 비공개 저장소)
+   - `Run workflows from fork pull requests`를 **끈 상태로 둡니다**(기본값).
+   - 켜야 한다면 `Require approval for fork pull request workflows`도 함께 켭니다.
+2. **Approval for running fork pull request workflows from contributors** (나중에 공개 저장소로 바꿀 때, ADR-013)
+   - **`Require approval for all external contributors`**(가장 엄격한 옵션)를 고릅니다. 그러면 외부 기여자의 PR은 관리자가 승인해야 워크플로가 돕니다.
+   - 승인 전에는 PR의 변경 내용, 특히 `.github/`, `xtask/`, `build.rs`, `scripts/` 변경을 먼저 읽습니다. 승인하면 해당 PR 코드가 실행됩니다.
+3. **Workflow permissions**: `Read repository contents and packages permissions`를 고릅니다. `Allow GitHub Actions to create and approve pull requests`는 끕니다.
+4. **Actions permissions**: `Allow NokOS-dev, and select non-NokOS-dev, actions and reusable workflows`를 고르고, GitHub가 만든 액션과 다음만 허용합니다: `Swatinem/rust-cache@*`, `taiki-e/install-action@*`, `EmbarkStudios/cargo-deny-action@*`.
+
+> 승인 설정은 기본 러너에서 도는 `ci.yml`에 대한 방어입니다. `kvm.yml`에는 PR 트리거 자체가 없어서 승인을 하더라도 PR이 자체 호스팅 러너에서 실행되지 않습니다. 두 겹으로 막는 셈입니다.
+
+### 3.2 워크플로 파일 변경 통제
+
+**Settings → Rules → Rulesets** (`main` 대상 브랜치 규칙)
+
+- PR 필수, 승인 1명 이상, `ci.yml`의 검사 통과 필수
+- force push와 브랜치 삭제 금지
+- `Require review from Code Owners`를 켜고 `.github/CODEOWNERS`에 다음을 둡니다(권장).
+  ```text
+  /.github/   @<관리자 계정>
+  /scripts/   @<관리자 계정>
+  ```
+
+### 3.3 러너가 쓰일 수 있는 범위 제한
+
+- 러너는 **저장소 수준**(Settings → Actions → Runners)으로 등록합니다. 그러면 이 저장소에서만 쓸 수 있습니다.
+- 조직 수준으로 등록한다면 **러너 그룹**을 만들고 `Selected repositories`에 `NokOS`만 넣습니다. `Allow public repositories`는 끕니다.
+- 조직 플랜이 지원하면 러너 그룹의 `Selected workflows`에 다음만 넣습니다.
+  ```text
+  NokOS-dev/NokOS/.github/workflows/kvm.yml@refs/heads/main
+  ```
+  이렇게 하면 2장의 "브랜치 푸시로 워크플로 바꾸기" 위험까지 막힙니다. 플랜이 지원하지 않으면 저장소 쓰기 권한을 신뢰하는 사람에게만 줍니다.
+
+## 4. 서버 설정
+
+| 항목 | 설정 |
+|---|---|
+| 실행 사용자 | `runner` 전용 사용자. 비밀번호 로그인 잠금, **sudo 권한 없음** (`scripts/provision-ci-host.sh`가 확인) |
+| 그룹 | `kvm`(VM), `docker`(빌더 이미지). docker는 root급 권한이므로 서버 전체를 CI 전용으로 취급 |
+| 서비스 | `svc.sh install runner`로 systemd 서비스로 실행 (root로 실행하지 않음) |
+| 네트워크 | Tailscale ACL로 `nokos-ci`의 SSH(22)는 관리자 기기에서만 접근. 러너는 바깥으로 나가는 HTTPS(github.com 등)만 필요하고 들어오는 포트는 필요 없음 |
+| 테스트 VM 포트 | 클러스터 SSH(2220~)와 API(16443) 포워딩은 `127.0.0.1`에만 열림 |
+| 시크릿 | 서버에 클라우드 자격 증명, 서명 키 등을 두지 않음. 릴리스 서명 키는 HSM/KMS(계획서 6장) |
+| 복구 | 러너 등록 직후 Proxmox 스냅샷을 만들어 둠. 침해가 의심되면 러너를 GitHub에서 제거하고 스냅샷이나 새 VM으로 다시 만듦 |
+| 정리 | 워크플로가 끝날 때 `cluster down`, `docker image prune` 실행. 디스크는 주기적으로 `docker system df`로 확인 |
+| 업데이트 | Ubuntu 보안 업데이트(unattended-upgrades) 유지. 러너 프로그램은 자동 업데이트 허용 |
+
+에이전트(Claude 등)는 이 서버에 SSH로 접속하지 않습니다. 서버 변경은 `scripts/`의 스크립트로 만들고 사람이 실행합니다(`CLAUDE.md`).
+
+## 5. 나중에 검토할 것
+
+- **일회용(ephemeral) 러너**: `config.sh --ephemeral`로 작업 하나마다 러너를 새로 등록합니다. 작업 사이에 남는 상태를 없앨 수 있지만, 재등록 자동화(토큰 발급)가 필요합니다. 외부 기여자를 받기 시작하면 도입을 검토합니다.
+- **VM 격리 러너**: 작업마다 새 VM에서 러너를 돌리는 방식입니다. 서버 메모리를 늘린 뒤 검토합니다.
+
+## 6. 점검 체크리스트
+
+- [ ] Settings → Actions → General: 포크 PR 워크플로 실행 꺼짐(비공개) / 모든 외부 기여자 승인 필요(공개)
+- [ ] Workflow permissions: 읽기 전용, PR 생성·승인 꺼짐
+- [ ] 허용 액션 목록 제한
+- [ ] `main` 규칙: PR 필수, 검사 필수, force push 금지, Code Owners 리뷰
+- [ ] 러너가 저장소 수준으로 등록됨 (또는 그룹이 이 저장소와 `kvm.yml@main`으로 제한됨)
+- [ ] `runner` 사용자에 sudo 없음, 서비스가 `runner`로 실행됨
+- [ ] Tailscale ACL로 SSH 접근 제한
+- [ ] 등록 직후 Proxmox 스냅샷

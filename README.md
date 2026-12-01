@@ -20,7 +20,8 @@ cargo xtask build        # nok-init, nokd, nokctl을 musl 정적 바이너리로
 ## 문서
 
 - [개발 계획서](docs/plan.md) — 목표, 아키텍처, 로드맵, WBS
-- [개발 가이드](docs/development.md) — 빌드, 테스트, 빌더 컨테이너, VM 실행
+- [개발 가이드](docs/development.md) — 빌드, 테스트, 빌더 컨테이너, VM 실행, 테스트 클러스터, CI
+- [자체 호스팅 러너 보안](docs/ci-runner-security.md)
 - [아키텍처 결정 기록(ADR)](docs/adr/) — 초기 13건 제안 상태, 새 결정은 [템플릿](docs/adr/000-template.md)을 복사해 작성
 
 ## 라이선스
