@@ -24,7 +24,7 @@ EXPECTED_HOSTNAME="nokos-ci"
 
 PACKAGES=(
     # base
-    ca-certificates curl git jq gnupg openssh-client sudo
+    ca-certificates curl git jq gnupg openssh-client openssl sudo
     build-essential pkg-config
     # kernel build (DEBUG_INFO_BTF needs pahole from dwarves)
     bc bison flex libelf-dev libssl-dev cpio xz-utils zstd dwarves
@@ -157,7 +157,7 @@ verify() {
     else
         warn "verify: rustup not runnable"; ok=0
     fi
-    for bin in qemu-system-x86_64 qemu-img cloud-localds mkfs.erofs veritysetup ukify; do
+    for bin in qemu-system-x86_64 qemu-img cloud-localds ssh-keygen openssl mkfs.erofs veritysetup ukify; do
         command -v "${bin}" >/dev/null || { warn "verify: ${bin} not found"; ok=0; }
     done
     log "verify: memory $(free -g | awk '/^Mem:/ {print $2}')G, disk free $(df -h --output=avail / | tail -1 | tr -d ' ')"
