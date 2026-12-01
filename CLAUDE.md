@@ -3,7 +3,7 @@
 ## 프로젝트 개요
 
 NokOS(가칭): Rust로 작성한 쿠버네티스 워커 노드 전용 불변 OS. 최소 리눅스 커널 + Rust PID 1(`nok-init`) + 노드 데몬(`nokd`) 세 층.
-현재 **설계 단계 (Phase 0 착수 전)**. 작업 전에 `docs/plan.md`와 `docs/adr/`를 먼저 읽을 것.
+현재 **Phase 0 (준비)** 진행 중. 작업 전에 `docs/plan.md`와 `docs/adr/`를 먼저 읽을 것.
 
 ## 작업 원칙
 
@@ -12,17 +12,25 @@ NokOS(가칭): Rust로 작성한 쿠버네티스 워커 노드 전용 불변 OS.
 - 문서는 한국어, 코드 식별자와 주석은 영어.
 - 커밋 메시지는 Conventional Commits 형식(`feat(nok-init): ...`, `fix:`, `docs:` 등)을 따른다. 변경 이력이 여기서 자동 생성된다.
 
+## 자주 쓰는 명령
+
+- 검사: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`
+- OS 바이너리 musl 정적 빌드: `cargo xtask build [--arch aarch64]`
+- 빌더 컨테이너 안에서 실행: `cargo xtask builder run <명령>`
+- 자세한 내용은 `docs/development.md`
+
 ## Rust 규칙
 
 - 툴체인은 `rust-toolchain.toml`로 고정, edition 2024. 임의로 버전을 바꾸지 않는다.
 - 빌드 타깃: `x86_64-unknown-linux-musl` (2차 `aarch64-unknown-linux-musl`), 정적 링크.
-- 커밋 전 반드시 통과: `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`(또는 `cargo nextest run`).
+- 커밋 전 반드시 통과: 위 검사 명령 세 가지. 의존성을 바꿨으면 `cargo deny check`도.
 - `unsafe`는 꼭 필요한 곳에만, 바로 위에 `// SAFETY:` 주석으로 근거를 적는다 (리뷰어 2명 승인 대상).
 - 오류: 라이브러리 크레이트는 `thiserror`, `anyhow`는 바이너리 경계에서만.
 - **nok-init(PID 1)**: 죽으면 커널 패닉. `unwrap`·`expect`·`panic!` 계열 금지, 비동기 런타임(tokio) 금지, 단일 스레드 이벤트 루프(epoll/signalfd/pidfd), 외부 크레이트 최소화(rustix 중심).
 - **nokd**: 언제든 재시작될 수 있다고 가정. 상태는 원자적 쓰기(임시 파일 + rename)로 `/run/nok`(휘발), `/var/lib/nok`(영속)에 저장.
+- 로그·메트릭은 `nok-telemetry`를 통해서만 초기화한다(`NOK_LOG` 환경 변수).
 - 외부 입력(OCI 매니페스트, tar, 머신 설정, CRI·관리 API 요청)을 다루는 파서는 퍼징 대상으로 설계한다.
-- 새 의존성(crate) 추가는 이유를 설명하고 승인을 받는다 (cargo-deny·cargo-vet 대상).
+- 공통 의존성은 루트 `Cargo.toml`의 `[workspace.dependencies]`에 두고 크레이트에서는 `.workspace = true`로 쓴다. 새 의존성(crate) 추가는 이유를 설명하고 승인을 받는다 (cargo-deny·cargo-vet 대상).
 
 ## 저장소 규칙
 

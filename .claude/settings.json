@@ -11,12 +11,19 @@
       "Bash(rustup show:*)",
       "Bash(git status:*)",
       "Bash(git diff:*)",
-      "Bash(git log:*)"
+      "Bash(git log:*)",
+      "Bash(cargo xtask build:*)",
+      "Bash(cargo nextest:*)",
+      "Bash(cargo deny:*)",
+      "Bash(cargo run:*)"
     ],
     "ask": [
       "Bash(git push:*)",
       "Bash(cargo add:*)",
-      "Bash(qemu-system-*:*)"
+      "Bash(qemu-system-*:*)",
+      "Bash(cargo xtask builder:*)",
+      "Bash(cargo xtask vm:*)",
+      "Bash(docker:*)"
     ],
     "deny": [
       "Bash(git push --force:*)",
