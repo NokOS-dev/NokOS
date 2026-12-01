@@ -1,0 +1,6 @@
+target/
+.git/
+*.pdf
+*.img
+*.qcow2
+*.iso
