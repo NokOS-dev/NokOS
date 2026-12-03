@@ -599,12 +599,12 @@ Phase 0은 약 15인일, Phase 1은 약 44인일입니다. 2명이면 순수 작
 
 ## 14. 주요 설계 결정 (ADR)
 
-아래 13건은 모두 제안 상태이며 Phase 0에서 확정합니다. ADR-004만 실제 비교가 필요해 Phase 2 초에 결정합니다.
+아래 13건 중 12건은 Phase 0에서 승인했습니다(2026-12-03). ADR-004만 실제 비교가 필요해 Phase 2 초에 결정합니다.
 
 | ADR | 주제 | 제안 | 검토한 대안 |
 |---|---|---|---|
 | 001 | 언어·빌드 | Rust stable, musl 정적 링크, mimalloc 또는 jemalloc | glibc 동적 링크 |
-| 002 | 프로세스 모델 | 최소 PID 1(nok-init)과 재시작 가능한 nokd를 분리, 바이너리는 멀티콜 우선 검토 | 모든 기능을 PID 1 하나에 |
+| 002 | 프로세스 모델 | 최소 PID 1(nok-init)과 재시작 가능한 nokd를 분리, 별도 바이너리 | 모든 기능을 PID 1 하나에 |
 | 003 | cgroup | v2 전용, cgroupfs 드라이버, systemd 미사용 | systemd cgroup 드라이버 |
 | 004 | OCI 런타임 | youki libcontainer 활용 | 자체 구현 |
 | 005 | 이미지 스냅샷 | 1단계 overlayfs, 2단계 erofs 직접 마운트와 지연 로딩 | 처음부터 erofs |
