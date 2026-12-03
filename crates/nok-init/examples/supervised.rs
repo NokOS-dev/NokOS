@@ -6,8 +6,12 @@
 //!
 //! - `reboot`: with SIGTERM; it ends normally itself
 //! - `poweroff`: with SIGUSR2; it ignores SIGTERM and leaves an orphan that does too
+//!
+//! With `nok.test=nokd` or `nok.test=nokd-nocert` it becomes the real nokd instead,
+//! and a helper process asks PID 1 to reboot a few seconds later.
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio, exit};
 use std::thread::sleep;
 use std::time::Duration;
@@ -42,7 +46,19 @@ fn main() {
             io::stdout().flush().expect("report ready");
             forever();
         }
+        Some("reboot-later") => {
+            sleep(Duration::from_secs(5));
+            signals::ask_reboot();
+            forever();
+        }
         _ => {}
+    }
+    let cmdline = fs::read_to_string("/proc/cmdline").expect("read command line");
+    let words: Vec<_> = cmdline.split_whitespace().collect();
+    if words.contains(&"nok.test=nokd") {
+        become_nokd(&[]);
+    } else if words.contains(&"nok.test=nokd-nocert") {
+        become_nokd(&["--cert", "/nonexistent"]);
     }
     let run = fs::read_to_string(COUNTER)
         .ok()
@@ -61,8 +77,6 @@ fn main() {
         _ => {
             sleep(Duration::from_secs(1));
             println!("supervised: run {run}, {} zombies", zombies());
-            let cmdline = fs::read_to_string("/proc/cmdline").expect("read command line");
-            let words: Vec<_> = cmdline.split_whitespace().collect();
             if words.contains(&"nok.test=reboot") {
                 // Long enough for the test to see PID 1 running normally.
                 sleep(Duration::from_secs(1));
@@ -75,6 +89,18 @@ fn main() {
             forever()
         }
     }
+}
+
+/// Keeps the PID, so nok-init supervises the real nokd.
+#[expect(clippy::zombie_processes, reason = "the machine reboots first")]
+fn become_nokd(args: &[&str]) -> ! {
+    let me = env::current_exe().expect("own path");
+    Command::new(me)
+        .arg("reboot-later")
+        .spawn()
+        .expect("helper process");
+    let error = Command::new("/usr/bin/nokd-real").args(args).exec();
+    panic!("cannot run nokd: {error}");
 }
 
 fn forever() -> ! {
