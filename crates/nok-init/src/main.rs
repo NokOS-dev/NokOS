@@ -1,8 +1,8 @@
 //! NokOS PID 1.
 //!
 //! If PID 1 exits or panics the kernel panics, so this binary must never panic.
-//! It uses no async runtime: a single-threaded event loop (epoll, signalfd, pidfd)
-//! will be added with service supervision (WBS 1.3).
+//! It uses no async runtime: one thread runs an event loop (epoll, signalfd) that
+//! starts services, restarts them when they fail and reaps ended processes.
 
 #![deny(
     clippy::unwrap_used,
@@ -16,9 +16,24 @@
 #[cfg(target_os = "linux")]
 mod console;
 #[cfg(target_os = "linux")]
+mod events;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod log;
 #[cfg(target_os = "linux")]
 mod mounts;
+#[cfg(target_os = "linux")]
+mod process;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod supervisor;
+
+/// Started in this order.
+#[cfg(target_os = "linux")]
+const SERVICES: &[supervisor::Spec] = &[supervisor::Spec {
+    name: "nokd",
+    path: "/usr/bin/nokd",
+}];
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
@@ -55,9 +70,42 @@ fn main() -> std::process::ExitCode {
         failed.len()
     ));
 
-    // Nothing to supervise yet (WBS 1.3). PID 1 must not return.
+    supervise(&mut log)
+}
+
+/// Runs services forever; PID 1 must not return.
+#[cfg(target_os = "linux")]
+fn supervise(log: &mut log::Logger) -> ! {
+    use std::time::{Duration, Instant};
+
+    /// Polling interval when the event loop does not work.
+    const FALLBACK: Duration = Duration::from_millis(500);
+
+    let events = events::Events::new();
+    if let Err(e) = &events {
+        log.error(&format!("event loop unavailable, polling instead: {e}"));
+    }
+    let mut wait_failed = false;
+    let mut supervisor = supervisor::Supervisor::new(SERVICES, Instant::now());
     loop {
-        std::thread::park();
+        while let Some((pid, exit)) = process::reap() {
+            supervisor.on_exit(pid, exit, Instant::now(), log);
+        }
+        supervisor.start_due(Instant::now(), log, process::spawn);
+
+        let timeout = supervisor.next_start(Instant::now());
+        let waited = match &events {
+            Ok(events) => events.wait(timeout),
+            Err(_) => Err(std::io::ErrorKind::Unsupported.into()),
+        };
+        if let Err(e) = waited {
+            // Logged once: this repeats on every iteration.
+            if events.is_ok() && !wait_failed {
+                log.error(&format!("event loop failed, polling instead: {e}"));
+                wait_failed = true;
+            }
+            std::thread::sleep(timeout.map_or(FALLBACK, |t| t.min(FALLBACK)));
+        }
     }
 }
 

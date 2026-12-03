@@ -15,6 +15,7 @@ const MAX_MESSAGE: usize = 900;
 #[derive(Debug, Clone, Copy)]
 pub enum Level {
     Error = 3,
+    Warning = 4,
     Info = 6,
 }
 
@@ -36,6 +37,12 @@ impl Logger {
 
     pub fn info(&mut self, message: &str) {
         self.write(Level::Info, message);
+    }
+
+    /// Unlike an error, the kernel does not repeat a warning on the console when
+    /// booted with `quiet`, so the two copies cannot mix.
+    pub fn warning(&mut self, message: &str) {
+        self.write(Level::Warning, message);
     }
 
     pub fn error(&mut self, message: &str) {
