@@ -30,6 +30,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 nok-api = { path = "crates/nok-api" }
 nok-common = { path = "crates/nok-common" }
 nok-telemetry = { path = "crates/nok-telemetry" }
+nokd = { path = "crates/nokd" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

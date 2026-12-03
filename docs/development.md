@@ -80,6 +80,36 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 | `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7) | **필수** |
 | `rootfs`, `uki`, `disk`, `bench` | Phase 1 이후 | |
 
+### nokctl (WBS 1.11)
+
+```sh
+nokctl version                                   # nokctl 버전
+nokctl --node node1 version                      # 노드의 nokd 버전도 표시
+nokctl --node node1 logs nokd --tail 50          # 지난 로그 (kernel, nok-init, nokd)
+nokctl --node node1 logs kernel --follow         # 새 로그를 계속 보기
+nokctl --node node1 reboot                       # 노드 이름을 입력해야 실행
+nokctl --node node1 poweroff --yes               # 묻지 않고 실행 (자동화용)
+```
+
+노드 주소는 `이름`, `이름:포트`, `IPv6`, `[IPv6]:포트`로 적습니다. 기본 포트는 50443입니다. 노드 인증서에 이 이름이나 주소가 들어 있어야 합니다. 항상 mTLS로 접속하며, 인증서 검증을 끄는 방법은 없습니다.
+
+| 파일 | 기본 경로 | 옵션 |
+|---|---|---|
+| 노드 인증서를 서명한 CA | `~/.config/nokos/ca.crt` | `--ca` |
+| 내 인증서 | `~/.config/nokos/client.crt` | `--cert` |
+| 내 개인 키 (권한 0600) | `~/.config/nokos/client.key` | `--key` |
+
+| 종료 코드 | 뜻 |
+|---|---|
+| 0 | 성공 |
+| 1 | 노드가 오류를 돌려줌, 또는 출력 실패 |
+| 2 | 잘못된 사용법, 확인하지 않음, 인증서 파일 문제 |
+| 3 | 접속 실패. 인증서가 맞지 않는 경우도 포함 |
+| 4 | 권한 부족, 또는 인증서에 이름이나 권한이 없음 |
+| 5 | 제한 시간 초과 |
+
+재부팅이나 전원 차단 중에 연결이 끊기거나 시간이 초과되면, 노드가 요청을 실행했는지 알 수 없습니다. 오류에 그렇게 표시합니다.
+
 ### 커널 빌드 (WBS 1.1)
 
 ```sh

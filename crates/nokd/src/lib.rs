@@ -1,0 +1,12 @@
+//! Parts of nokd, as a library so that nokctl is tested against the real server.
+
+pub mod auth;
+pub mod kmsg;
+pub mod pki;
+pub mod power;
+pub mod server;
+pub mod service;
+#[cfg(test)]
+mod test_pki;
+#[cfg(test)]
+mod tests;
