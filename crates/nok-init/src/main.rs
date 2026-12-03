@@ -2,7 +2,8 @@
 //!
 //! If PID 1 exits or panics the kernel panics, so this binary must never panic.
 //! It uses no async runtime: one thread runs an event loop (epoll, signalfd) that
-//! starts services, restarts them when they fail and reaps ended processes.
+//! starts services, restarts them when they fail, reaps ended processes and shuts
+//! the machine down.
 
 #![deny(
     clippy::unwrap_used,
@@ -26,7 +27,12 @@ mod mounts;
 mod process;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod shutdown;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod supervisor;
+#[cfg(target_os = "linux")]
+mod system;
 
 /// Started in this order.
 #[cfg(target_os = "linux")]
@@ -73,17 +79,19 @@ fn main() -> std::process::ExitCode {
     supervise(&mut log)
 }
 
-/// Runs services forever; PID 1 must not return.
+/// Runs services until a shutdown is requested; PID 1 must not return.
 #[cfg(target_os = "linux")]
 fn supervise(log: &mut log::Logger) -> ! {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    /// Polling interval when the event loop does not work.
-    const FALLBACK: Duration = Duration::from_millis(500);
-
-    let events = events::Events::new();
-    if let Err(e) = &events {
-        log.error(&format!("event loop unavailable, polling instead: {e}"));
+    let (mut waiter, error) = events::Waiter::new();
+    if let Some(e) = error {
+        log.error(&format!(
+            "event loop unavailable, polling and ignoring shutdown signals: {e}"
+        ));
+    }
+    if let Err(e) = system::disable_instant_reboot() {
+        log.error(&format!("cannot disable Ctrl-Alt-Del reboot: {e}"));
     }
     let mut wait_failed = false;
     let mut supervisor = supervisor::Supervisor::new(SERVICES, Instant::now());
@@ -93,19 +101,35 @@ fn supervise(log: &mut log::Logger) -> ! {
         }
         supervisor.start_due(Instant::now(), log, process::spawn);
 
-        let timeout = supervisor.next_start(Instant::now());
-        let waited = match &events {
-            Ok(events) => events.wait(timeout),
-            Err(_) => Err(std::io::ErrorKind::Unsupported.into()),
-        };
+        let (request, waited) = waiter.wait(supervisor.next_start(Instant::now()));
         if let Err(e) = waited {
             // Logged once: this repeats on every iteration.
-            if events.is_ok() && !wait_failed {
+            if !wait_failed {
                 log.error(&format!("event loop failed, polling instead: {e}"));
                 wait_failed = true;
             }
-            std::thread::sleep(timeout.map_or(FALLBACK, |t| t.min(FALLBACK)));
         }
+        if let Some(action) = request {
+            shut_down(action, &supervisor, &mut waiter, log);
+        }
+    }
+}
+
+/// Services are not restarted from here on: only this function runs.
+#[cfg(target_os = "linux")]
+fn shut_down(
+    action: shutdown::Action,
+    supervisor: &supervisor::Supervisor,
+    waiter: &mut events::Waiter,
+    log: &mut log::Logger,
+) -> ! {
+    log.info(&format!("shutdown: {action:?} requested"));
+    let mut machine = system::Machine { waiter };
+    shutdown::prepare(&mut machine, supervisor.running(), log);
+    loop {
+        shutdown::finish(&mut machine, action, log);
+        // Keeps a quickly failing call from filling the log.
+        std::thread::sleep(std::time::Duration::from_secs(10));
     }
 }
 

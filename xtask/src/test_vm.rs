@@ -4,11 +4,15 @@
 //! NokOS kernel (`cargo xtask kernel`) in QEMU and checks the serial console for
 //! nok-init's startup messages. The `supervised` example of nok-init takes the
 //! place of nokd and fails on purpose to test supervision.
+//!
+//! Three boots: one that must keep running, one that must reboot and one that must
+//! power off. QEMU exits for both of the last two, so the reason it reports over
+//! QMP tells them apart. A kernel panic also ends in a reset and is checked first.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -26,6 +30,54 @@ const EXPECTED: &[&str] = &[
     "nokd was killed by signal 6, restarting in 400 ms",
     "supervised: run 3, 0 zombies",
 ];
+
+/// One boot of the test.
+#[derive(Debug)]
+struct Case {
+    name: &'static str,
+    /// Extra messages, in order, after [`EXPECTED`].
+    messages: &'static [&'static str],
+    /// Why QEMU must end, or `None` if the machine must keep running.
+    end: Option<&'static str>,
+}
+
+const CASES: &[Case] = &[
+    Case {
+        name: "supervise",
+        messages: &[],
+        end: None,
+    },
+    Case {
+        name: "reboot",
+        messages: &[
+            "shutdown: Reboot requested",
+            "shutdown: stopping nokd",
+            "shutdown: nokd ended by signal 15",
+            "shutdown: all processes ended",
+            "shutdown: unmounted 8, 0 failed",
+            "shutdown: reboot now",
+        ],
+        end: Some("guest-reset"),
+    },
+    Case {
+        name: "poweroff",
+        messages: &[
+            "supervised: ignoring SIGTERM, with an orphan",
+            "shutdown: PowerOff requested",
+            "shutdown: nokd did not stop, killing it",
+            "shutdown: nokd ended by signal 9",
+            "shutdown: stopping remaining processes",
+            "shutdown: killing remaining processes",
+            "shutdown: all processes ended",
+            "shutdown: unmounted 8, 0 failed",
+            "shutdown: power off now",
+        ],
+        end: Some("guest-shutdown"),
+    },
+];
+
+/// Never allowed on the console.
+const FORBIDDEN: &[&str] = &["Kernel panic", "panicked at", "shutdown: still running"];
 
 /// How long nok-init must keep running after the last message.
 const SETTLE: Duration = Duration::from_secs(1);
@@ -57,9 +109,6 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     let work = util::target_dir().join("xtask").join("test-vm");
     fs::create_dir_all(&work)?;
     let initrd = work.join("initramfs.cpio");
-    let log = work.join("console.log");
-    let _ = fs::remove_file(&log);
-
     let binary = fs::read(&init).with_context(|| format!("read {}", init.display()))?;
     let nokd = fs::read(&service).with_context(|| format!("read {}", service.display()))?;
     fs::write(&initrd, initramfs(&binary, &nokd)?)?;
@@ -69,34 +118,64 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         None => built_kernel(&util::target_dir())?,
     };
 
+    let logs = CASES
+        .iter()
+        .map(|case| boot(case, &kernel, &initrd, &work, timeout))
+        .collect::<Result<Vec<_>>>();
+    // One file with all boots for the CI artifact, also after a failure.
+    let all: Vec<String> = CASES
+        .iter()
+        .map(|c| {
+            let log = read_lossy(&work.join(format!("console-{}.log", c.name)));
+            format!("==== {} ====\n{log}", c.name)
+        })
+        .collect();
+    let combined = work.join("console.log");
+    fs::write(&combined, all.join("\n"))?;
+    logs?;
+    println!("console log: {}", combined.display());
+    Ok(())
+}
+
+fn boot(case: &Case, kernel: &Path, initrd: &Path, work: &Path, timeout: Duration) -> Result<()> {
+    let log = work.join(format!("console-{}.log", case.name));
+    let qmp = work.join(format!("qmp-{}.log", case.name));
+    let _ = fs::remove_file(&log);
+    // `quiet` keeps informational kernel messages from interleaving with
+    // nok-init's line on the shared console (seen on nokos-ci with KVM).
+    // Warnings and panics are still printed.
+    let append = format!("rdinit=/init quiet nok.test={}", case.name);
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
-        kernel: &kernel,
-        initrd: Some(&initrd),
+        kernel,
+        initrd: Some(initrd),
         disk: None,
-        // `quiet` keeps informational kernel messages from interleaving with
-        // nok-init's line on the shared console (seen on nokos-ci with KVM).
-        // Warnings and panics are still printed.
-        append: "rdinit=/init quiet",
+        append: &append,
         memory_mb: 512,
         serial_log: Some(log.clone()),
     });
+    cmd.args(["-qmp", "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(&qmp)?);
     eprintln!("+ {}", util::render(&cmd));
     let mut child = cmd.spawn().context("failed to start QEMU")?;
+    // QMP sends events only after this. The pipe stays open in `child`. If QEMU
+    // already exited, the loop below reports it.
+    if let Some(stdin) = &mut child.stdin {
+        let _ = stdin.write_all(b"{\"execute\":\"qmp_capabilities\"}\n");
+    }
 
-    // If PID 1 exits, the kernel panics (panic=-1 reboots) and -no-reboot makes
-    // QEMU exit, so QEMU ending by itself is a failure.
     let start = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+    let exited = loop {
+        if child.try_wait()?.is_some() {
+            break true;
         }
-        let started = missing(&console(&log)).is_none();
-        if started || start.elapsed() > timeout {
-            if started {
+        let up = case.end.is_none() && missing(case, &read_lossy(&log)).is_none();
+        if up || start.elapsed() > timeout {
+            if up {
                 std::thread::sleep(SETTLE);
             }
-            let exited = child.try_wait()?;
+            let exited = child.try_wait()?.is_some();
             let _ = child.kill();
             let _ = child.wait();
             break exited;
@@ -104,27 +183,45 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     };
 
-    let console = console(&log);
-    let missing = missing(&console);
-    if missing.is_none() && status.is_none() {
-        println!(
-            "PASS: {} messages, pid 1 still running ({:.1}s)",
-            EXPECTED.len(),
-            start.elapsed().as_secs_f64()
-        );
-        println!("console log: {}", log.display());
-        return Ok(());
+    let console = read_lossy(&log);
+    let reason = exited.then(|| shutdown_reason(&read_lossy(&qmp)));
+    if let Err(e) = judge(case, &console, reason.as_ref().map(|r| r.as_deref())) {
+        eprintln!("---- console (last 40 lines) ----");
+        let lines: Vec<&str> = console.lines().collect();
+        for l in &lines[lines.len().saturating_sub(40)..] {
+            eprintln!("{l}");
+        }
+        return Err(e.context(format!("boot test {:?}", case.name)));
     }
-    eprintln!("---- console (last 40 lines) ----");
-    let lines: Vec<&str> = console.lines().collect();
-    for l in &lines[lines.len().saturating_sub(40)..] {
-        eprintln!("{l}");
+    println!(
+        "PASS {}: {} messages, {} ({:.1}s)",
+        case.name,
+        EXPECTED.len() + case.messages.len(),
+        case.end.unwrap_or("pid 1 still running"),
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+/// `ended`: `None` if QEMU was still running, else the reason it reported.
+fn judge(case: &Case, console: &str, ended: Option<Option<&str>>) -> Result<()> {
+    if let Some(text) = FORBIDDEN.iter().find(|t| console.contains(**t)) {
+        bail!("console contains {text:?}");
     }
-    match (status, missing) {
-        (Some(s), Some(m)) => bail!("QEMU exited ({s}) without the message {m:?}"),
-        (Some(s), None) => bail!("QEMU exited ({s}) after startup: pid 1 did not keep running"),
-        (None, m) => bail!("timed out after {timeout:?} waiting for {m:?}"),
+    if let Some(message) = missing(case, console) {
+        bail!("missing or out of order: {message:?} (QEMU ended: {ended:?})");
     }
+    if ended != case.end.map(Some) {
+        bail!("QEMU ended: {ended:?}, expected {:?}", case.end);
+    }
+    Ok(())
+}
+
+/// Reason in the QMP SHUTDOWN event, such as `guest-reset`.
+fn shutdown_reason(qmp: &str) -> Option<String> {
+    let event = qmp.lines().find(|l| l.contains("\"SHUTDOWN\""))?;
+    let value = event.split_once("\"reason\":")?.1;
+    Some(value.split('"').nth(1)?.to_owned())
 }
 
 /// Most recently built NokOS kernel: built directly, or in the builder
@@ -142,16 +239,23 @@ fn built_kernel(target: &Path) -> Result<PathBuf> {
         )
 }
 
-/// Console output so far; tolerates bytes that are not UTF-8.
-fn console(log: &Path) -> String {
-    fs::read(log)
+/// File contents so far; tolerates bytes that are not UTF-8.
+fn read_lossy(path: &Path) -> String {
+    fs::read(path)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default()
 }
 
-/// First expected message that is not on the console.
-fn missing(console: &str) -> Option<&'static str> {
-    EXPECTED.iter().copied().find(|m| !console.contains(m))
+/// First expected message that is not on the console after the ones before it.
+fn missing(case: &Case, console: &str) -> Option<&'static str> {
+    let mut rest = console;
+    for message in EXPECTED.iter().chain(case.messages) {
+        match rest.split_once(message) {
+            Some((_, after)) => rest = after,
+            None => return Some(message),
+        }
+    }
+    None
 }
 
 /// Builds an uncompressed newc cpio archive with `/dev/console`, `/init` and
@@ -217,11 +321,55 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn case(name: &str) -> &'static Case {
+        CASES.iter().find(|c| c.name == name).unwrap()
+    }
+
+    fn good_console(case: &Case) -> String {
+        [EXPECTED, case.messages].concat().join("\n")
+    }
+
     #[test]
     fn missing_reports_the_first_absent_message() {
-        assert_eq!(missing(""), Some(EXPECTED[0]));
-        assert_eq!(missing(EXPECTED[0]), Some(EXPECTED[1]));
-        assert_eq!(missing(&EXPECTED.join("\n")), None);
+        let case = case("supervise");
+        assert_eq!(missing(case, ""), Some(EXPECTED[0]));
+        assert_eq!(missing(case, EXPECTED[0]), Some(EXPECTED[1]));
+        assert_eq!(missing(case, &EXPECTED.join("\n")), None);
+        let reversed: Vec<_> = EXPECTED.iter().rev().copied().collect();
+        assert!(missing(case, &reversed.join("\n")).is_some());
+    }
+
+    #[test]
+    fn each_case_accepts_only_its_own_ending() {
+        let endings = [
+            None,
+            Some(Some("guest-reset")),
+            Some(Some("guest-shutdown")),
+        ];
+        for case in CASES {
+            let console = good_console(case);
+            for ended in endings {
+                let ok = judge(case, &console, ended).is_ok();
+                assert_eq!(ok, ended == case.end.map(Some), "{} {ended:?}", case.name);
+            }
+            // QEMU ended without reporting why.
+            assert!(judge(case, &console, Some(None)).is_err());
+        }
+    }
+
+    #[test]
+    fn kernel_panic_is_never_a_reboot() {
+        let case = case("reboot");
+        let console = good_console(case) + "\nKernel panic - not syncing";
+        assert!(judge(case, &console, Some(Some("guest-reset"))).is_err());
+    }
+
+    #[test]
+    fn shutdown_reason_comes_from_the_shutdown_event() {
+        let qmp = "{\"QMP\": {}}\n{\"return\": {}}\n{\"timestamp\": {}, \"event\": \"SHUTDOWN\", \
+                   \"data\": {\"guest\": true, \"reason\": \"guest-reset\"}}\n";
+        assert_eq!(shutdown_reason(qmp).as_deref(), Some("guest-reset"));
+        assert_eq!(shutdown_reason("{\"return\": {}}\n"), None);
     }
 
     #[test]
