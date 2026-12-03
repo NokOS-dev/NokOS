@@ -8,7 +8,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 # Kernel build, image assembly (erofs, dm-verity, GPT, UKI) and VM tools.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        bc bison build-essential ca-certificates cpio curl flex git \
+        bc bison build-essential ca-certificates cpio curl dwarves flex git \
         libelf-dev libssl-dev xz-utils zstd \
         musl-tools \
         erofs-utils cryptsetup-bin dosfstools fdisk mtools \
