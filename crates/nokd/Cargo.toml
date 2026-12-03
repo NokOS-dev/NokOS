@@ -12,6 +12,7 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 nok-api.workspace = true
+nok-net.workspace = true
 nok-telemetry.workspace = true
 rustix.workspace = true
 rustls-webpki = { workspace = true, features = ["alloc"] }
