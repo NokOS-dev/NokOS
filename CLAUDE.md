@@ -3,7 +3,7 @@
 ## 프로젝트 개요
 
 NokOS(가칭): Rust로 작성한 쿠버네티스 워커 노드 전용 불변 OS. 최소 리눅스 커널 + Rust PID 1(`nok-init`) + 노드 데몬(`nokd`) 세 층.
-현재 **Phase 0 (준비)** 진행 중. 작업 전에 `docs/plan.md`와 `docs/adr/`를 먼저 읽을 것.
+현재 **Phase 1 (부팅 가능한 최소 OS)** 진행 중. 작업 전에 `docs/plan.md`와 `docs/adr/`를 먼저 읽을 것.
 
 ## 작업 원칙
 
