@@ -2,7 +2,7 @@
 //!
 //! Packs the static nok-init binary as `/init` in an initramfs, boots a pinned
 //! Ubuntu kernel in QEMU and checks the serial console for nok-init's startup
-//! line. Until NokOS has its own kernel (WBS 1.1) this uses the distro kernel
+//! messages. Until NokOS has its own kernel (WBS 1.1) this uses the distro kernel
 //! workaround from docs/plan.md §10.
 
 use std::fs;
@@ -22,8 +22,15 @@ pub const UBUNTU_KERNEL: Pinned = Pinned {
     file: "resolute-20261108-amd64-vmlinuz-generic",
 };
 
-/// Line nok-init prints on startup; the test requires it to run as PID 1.
-const EXPECTED: &str = "started as pid 1";
+/// Messages nok-init prints on startup, in order.
+const EXPECTED: &[&str] = &[
+    "started as pid 1",
+    "logging to /dev/kmsg",
+    "early mounts: 9 ok, 0 failed",
+];
+
+/// How long nok-init must keep running after the last message.
+const SETTLE: Duration = Duration::from_secs(1);
 
 pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     if !vm::kvm_available() {
@@ -64,30 +71,32 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     eprintln!("+ {}", util::render(&cmd));
     let mut child = cmd.spawn().context("failed to start QEMU")?;
 
-    // nok-init currently exits right away, the kernel panics (panic=-1 reboots)
-    // and -no-reboot makes QEMU exit. Later nok-init will power off instead.
+    // If PID 1 exits, the kernel panics (panic=-1 reboots) and -no-reboot makes
+    // QEMU exit, so QEMU ending by itself is a failure.
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        if console_contains(&log, EXPECTED) || start.elapsed() > timeout {
+        let started = missing(&console(&log)).is_none();
+        if started || start.elapsed() > timeout {
+            if started {
+                std::thread::sleep(SETTLE);
+            }
+            let exited = child.try_wait()?;
             let _ = child.kill();
             let _ = child.wait();
-            break None;
+            break exited;
         }
         std::thread::sleep(Duration::from_millis(200));
     };
 
-    let console = fs::read_to_string(&log).unwrap_or_default();
-    if console.contains(EXPECTED) {
-        let line = console
-            .lines()
-            .find(|l| l.contains(EXPECTED))
-            .unwrap_or_default();
+    let console = console(&log);
+    let missing = missing(&console);
+    if missing.is_none() && status.is_none() {
         println!(
-            "PASS: {} ({:.1}s)",
-            line.trim(),
+            "PASS: {} messages, pid 1 still running ({:.1}s)",
+            EXPECTED.len(),
             start.elapsed().as_secs_f64()
         );
         println!("console log: {}", log.display());
@@ -98,14 +107,23 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     for l in &lines[lines.len().saturating_sub(40)..] {
         eprintln!("{l}");
     }
-    match status {
-        Some(s) => bail!("QEMU exited ({s}) without the line {EXPECTED:?}"),
-        None => bail!("timed out after {timeout:?} waiting for {EXPECTED:?}"),
+    match (status, missing) {
+        (Some(s), Some(m)) => bail!("QEMU exited ({s}) without the message {m:?}"),
+        (Some(s), None) => bail!("QEMU exited ({s}) after startup: pid 1 did not keep running"),
+        (None, m) => bail!("timed out after {timeout:?} waiting for {m:?}"),
     }
 }
 
-fn console_contains(log: &Path, needle: &str) -> bool {
-    fs::read_to_string(log).is_ok_and(|s| s.contains(needle))
+/// Console output so far; tolerates bytes that are not UTF-8.
+fn console(log: &Path) -> String {
+    fs::read(log)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
+/// First expected message that is not on the console.
+fn missing(console: &str) -> Option<&'static str> {
+    EXPECTED.iter().copied().find(|m| !console.contains(m))
 }
 
 /// Builds an uncompressed newc cpio archive with `/dev/console` and `/init`.
@@ -147,6 +165,13 @@ fn pad4(buf: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_reports_the_first_absent_message() {
+        assert_eq!(missing(""), Some(EXPECTED[0]));
+        assert_eq!(missing(EXPECTED[0]), Some(EXPECTED[1]));
+        assert_eq!(missing(&EXPECTED.join("\n")), None);
+    }
 
     #[test]
     fn initramfs_has_newc_entries_and_alignment() {
