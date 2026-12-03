@@ -4,6 +4,7 @@
 //! commands (docs/plan.md §8).
 
 mod cluster;
+mod kernel;
 mod test_vm;
 mod util;
 mod vm;
@@ -39,6 +40,14 @@ enum Cmd {
         /// Build without optimizations.
         #[arg(long)]
         debug: bool,
+    },
+    /// Build the pinned kernel from the config fragments in kernel/.
+    Kernel {
+        #[arg(long, value_enum, default_value = "virt-x86_64")]
+        profile: kernel::Profile,
+        /// Generate and check the .config without building.
+        #[arg(long)]
+        config_only: bool,
     },
     /// Boot a kernel (and optional initramfs or disk) in QEMU with a serial console.
     Vm {
@@ -104,6 +113,10 @@ enum BuilderAction {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Build { arch, debug } => build(arch, debug),
+        Cmd::Kernel {
+            profile,
+            config_only,
+        } => kernel::run(profile, config_only),
         Cmd::Vm {
             arch,
             kernel,
