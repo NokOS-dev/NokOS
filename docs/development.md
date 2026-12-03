@@ -104,6 +104,8 @@ KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 c
 | `ci.yml` | GitHub 기본 (`ubuntu-24.04`) | 모든 PR, `main` 푸시 | fmt, clippy, nextest, cargo-deny, musl 빌드 |
 | `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, VM 부팅 테스트, 커널 빌드와 부팅, 테스트 클러스터 |
 
+클러스터 테스트(약 10분)는 `main` 푸시에서 `tests/cluster/`, `xtask/`, `kvm.yml`이 바뀌었을 때만 돕니다. 마지막으로 성공한 `main` 실행과 비교합니다. 클러스터가 다른 파일(예: Phase 3의 NokOS 워커)을 쓰기 시작하면 `changes` 작업의 경로 목록에 추가합니다.
+
 KVM 작업은 서버에 접속하지 않고 워크플로로 실행합니다.
 
 ```sh

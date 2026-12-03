@@ -17,7 +17,7 @@
 | PR 트리거 없음 | `.github/workflows/kvm.yml` | `workflow_dispatch`(수동)와 `main` 푸시만. PR 코드는 머지되기 전까지 러너에서 돌지 않음 |
 | `pull_request_target` 금지 | `CLAUDE.md` 규칙 | PR 코드를 base 저장소 권한으로 실행하는 트리거라 특히 위험 |
 | 저장소 확인 | 각 job의 `if: github.repository == 'NokOS-dev/NokOS'` | 포크에 복사된 워크플로가 실행되지 않음 |
-| 최소 권한 토큰 | `permissions: contents: read` | 작업 중 GITHUB_TOKEN으로 저장소를 바꿀 수 없음 |
+| 최소 권한 토큰 | `permissions: contents: read` | 작업 중 GITHUB_TOKEN으로 저장소를 바꿀 수 없음. GitHub 기본 러너에서 도는 `changes` 작업만 실행 기록을 읽으려고 `actions: read`를 더 가짐 |
 | 자격 증명 미보관 | `actions/checkout`의 `persist-credentials: false` | 토큰이 작업 디렉터리의 `.git/config`에 남지 않음 |
 | 시크릿 없음 | — | KVM 워크플로는 시크릿을 쓰지 않음. 앞으로도 이 러너 작업에는 시크릿을 넘기지 않음 |
 | 한 번에 하나 | `concurrency: kvm-host` | 메모리 10GB 서버에서 VM 작업이 겹치지 않음 |

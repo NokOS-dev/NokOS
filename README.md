@@ -6,7 +6,9 @@ NokOS는 Rust로 작성한 **쿠버네티스 워커 노드 전용 불변 OS**입
 
 ## 현재 상태
 
-**Phase 0 (준비)** — Cargo 워크스페이스와 크레이트 뼈대, 빌드 자동화(xtask), 빌더 컨테이너, CI를 갖췄습니다. 아직 부팅되는 OS는 없습니다.
+**Phase 1 (부팅 가능한 최소 OS)** 개발 중입니다. `nok-init`이 가상 머신에서 PID 1로 부팅해 초기 마운트와 로그까지 처리합니다(Ubuntu 커널 사용). 아직 설치할 수 있는 디스크 이미지는 없습니다.
+
+Phase 0의 작업(WBS 0.1~0.7)은 끝났습니다. 남은 것은 완료 기준 확인(새 개발자가 문서만 보고 1시간 안에 빌드와 테스트 실행)입니다.
 
 ## 빠른 시작
 
@@ -22,7 +24,7 @@ cargo xtask build        # nok-init, nokd, nokctl을 musl 정적 바이너리로
 - [개발 계획서](docs/plan.md) — 목표, 아키텍처, 로드맵, WBS
 - [개발 가이드](docs/development.md) — 빌드, 테스트, 빌더 컨테이너, VM 실행, 테스트 클러스터, CI
 - [자체 호스팅 러너 보안](docs/ci-runner-security.md)
-- [아키텍처 결정 기록(ADR)](docs/adr/) — 초기 13건 제안 상태, 새 결정은 [템플릿](docs/adr/000-template.md)을 복사해 작성
+- [아키텍처 결정 기록(ADR)](docs/adr/) — 초기 13건 중 12건 승인(004는 Phase 2 초 결정), 새 결정은 [템플릿](docs/adr/000-template.md)을 복사해 작성
 
 ## 라이선스
 
