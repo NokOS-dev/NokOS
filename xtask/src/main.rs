@@ -89,9 +89,9 @@ enum Cmd {
 
 #[derive(Debug, Subcommand)]
 enum TestCmd {
-    /// Boot nok-init as PID 1 under a pinned Ubuntu kernel and check the console.
+    /// Boot nok-init as PID 1 under the NokOS kernel and check the console.
     Vm {
-        /// Use this kernel instead of the pinned Ubuntu kernel.
+        /// Use this kernel instead of the last one built by `cargo xtask kernel`.
         #[arg(long)]
         kernel: Option<PathBuf>,
         #[arg(long, default_value_t = 300)]
