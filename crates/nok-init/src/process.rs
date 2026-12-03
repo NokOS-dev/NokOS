@@ -1,18 +1,27 @@
 //! Starting service processes and reaping children.
 
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
+use nix::sys::signal::SigSet;
 use rustix::process::{WaitOptions, wait};
 
 use crate::supervisor::{Exit, Spec};
 
 /// Starts a service and returns its PID.
 ///
-/// The standard library gives the child an empty signal mask, so the signals
-/// nok-init blocks are not blocked in services.
+/// The child would inherit the signals nok-init blocks, and a blocked SIGTERM
+/// never stops a service, so its signal mask is cleared.
 pub fn spawn(spec: &Spec) -> io::Result<u32> {
-    let child = Command::new(spec.path)
+    let mut command = Command::new(spec.path);
+    // SAFETY: the closure runs between fork and exec. It only calls
+    // pthread_sigmask, which is async-signal-safe, and does not allocate.
+    // Unblocking in nok-init around the spawn instead could lose a signal.
+    unsafe {
+        command.pre_exec(|| Ok(SigSet::empty().thread_set_mask()?));
+    }
+    let child = command
         .env_clear()
         .env("PATH", "/usr/bin:/usr/sbin")
         .stdin(Stdio::null())
