@@ -4,9 +4,116 @@
 //! API and update modules in one process. nokd may be restarted at any time;
 //! running containers must survive that (see docs/plan.md §4).
 
+mod auth;
+mod kmsg;
+mod pki;
+mod power;
+mod server;
+mod service;
+#[cfg(test)]
+mod tests;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Context;
+use clap::Parser;
+use nok_telemetry::LogBuffer;
+use tokio::net::TcpListener;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
+
+/// How long to wait before trying to open the management API again.
+const RETRY: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Parser)]
+#[command(name = "nokd", version, about = "NokOS node daemon")]
+struct Args {
+    /// Address of the management API.
+    #[arg(long, default_value = "[::]:50443")]
+    listen: SocketAddr,
+    /// CA that signs client certificates (PEM).
+    #[arg(long, default_value = "/var/lib/nok/pki/ca.crt")]
+    ca: PathBuf,
+    /// Certificate of this node (PEM).
+    #[arg(long, default_value = "/var/lib/nok/pki/node.crt")]
+    cert: PathBuf,
+    /// Private key of this node (PEM, mode 0600).
+    #[arg(long, default_value = "/var/lib/nok/pki/node.key")]
+    key: PathBuf,
+}
+
 fn main() -> anyhow::Result<()> {
-    nok_telemetry::init_logging("nokd")?;
-    tracing::info!(version = env!("CARGO_PKG_VERSION"), "nokd skeleton started");
-    // Phase 1 (WBS 1.10): management API with mTLS.
+    let args = Args::parse();
+    let logs = nok_telemetry::init_logging("nokd")?;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .context("start the async runtime")?
+        .block_on(run(args, logs))
+}
+
+async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
+    // Before anything else, so that an early SIGTERM also ends nokd cleanly.
+    let mut term = signal(SignalKind::terminate()).context("handle SIGTERM")?;
+    let mut int = signal(SignalKind::interrupt()).context("handle SIGINT")?;
+    tracing::info!(version = env!("CARGO_PKG_VERSION"), "nokd started");
+
+    let (stop, stopping) = watch::channel(false);
+    let api = tokio::spawn(management_api(args, logs, stopping));
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+    tracing::info!("nokd stopping");
+    let _ = stop.send(true);
+    if let Err(e) = api.await {
+        tracing::error!("management API task failed: {e}");
+    }
+    tracing::info!("nokd stopped");
     Ok(())
+}
+
+/// Keeps the management API open. Problems such as missing certificates keep it
+/// closed but never end nokd, which has other work to do.
+async fn management_api(args: Args, logs: LogBuffer, mut stopping: watch::Receiver<bool>) {
+    let mut last_error = String::new();
+    while !*stopping.borrow() {
+        if let Err(e) = open_api(&args, &logs, &stopping).await {
+            let error = format!("{e:#}");
+            // Logged once for each new problem, not at every retry.
+            if error != last_error {
+                tracing::error!("management API closed: {error}");
+                last_error = error;
+            }
+        }
+        let _ = tokio::time::timeout(RETRY, stopping.wait_for(|stop| *stop)).await;
+    }
+}
+
+async fn open_api(
+    args: &Args,
+    logs: &LogBuffer,
+    stopping: &watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let tls = pki::load(&pki::Paths {
+        ca: args.ca.clone(),
+        cert: args.cert.clone(),
+        key: args.key.clone(),
+    })?;
+    let listener = TcpListener::bind(args.listen)
+        .await
+        .with_context(|| format!("listen on {}", args.listen))?;
+    let service = service::Management {
+        power: power::NokInit,
+        logs: logs.clone(),
+        kmsg: PathBuf::from("/dev/kmsg"),
+        stopping: stopping.clone(),
+        streams: service::StreamSlots::default(),
+    };
+    server::serve(listener, tls, service, stopping.clone())
+        .await
+        .context("serve")
 }
