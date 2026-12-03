@@ -66,7 +66,7 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: nok-init을 PID 1로 부팅해 확인 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: nok-init을 PID 1로 부팅해 마운트와 로그 확인 | 권장 (없으면 TCG) |
 | `cargo xtask builder image / run` | 동작 | - |
 | `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7) | **필수** |
 | `kernel`, `rootfs`, `uki`, `disk`, `bench` | Phase 1 이후 | |
