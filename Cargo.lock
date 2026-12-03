@@ -604,8 +604,13 @@ version = "0.0.0"
 name = "nokctl"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "clap",
+ "nok-api",
+ "nok-telemetry",
+ "nokd",
+ "thiserror",
+ "tokio",
+ "tonic",
 ]
 
 [[package]]
