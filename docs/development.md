@@ -102,15 +102,15 @@ KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 c
 | 워크플로 | 러너 | 실행 시점 | 내용 |
 |---|---|---|---|
 | `ci.yml` | GitHub 기본 (`ubuntu-24.04`) | 모든 PR, `main` 푸시 | fmt, clippy, nextest, cargo-deny, musl 빌드 |
-| `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, NokOS 커널 빌드와 부팅 테스트, 테스트 클러스터 |
+| `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, NokOS 커널 빌드와 부팅 테스트. 테스트 클러스터는 수동 실행에서 선택할 때만 |
 
-클러스터 테스트(약 10분)는 `main` 푸시에서 `tests/cluster/`, `xtask/`, `kvm.yml`이 바뀌었을 때만 돕니다. 마지막으로 성공한 `main` 실행과 비교합니다. 클러스터가 다른 파일(예: Phase 3의 NokOS 워커)을 쓰기 시작하면 `changes` 작업의 경로 목록에 추가합니다.
+클러스터 테스트(약 10분)는 수동으로만 돌립니다. 지금은 Ubuntu 노드만 쓰므로 NokOS를 시험하지 않기 때문입니다. `tests/cluster/`나 `xtask/src/cluster.rs`를 고치면 직접 돌려 확인합니다. Phase 3에서 NokOS 워커를 추가할 때 자동 실행을 다시 정합니다.
 
 KVM 작업은 서버에 접속하지 않고 워크플로로 실행합니다.
 
 ```sh
-gh workflow run kvm.yml --ref <브랜치>              # 클러스터 포함
-gh workflow run kvm.yml --ref <브랜치> -f cluster=false
+gh workflow run kvm.yml --ref <브랜치>                  # 클러스터 제외
+gh workflow run kvm.yml --ref <브랜치> -f cluster=true  # 클러스터 포함
 gh run watch
 ```
 

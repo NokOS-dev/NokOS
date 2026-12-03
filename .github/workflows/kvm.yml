@@ -11,7 +11,7 @@ on:
       cluster:
         description: "Run the test cluster job (takes ~20 minutes)"
         type: boolean
-        default: true
+        default: false
   push:
     branches: [main]
 
@@ -45,53 +45,6 @@ env:
     fi
 
 jobs:
-  # Decides whether the (slow) cluster job runs. Runs no repository code.
-  changes:
-    name: cluster changes
-    if: github.repository == 'NokOS-dev/NokOS'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      cluster: ${{ steps.decide.outputs.cluster }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Decide
-        id: decide
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          INPUT_CLUSTER: ${{ inputs.cluster }}
-        run: |
-          if [ "$EVENT" = workflow_dispatch ]; then
-            echo "cluster=$INPUT_CLUSTER" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Compare with the last successful run, not the previous push: the
-          # concurrency group can drop a pending run, and a failed run must not
-          # hide its changes from the next one.
-          base=$(gh run list --workflow kvm.yml --branch main --event push \
-            --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
-          if [ -z "$base" ] || ! git merge-base --is-ancestor "$base" HEAD; then
-            echo "no usable base: running the cluster job"
-            echo "cluster=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          files=$(git diff --name-only --no-renames "$base" HEAD -- \
-            tests/cluster xtask .github/workflows/kvm.yml)
-          echo "base: $base"
-          echo "cluster files changed: ${files:-none}"
-          if [ -n "$files" ]; then
-            echo "cluster=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "cluster=false" >> "$GITHUB_OUTPUT"
-          fi
-
   builder-image:
     name: builder image (x86_64)
     if: github.repository == 'NokOS-dev/NokOS'
@@ -155,10 +108,11 @@ jobs:
 
   cluster:
     name: test cluster (WBS 0.7)
-    needs: [changes, kernel]
+    # Manual only: it runs Ubuntu nodes and does not test NokOS until Phase 3.
+    needs: kernel
     if: >-
       github.repository == 'NokOS-dev/NokOS' &&
-      needs.changes.outputs.cluster == 'true'
+      github.event_name == 'workflow_dispatch' && inputs.cluster
     runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 60
     steps:
