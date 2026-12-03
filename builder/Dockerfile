@@ -10,7 +10,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 RUN apt-get update && apt-get install -y --no-install-recommends \
         bc bison build-essential ca-certificates cpio curl dwarves flex git \
         libelf-dev libssl-dev xz-utils zstd \
-        musl-tools \
+        musl-tools protobuf-compiler \
         erofs-utils cryptsetup-bin dosfstools fdisk mtools \
         systemd-ukify sbsigntool \
         qemu-system-x86 qemu-system-arm qemu-utils ovmf swtpm \

@@ -3,8 +3,10 @@
 //! Every build step is reachable from here so CI and developers run the same
 //! commands (docs/plan.md §8).
 
+mod cc;
 mod cluster;
 mod kernel;
+mod proto;
 mod test_vm;
 mod util;
 mod vm;
@@ -48,6 +50,12 @@ enum Cmd {
         /// Generate and check the .config without building.
         #[arg(long)]
         config_only: bool,
+    },
+    /// Generate the management API code from its proto file (needs protoc).
+    Proto {
+        /// Only check that the committed code is up to date.
+        #[arg(long)]
+        check: bool,
     },
     /// Boot a kernel (and optional initramfs or disk) in QEMU with a serial console.
     Vm {
@@ -117,6 +125,7 @@ fn main() -> Result<()> {
             profile,
             config_only,
         } => kernel::run(profile, config_only),
+        Cmd::Proto { check } => proto::run(check),
         Cmd::Vm {
             arch,
             kernel,
@@ -243,6 +252,7 @@ pub(crate) fn build(arch: Arch, debug: bool) -> Result<()> {
     let mut cmd = Command::new(env_or("CARGO", "cargo"));
     cmd.current_dir(workspace_root())
         .args(["build", "--target", target]);
+    cc::configure(&mut cmd, arch)?;
     if !debug {
         cmd.arg("--release");
     }

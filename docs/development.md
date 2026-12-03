@@ -12,6 +12,13 @@
 
 macOS(Apple Silicon 포함)에서도 Rust 빌드·테스트와 musl 정적 빌드가 됩니다. musl 타깃은 `rust-lld`로 링크하므로 별도 크로스 링커가 필요 없습니다(`.cargo/config.toml`).
 
+TLS 암호화 크레이트 `ring`에 C 코드가 있어 musl 빌드에는 C 컴파일러가 필요합니다. `cargo xtask build`가 알아서 고릅니다.
+
+- 리눅스: `musl-gcc`(같은 CPU용) 또는 `clang`
+- macOS: `clang`(Xcode 명령줄 도구)과 `llvm-ar`(`rustup component add llvm-tools`)
+
+`cargo clippy --target x86_64-unknown-linux-musl`을 macOS에서 직접 실행할 때는 `xtask/src/cc.rs`의 `CC_`와 `CFLAGS_` 환경 변수를 지정합니다. nokd 시험은 인증서를 만들 때 `openssl` 명령을 씁니다.
+
 ## 2. 빌드와 테스트
 
 ```sh
@@ -66,8 +73,9 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단 확인(세 번 부팅). 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료 확인(다섯 번 부팅). 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
+| `cargo xtask proto` | 동작: 관리 API의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
 | `cargo xtask builder image / run` | 동작 | - |
 | `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7) | **필수** |
 | `rootfs`, `uki`, `disk`, `bench` | Phase 1 이후 | |

@@ -10,8 +10,19 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
+nok-api.workspace = true
 nok-telemetry.workspace = true
+rustix.workspace = true
+rustls-webpki = { workspace = true, features = ["alloc"] }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream.workspace = true
+tonic = { workspace = true, features = ["codegen", "server", "tls-ring"] }
 tracing.workspace = true
+
+[dev-dependencies]
+tonic = { workspace = true, features = ["channel"] }
 
 [lints]
 workspace = true

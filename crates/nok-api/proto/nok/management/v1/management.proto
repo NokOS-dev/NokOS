@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package nok.management.v1;
+
+// Node management API (docs/plan.md 5.9). Served only over mTLS. The client
+// certificate carries the caller's name and role.
+service ManagementService {
+  // Role: reader.
+  rpc GetVersion(GetVersionRequest) returns (GetVersionResponse);
+  // Role: reader.
+  rpc StreamLogs(StreamLogsRequest) returns (stream StreamLogsResponse);
+  // Role: operator. Returns once the request is accepted.
+  rpc Reboot(RebootRequest) returns (RebootResponse);
+  // Role: operator. Returns once the request is accepted.
+  rpc PowerOff(PowerOffRequest) returns (PowerOffResponse);
+}
+
+message GetVersionRequest {}
+
+message GetVersionResponse {
+  // Version of nokd.
+  string version = 1;
+}
+
+enum LogSource {
+  LOG_SOURCE_UNSPECIFIED = 0;
+  // Kernel log without the lines written by nok-init.
+  LOG_SOURCE_KERNEL = 1;
+  LOG_SOURCE_NOK_INIT = 2;
+  LOG_SOURCE_NOKD = 3;
+}
+
+message StreamLogsRequest {
+  // Required.
+  LogSource source = 1;
+  // How many past lines to send first, at most 10000. 0 means 100.
+  uint32 tail_lines = 2;
+  // Keep sending new lines. The server ends the stream after one hour.
+  bool follow = 3;
+}
+
+message StreamLogsResponse {
+  string line = 1;
+}
+
+message RebootRequest {}
+
+message RebootResponse {}
+
+message PowerOffRequest {}
+
+message PowerOffResponse {}
