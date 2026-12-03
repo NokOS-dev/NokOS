@@ -140,6 +140,17 @@ impl Supervisor {
         }
     }
 
+    /// Name and PID of each running service, in start order.
+    pub fn running(&self) -> Vec<(&'static str, u32)> {
+        self.services
+            .iter()
+            .filter_map(|s| match s.state {
+                State::Running { pid, .. } => Some((s.spec.name, pid)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Time until the next service is due, or `None` if nothing is waiting.
     pub fn next_start(&self, now: Instant) -> Option<Duration> {
         self.services
@@ -218,6 +229,17 @@ mod tests {
             assert!(start(&mut s, now + ms(199)).is_empty());
             assert_eq!(start(&mut s, now + ms(200)), ["b"]);
         }
+    }
+
+    #[test]
+    fn running_lists_only_running_services_in_start_order() {
+        let now = Instant::now();
+        let mut s = Supervisor::new(TWO, now);
+        assert!(s.running().is_empty());
+        start(&mut s, now);
+        assert_eq!(s.running(), [("a", 10), ("b", 11)]);
+        exit(&mut s, 10, Exit::Code(1), now);
+        assert_eq!(s.running(), [("b", 11)]);
     }
 
     #[test]
