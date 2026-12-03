@@ -13,9 +13,9 @@ publish = false
 [workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-nix = { version = "0.32", default-features = false, features = ["signal"] }
+nix = { version = "0.32", default-features = false, features = ["process", "signal"] }
 prometheus-client = "0.26"
-rustix = { version = "1", features = ["event", "mount", "process", "stdio"] }
+rustix = { version = "1", features = ["event", "fs", "mount", "process", "stdio", "system"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
