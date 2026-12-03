@@ -5,10 +5,12 @@
 //! nok-init's startup messages. The `supervised` example of nok-init takes the
 //! place of nokd and fails on purpose to test supervision.
 //!
-//! Three boots: one that must keep running, one that must reboot and one that must
-//! power off. QEMU exits for both of the last two, so the reason it reports over
-//! QMP tells them apart. A kernel panic also ends in a reset and is checked first.
+//! Boots that must keep running, reboot or power off. QEMU exits for both of the
+//! last two, so the reason it reports over QMP tells them apart. A kernel panic
+//! also ends in a reset and is checked first. The last boots run the real nokd,
+//! with certificates made for the test and without.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -26,16 +28,33 @@ const EXPECTED: &[&str] = &[
     "started as pid 1",
     "logging to /dev/kmsg",
     "early mounts: 9 ok, 0 failed",
+];
+
+/// Messages when the `supervised` example runs in place of nokd.
+const SUPERVISED: &[&str] = &[
     "nokd exited with code 3, restarting in 200 ms",
     "nokd was killed by signal 6, restarting in 400 ms",
     "supervised: run 3, 0 zombies",
+];
+
+/// Messages when the real nokd is asked to stop by a reboot.
+const NOKD_STOPS: &[&str] = &[
+    "shutdown: Reboot requested",
+    "shutdown: stopping nokd",
+    "nokd stopping",
+    "nokd stopped",
+    "shutdown: nokd exited with code 0",
+    "shutdown: all processes ended",
+    "shutdown: unmounted 8, 0 failed",
+    "shutdown: reboot now",
 ];
 
 /// One boot of the test.
 #[derive(Debug)]
 struct Case {
     name: &'static str,
-    /// Extra messages, in order, after [`EXPECTED`].
+    /// Messages after [`EXPECTED`], in order: from the service, then the rest.
+    service: &'static [&'static str],
     messages: &'static [&'static str],
     /// Why QEMU must end, or `None` if the machine must keep running.
     end: Option<&'static str>,
@@ -44,11 +63,13 @@ struct Case {
 const CASES: &[Case] = &[
     Case {
         name: "supervise",
+        service: SUPERVISED,
         messages: &[],
         end: None,
     },
     Case {
         name: "reboot",
+        service: SUPERVISED,
         messages: &[
             "shutdown: Reboot requested",
             "shutdown: stopping nokd",
@@ -61,6 +82,7 @@ const CASES: &[Case] = &[
     },
     Case {
         name: "poweroff",
+        service: SUPERVISED,
         messages: &[
             "supervised: ignoring SIGTERM, with an orphan",
             "shutdown: PowerOff requested",
@@ -73,6 +95,21 @@ const CASES: &[Case] = &[
             "shutdown: power off now",
         ],
         end: Some("guest-shutdown"),
+    },
+    Case {
+        name: "nokd",
+        service: &["nokd started", "management API listening"],
+        messages: NOKD_STOPS,
+        end: Some("guest-reset"),
+    },
+    Case {
+        name: "nokd-nocert",
+        service: &[
+            "nokd started",
+            "management API closed: cannot read /nonexistent",
+        ],
+        messages: NOKD_STOPS,
+        end: Some("guest-reset"),
     },
 ];
 
@@ -109,9 +146,35 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     let work = util::target_dir().join("xtask").join("test-vm");
     fs::create_dir_all(&work)?;
     let initrd = work.join("initramfs.cpio");
-    let binary = fs::read(&init).with_context(|| format!("read {}", init.display()))?;
-    let nokd = fs::read(&service).with_context(|| format!("read {}", service.display()))?;
-    fs::write(&initrd, initramfs(&binary, &nokd)?)?;
+    make_certificates(&work)?;
+    let read = |path: &Path| fs::read(path).with_context(|| format!("read {}", path.display()));
+    let files = [
+        ("init", 0o755, read(&init)?),
+        ("usr/bin/nokd", 0o755, read(&service)?),
+        (
+            "usr/bin/nokd-real",
+            0o755,
+            read(&init.with_file_name("nokd"))?,
+        ),
+        // The node certificate signs itself and is also the CA: no client
+        // connects in this test.
+        (
+            "var/lib/nok/pki/ca.crt",
+            0o644,
+            read(&work.join("node.crt"))?,
+        ),
+        (
+            "var/lib/nok/pki/node.crt",
+            0o644,
+            read(&work.join("node.crt"))?,
+        ),
+        (
+            "var/lib/nok/pki/node.key",
+            0o600,
+            read(&work.join("node.key"))?,
+        ),
+    ];
+    fs::write(&initrd, initramfs(&files)?)?;
 
     let kernel = match kernel {
         Some(k) => k,
@@ -196,7 +259,7 @@ fn boot(case: &Case, kernel: &Path, initrd: &Path, work: &Path, timeout: Duratio
     println!(
         "PASS {}: {} messages, {} ({:.1}s)",
         case.name,
-        EXPECTED.len() + case.messages.len(),
+        EXPECTED.len() + case.service.len() + case.messages.len(),
         case.end.unwrap_or("pid 1 still running"),
         start.elapsed().as_secs_f64()
     );
@@ -249,7 +312,7 @@ fn read_lossy(path: &Path) -> String {
 /// First expected message that is not on the console after the ones before it.
 fn missing(case: &Case, console: &str) -> Option<&'static str> {
     let mut rest = console;
-    for message in EXPECTED.iter().chain(case.messages) {
+    for message in EXPECTED.iter().chain(case.service).chain(case.messages) {
         match rest.split_once(message) {
             Some((_, after)) => rest = after,
             None => return Some(message),
@@ -258,12 +321,37 @@ fn missing(case: &Case, console: &str) -> Option<&'static str> {
     None
 }
 
-/// Builds an uncompressed newc cpio archive with `/dev/console`, `/init` and
-/// `/usr/bin/nokd`.
+/// Makes a new node certificate and key in the target directory.
+fn make_certificates(work: &Path) -> Result<()> {
+    let mut openssl = Command::new("openssl");
+    openssl.current_dir(work).args([
+        "req",
+        "-x509",
+        "-days",
+        "1",
+        "-nodes",
+        "-subj",
+        "/CN=nokos-test",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:P-256",
+        "-pkeyopt",
+        "ec_param_enc:named_curve",
+        "-keyout",
+        "node.key",
+        "-out",
+        "node.crt",
+    ]);
+    util::run(openssl)
+}
+
+/// Builds an uncompressed newc cpio archive with `/dev/console` and `files`
+/// (path, mode, contents).
 ///
 /// `/dev/console` must exist in the initramfs: the kernel opens it to give
 /// init its stdin/stdout/stderr, and devtmpfs is not mounted yet.
-pub fn initramfs(init: &[u8], nokd: &[u8]) -> Result<Vec<u8>> {
+pub fn initramfs(files: &[(&str, u32, Vec<u8>)]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut ino = 1;
     let mut entry = |name: &str, mode: u32, rdev: (u32, u32), data: &[u8]| -> Result<()> {
@@ -284,10 +372,16 @@ pub fn initramfs(init: &[u8], nokd: &[u8]) -> Result<Vec<u8>> {
     };
     entry("dev", 0o040755, (0, 0), &[])?;
     entry("dev/console", 0o020600, (5, 1), &[])?;
-    entry("init", 0o100755, (0, 0), init)?;
-    entry("usr", 0o040755, (0, 0), &[])?;
-    entry("usr/bin", 0o040755, (0, 0), &[])?;
-    entry("usr/bin/nokd", 0o100755, (0, 0), nokd)?;
+    let mut dirs = BTreeSet::new();
+    for (path, mode, data) in files {
+        // The kernel needs every parent directory before the file.
+        for (end, _) in path.match_indices('/') {
+            if dirs.insert(&path[..end]) {
+                entry(&path[..end], 0o040755, (0, 0), &[])?;
+            }
+        }
+        entry(path, 0o100000 | mode, (0, 0), data)?;
+    }
     entry("TRAILER!!!", 0, (0, 0), &[])?;
     Ok(out)
 }
@@ -326,7 +420,7 @@ mod tests {
     }
 
     fn good_console(case: &Case) -> String {
-        [EXPECTED, case.messages].concat().join("\n")
+        [EXPECTED, case.service, case.messages].concat().join("\n")
     }
 
     #[test]
@@ -334,8 +428,10 @@ mod tests {
         let case = case("supervise");
         assert_eq!(missing(case, ""), Some(EXPECTED[0]));
         assert_eq!(missing(case, EXPECTED[0]), Some(EXPECTED[1]));
-        assert_eq!(missing(case, &EXPECTED.join("\n")), None);
-        let reversed: Vec<_> = EXPECTED.iter().rev().copied().collect();
+        assert_eq!(missing(case, &EXPECTED.join("\n")), Some(SUPERVISED[0]));
+        let good = good_console(case);
+        assert_eq!(missing(case, &good), None);
+        let reversed: Vec<_> = good.lines().rev().collect();
         assert!(missing(case, &reversed.join("\n")).is_some());
     }
 
@@ -374,7 +470,12 @@ mod tests {
 
     #[test]
     fn initramfs_has_newc_entries_and_alignment() {
-        let archive = initramfs(b"#!fake", b"#!service").unwrap();
+        let files = [
+            ("init", 0o755, b"#!fake".to_vec()),
+            ("usr/bin/nokd", 0o755, b"#!service".to_vec()),
+            ("usr/bin/key", 0o600, b"key".to_vec()),
+        ];
+        let archive = initramfs(&files).unwrap();
         assert!(archive.starts_with(b"070701"));
         assert_eq!(archive.len() % 4, 0);
         let text = String::from_utf8_lossy(&archive);
@@ -382,11 +483,15 @@ mod tests {
             "dev\0",
             "dev/console\0",
             "init\0",
+            "usr\0",
+            "usr/bin\0",
             "usr/bin/nokd\0",
             "TRAILER!!!\0",
         ] {
-            assert!(text.contains(name), "missing {name:?}");
+            assert_eq!(text.matches(name).count(), 1, "{name:?}");
         }
+        let pos = text.find("usr/bin/key").unwrap();
+        assert_eq!(&text[pos - 110..pos][14..22], "00008180"); // mode 100600
         // dev/console is a character device 5:1.
         let pos = text.find("dev/console").unwrap();
         let header = &text[pos - 110..pos];
