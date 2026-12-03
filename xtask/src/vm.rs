@@ -31,6 +31,15 @@ pub struct DirectBoot<'a> {
     pub memory_mb: u32,
     /// Write the serial console to this file instead of stdio.
     pub serial_log: Option<PathBuf>,
+    pub forward: Option<Forward<'a>>,
+}
+
+/// Makes a TCP port of the VM reachable on 127.0.0.1 of this machine only.
+#[derive(Debug, Clone, Copy)]
+pub struct Forward<'a> {
+    pub host_port: u16,
+    /// Address and port in the VM.
+    pub guest: &'a str,
 }
 
 pub fn kvm_available() -> bool {
@@ -77,9 +86,12 @@ pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
         cmd.arg("-drive")
             .arg(format!("if=virtio,file={}", disk.display()));
     }
+    let forward = opts.forward.map_or_else(String::new, |f| {
+        format!(",hostfwd=tcp:127.0.0.1:{}-{}", f.host_port, f.guest)
+    });
     cmd.args([
         "-netdev",
-        "user,id=n0",
+        &format!("user,id=n0{forward}"),
         "-device",
         "virtio-net-pci,netdev=n0",
     ]);
@@ -104,8 +116,10 @@ mod tests {
             append: "quiet",
             memory_mb: 1024,
             serial_log: None,
+            forward: None,
         };
         let line = render(&direct_boot_command(&opts));
+        assert!(!line.contains("hostfwd"));
         assert!(line.starts_with("qemu-system-x86_64 "));
         assert!(line.contains("-kernel bzImage"));
         assert!(line.contains("-nographic"));
@@ -122,8 +136,13 @@ mod tests {
             append: "",
             memory_mb: 512,
             serial_log: Some(PathBuf::from("/tmp/console.log")),
+            forward: Some(Forward {
+                host_port: 1234,
+                guest: "10.0.2.15:50443",
+            }),
         };
         let line = render(&direct_boot_command(&opts));
+        assert!(line.contains("user,id=n0,hostfwd=tcp:127.0.0.1:1234-10.0.2.15:50443 "));
         assert!(line.contains("-serial file:/tmp/console.log"));
         assert!(!line.contains("-nographic"));
         assert!(line.contains("-initrd i"));

@@ -8,7 +8,8 @@
 //! Boots that must keep running, reboot or power off. QEMU exits for both of the
 //! last two, so the reason it reports over QMP tells them apart. A kernel panic
 //! also ends in a reset and is checked first. The last boots run the real nokd,
-//! with certificates made for the test and without.
+//! with certificates made for the test and without, and then reach it from outside
+//! the VM with nokctl.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -20,8 +21,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::kernel::Profile;
-use crate::util;
-use crate::vm::{self, Arch, DirectBoot};
+use crate::vm::{self, Arch, DirectBoot, Forward};
+use crate::{test_net, util};
 
 /// Messages nok-init prints on startup, in order.
 const EXPECTED: &[&str] = &[
@@ -58,6 +59,9 @@ struct Case {
     messages: &'static [&'static str],
     /// Why QEMU must end, or `None` if the machine must keep running.
     end: Option<&'static str>,
+    /// Address for [`test_net`], which runs after the messages of the service
+    /// and reboots the VM.
+    outside: Option<&'static str>,
 }
 
 const CASES: &[Case] = &[
@@ -66,6 +70,7 @@ const CASES: &[Case] = &[
         service: SUPERVISED,
         messages: &[],
         end: None,
+        outside: None,
     },
     Case {
         name: "reboot",
@@ -79,6 +84,7 @@ const CASES: &[Case] = &[
             "shutdown: reboot now",
         ],
         end: Some("guest-reset"),
+        outside: None,
     },
     Case {
         name: "poweroff",
@@ -95,12 +101,40 @@ const CASES: &[Case] = &[
             "shutdown: power off now",
         ],
         end: Some("guest-shutdown"),
+        outside: None,
     },
     Case {
         name: "nokd",
         service: &["nokd started", "management API listening"],
         messages: NOKD_STOPS,
         end: Some("guest-reset"),
+        outside: None,
+    },
+    Case {
+        name: "net-dhcp",
+        service: &[
+            "nokd started",
+            "network configured",
+            "supervised: address 10.0.2.15, gateway 10.0.2.2, dns 10.0.2.3",
+            // The second run takes over the address of the first one.
+            "nokd was killed by signal 9, restarting in 200 ms",
+            "nokd started",
+            "network configured",
+        ],
+        messages: NOKD_STOPS,
+        end: Some("guest-reset"),
+        outside: Some("10.0.2.15/24"),
+    },
+    Case {
+        name: "net-static",
+        service: &[
+            "nokd started",
+            "network configured",
+            "supervised: address 10.0.2.77, gateway 10.0.2.2, dns 10.0.2.3",
+        ],
+        messages: NOKD_STOPS,
+        end: Some("guest-reset"),
+        outside: Some("10.0.2.77/24"),
     },
     Case {
         name: "nokd-nocert",
@@ -110,6 +144,7 @@ const CASES: &[Case] = &[
         ],
         messages: NOKD_STOPS,
         end: Some("guest-reset"),
+        outside: None,
     },
 ];
 
@@ -146,7 +181,9 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     let work = util::target_dir().join("xtask").join("test-vm");
     fs::create_dir_all(&work)?;
     let initrd = work.join("initramfs.cpio");
-    make_certificates(&work)?;
+    let nokctl = test_net::build_nokctl()?;
+    let pki = std::path::absolute(work.join("pki"))?;
+    test_net::make_certificates(&pki)?;
     let read = |path: &Path| fs::read(path).with_context(|| format!("read {}", path.display()));
     let files = [
         ("init", 0o755, read(&init)?),
@@ -156,22 +193,16 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             0o755,
             read(&init.with_file_name("nokd"))?,
         ),
-        // The node certificate signs itself and is also the CA: no client
-        // connects in this test.
-        (
-            "var/lib/nok/pki/ca.crt",
-            0o644,
-            read(&work.join("node.crt"))?,
-        ),
+        ("var/lib/nok/pki/ca.crt", 0o644, read(&pki.join("ca.crt"))?),
         (
             "var/lib/nok/pki/node.crt",
             0o644,
-            read(&work.join("node.crt"))?,
+            read(&pki.join("node.crt"))?,
         ),
         (
             "var/lib/nok/pki/node.key",
             0o600,
-            read(&work.join("node.key"))?,
+            read(&pki.join("node.key"))?,
         ),
     ];
     fs::write(&initrd, initramfs(&files)?)?;
@@ -181,9 +212,16 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         None => built_kernel(&util::target_dir())?,
     };
 
+    let files = Files {
+        kernel: &kernel,
+        initrd: &initrd,
+        work: &work,
+        nokctl: &nokctl,
+        pki: &pki,
+    };
     let logs = CASES
         .iter()
-        .map(|case| boot(case, &kernel, &initrd, &work, timeout))
+        .map(|case| boot(case, &files, timeout))
         .collect::<Result<Vec<_>>>();
     // One file with all boots for the CI artifact, also after a failure.
     let all: Vec<String> = CASES
@@ -200,22 +238,44 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
-fn boot(case: &Case, kernel: &Path, initrd: &Path, work: &Path, timeout: Duration) -> Result<()> {
-    let log = work.join(format!("console-{}.log", case.name));
-    let qmp = work.join(format!("qmp-{}.log", case.name));
+/// What every boot uses.
+struct Files<'a> {
+    kernel: &'a Path,
+    initrd: &'a Path,
+    work: &'a Path,
+    nokctl: &'a Path,
+    pki: &'a Path,
+}
+
+fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
+    let log = files.work.join(format!("console-{}.log", case.name));
+    let qmp = files.work.join(format!("qmp-{}.log", case.name));
     let _ = fs::remove_file(&log);
+    let outside = test_net::Outside {
+        nokctl: files.nokctl,
+        pki: files.pki,
+        port: test_net::free_port()?,
+    };
+    let guest = case.outside.map(|address| {
+        let address = address.split('/').next().unwrap_or_default();
+        format!("{address}:50443")
+    });
     // `quiet` keeps informational kernel messages from interleaving with
     // nok-init's line on the shared console (seen on nokos-ci with KVM).
     // Warnings and panics are still printed.
     let append = format!("rdinit=/init quiet nok.test={}", case.name);
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
-        kernel,
-        initrd: Some(initrd),
+        kernel: files.kernel,
+        initrd: Some(files.initrd),
         disk: None,
         append: &append,
         memory_mb: 512,
         serial_log: Some(log.clone()),
+        forward: guest.as_deref().map(|guest| Forward {
+            host_port: outside.port,
+            guest,
+        }),
     });
     cmd.args(["-qmp", "stdio"])
         .stdin(Stdio::piped())
@@ -229,9 +289,20 @@ fn boot(case: &Case, kernel: &Path, initrd: &Path, work: &Path, timeout: Duratio
     }
 
     let start = Instant::now();
+    let mut to_check = case.outside;
+    let mut checked = Ok(());
     let exited = loop {
         if child.try_wait()?.is_some() {
             break true;
+        }
+        if let Some(address) = to_check
+            && missing_of(&[EXPECTED, case.service], &read_lossy(&log)).is_none()
+        {
+            to_check = None;
+            checked = outside.check(address);
+            if checked.is_err() {
+                let _ = child.kill();
+            }
         }
         let up = case.end.is_none() && missing(case, &read_lossy(&log)).is_none();
         if up || start.elapsed() > timeout {
@@ -248,7 +319,8 @@ fn boot(case: &Case, kernel: &Path, initrd: &Path, work: &Path, timeout: Duratio
 
     let console = read_lossy(&log);
     let reason = exited.then(|| shutdown_reason(&read_lossy(&qmp)));
-    if let Err(e) = judge(case, &console, reason.as_ref().map(|r| r.as_deref())) {
+    let judged = judge(case, &console, reason.as_ref().map(|r| r.as_deref()));
+    if let Err(e) = checked.and(judged) {
         eprintln!("---- console (last 40 lines) ----");
         let lines: Vec<&str> = console.lines().collect();
         for l in &lines[lines.len().saturating_sub(40)..] {
@@ -311,39 +383,18 @@ fn read_lossy(path: &Path) -> String {
 
 /// First expected message that is not on the console after the ones before it.
 fn missing(case: &Case, console: &str) -> Option<&'static str> {
+    missing_of(&[EXPECTED, case.service, case.messages], console)
+}
+
+fn missing_of(groups: &[&[&'static str]], console: &str) -> Option<&'static str> {
     let mut rest = console;
-    for message in EXPECTED.iter().chain(case.service).chain(case.messages) {
+    for message in groups.iter().copied().flatten() {
         match rest.split_once(message) {
             Some((_, after)) => rest = after,
             None => return Some(message),
         }
     }
     None
-}
-
-/// Makes a new node certificate and key in the target directory.
-fn make_certificates(work: &Path) -> Result<()> {
-    let mut openssl = Command::new("openssl");
-    openssl.current_dir(work).args([
-        "req",
-        "-x509",
-        "-days",
-        "1",
-        "-nodes",
-        "-subj",
-        "/CN=nokos-test",
-        "-newkey",
-        "ec",
-        "-pkeyopt",
-        "ec_paramgen_curve:P-256",
-        "-pkeyopt",
-        "ec_param_enc:named_curve",
-        "-keyout",
-        "node.key",
-        "-out",
-        "node.crt",
-    ]);
-    util::run(openssl)
 }
 
 /// Builds an uncompressed newc cpio archive with `/dev/console` and `files`
