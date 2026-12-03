@@ -73,12 +73,27 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료 확인(다섯 번 부팅). 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, VM 밖에서 nokctl로 접속과 재부팅 확인(일곱 번 부팅). 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask proto` | 동작: 관리 API의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
 | `cargo xtask builder image / run` | 동작 | - |
 | `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7) | **필수** |
 | `rootfs`, `uki`, `disk`, `bench` | Phase 1 이후 | |
+
+### 노드 네트워크 (WBS 1.6)
+
+nokd가 첫 번째 네트워크 카드를 켜고 DHCP로 주소를 받습니다. 머신 설정(1.5)이 생기기 전까지는 nokd 실행 옵션으로 바꿉니다.
+
+| 옵션 | 뜻 |
+|---|---|
+| `--net-interface eth1` | 사용할 네트워크 카드 |
+| `--net-address 10.0.0.5/24` | 정적 IP. 없으면 DHCP |
+| `--net-gateway 10.0.0.1` | 정적 IP의 게이트웨이 |
+| `--net-dns 10.0.0.2` | 정적 IP의 DNS 서버. 세 개까지 |
+
+DNS 서버는 `/run/nok/resolv.conf`에 씁니다. 루트 파일 시스템(1.9)에서 `/etc/resolv.conf`를 이 파일에 연결해야 합니다. nok-init가 시작하지 않은 nokd는 네트워크를 바꾸지 않습니다.
+
+`cargo xtask test vm`은 VM의 관리 API를 이 컴퓨터의 127.0.0.1에만 엽니다. `openssl`과 `curl` 명령이 필요합니다.
 
 ### nokctl (WBS 1.11)
 
