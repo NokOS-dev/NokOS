@@ -1,9 +1,8 @@
 //! `cargo xtask test vm`: boot test for nok-init as PID 1.
 //!
-//! Packs the static nok-init binary as `/init` in an initramfs, boots a pinned
-//! Ubuntu kernel in QEMU and checks the serial console for nok-init's startup
-//! messages. Until NokOS has its own kernel (WBS 1.1) this uses the distro kernel
-//! workaround from docs/plan.md §10.
+//! Packs the static nok-init binary as `/init` in an initramfs, boots the
+//! NokOS kernel (`cargo xtask kernel`) in QEMU and checks the serial console for
+//! nok-init's startup messages.
 
 use std::fs;
 use std::io::Write;
@@ -12,15 +11,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::util::{self, Pinned};
+use crate::kernel::Profile;
+use crate::util;
 use crate::vm::{self, Arch, DirectBoot};
-
-/// Ubuntu 26.04 cloud image kernel (generic flavour), pinned by date and hash.
-pub const UBUNTU_KERNEL: Pinned = Pinned {
-    url: "https://cloud-images.ubuntu.com/resolute/20261108/unpacked/resolute-server-cloudimg-amd64-vmlinuz-generic",
-    sha256: "646f7e41faa4b7c8899deee5f725c39eb46987977b5d0ab4340deb3463d9de86",
-    file: "resolute-20261108-amd64-vmlinuz-generic",
-};
 
 /// Messages nok-init prints on startup, in order.
 const EXPECTED: &[&str] = &[
@@ -53,7 +46,7 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
 
     let kernel = match kernel {
         Some(k) => k,
-        None => util::fetch(&UBUNTU_KERNEL)?,
+        None => built_kernel(&util::target_dir())?,
     };
 
     let mut cmd = vm::direct_boot_command(&DirectBoot {
@@ -114,6 +107,21 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     }
 }
 
+/// Most recently built NokOS kernel: built directly, or in the builder
+/// container, which has its own target directory.
+fn built_kernel(target: &Path) -> Result<PathBuf> {
+    [target.to_path_buf(), target.join("builder")]
+        .iter()
+        .map(|dir| Profile::VirtX86_64.built_image(dir))
+        .filter_map(|image| Some((fs::metadata(&image).ok()?.modified().ok()?, image)))
+        .max()
+        .map(|(_, image)| image)
+        .context(
+            "no NokOS kernel found. Build it with \
+             `cargo xtask builder run cargo xtask kernel`, or pass --kernel",
+        )
+}
+
 /// Console output so far; tolerates bytes that are not UTF-8.
 fn console(log: &Path) -> String {
     fs::read(log)
@@ -165,6 +173,25 @@ fn pad4(buf: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_kernel_picks_the_newest_image() {
+        let dir = std::env::temp_dir().join(format!("xtask-kernel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(built_kernel(&dir).is_err());
+
+        let host = Profile::VirtX86_64.built_image(&dir);
+        let builder = Profile::VirtX86_64.built_image(&dir.join("builder"));
+        for (image, secs) in [(&host, 2), (&builder, 1)] {
+            fs::create_dir_all(image.parent().unwrap()).unwrap();
+            let time = std::time::UNIX_EPOCH + Duration::from_secs(secs);
+            fs::File::create(image).unwrap().set_modified(time).unwrap();
+        }
+        assert_eq!(built_kernel(&dir).unwrap(), host);
+        fs::remove_file(&host).unwrap();
+        assert_eq!(built_kernel(&dir).unwrap(), builder);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn missing_reports_the_first_absent_message() {
