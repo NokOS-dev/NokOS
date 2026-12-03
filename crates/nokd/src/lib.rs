@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod kmsg;
+pub mod network;
 pub mod pki;
 pub mod power;
 pub mod server;
