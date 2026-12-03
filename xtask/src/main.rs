@@ -7,6 +7,9 @@ mod cc;
 mod cluster;
 mod kernel;
 mod proto;
+mod test_net;
+#[path = "../../crates/nokd/src/test_pki.rs"]
+mod test_pki;
 mod test_vm;
 mod util;
 mod vm;
@@ -143,6 +146,7 @@ fn main() -> Result<()> {
                 append: &append,
                 memory_mb,
                 serial_log: None,
+                forward: None,
             });
             if dry_run {
                 println!("{}", render(&cmd));

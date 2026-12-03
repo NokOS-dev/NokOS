@@ -9,8 +9,13 @@
 //!
 //! With `nok.test=nokd` or `nok.test=nokd-nocert` it becomes the real nokd instead,
 //! and a helper process asks PID 1 to reboot a few seconds later.
+//!
+//! With `nok.test=net-dhcp` or `nok.test=net-static` it also becomes the real nokd. A
+//! helper then prints the network settings and, for DHCP, kills nokd once to test a
+//! restart. The test reboots the machine from outside.
 
 use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio, exit};
 use std::thread::sleep;
@@ -51,14 +56,23 @@ fn main() {
             signals::ask_reboot();
             forever();
         }
+        Some("show-network") => {
+            show_network();
+            return;
+        }
+        Some("show-network-and-kill") => {
+            show_network();
+            signals::kill_parent();
+            return;
+        }
         _ => {}
     }
     let cmdline = fs::read_to_string("/proc/cmdline").expect("read command line");
     let words: Vec<_> = cmdline.split_whitespace().collect();
     if words.contains(&"nok.test=nokd") {
-        become_nokd(&[]);
+        become_nokd(Some("reboot-later"), &[]);
     } else if words.contains(&"nok.test=nokd-nocert") {
-        become_nokd(&["--cert", "/nonexistent"]);
+        become_nokd(Some("reboot-later"), &["--cert", "/nonexistent"]);
     }
     let run = fs::read_to_string(COUNTER)
         .ok()
@@ -66,6 +80,16 @@ fn main() {
         .unwrap_or(0)
         + 1;
     fs::write(COUNTER, run.to_string()).expect("write run counter");
+    if words.contains(&"nok.test=net-dhcp") {
+        become_nokd((run == 1).then_some("show-network-and-kill"), &[]);
+    } else if words.contains(&"nok.test=net-static") {
+        let args = [
+            "--net-address=10.0.2.77/24",
+            "--net-gateway=10.0.2.2",
+            "--net-dns=10.0.2.3",
+        ];
+        become_nokd(Some("show-network"), &args);
+    }
     match run {
         1 => {
             let me = env::current_exe().expect("own path");
@@ -93,14 +117,49 @@ fn main() {
 
 /// Keeps the PID, so nok-init supervises the real nokd.
 #[expect(clippy::zombie_processes, reason = "the machine reboots first")]
-fn become_nokd(args: &[&str]) -> ! {
+fn become_nokd(helper: Option<&str>, args: &[&str]) -> ! {
     let me = env::current_exe().expect("own path");
-    Command::new(me)
-        .arg("reboot-later")
-        .spawn()
-        .expect("helper process");
+    if let Some(helper) = helper {
+        Command::new(me)
+            .arg(helper)
+            .spawn()
+            .expect("helper process");
+    }
     let error = Command::new("/usr/bin/nokd-real").args(args).exec();
     panic!("cannot run nokd: {error}");
+}
+
+/// Waits until the network is set up and prints it in one line.
+fn show_network() {
+    for _ in 0..600 {
+        if let Some((address, gateway, dns)) = network() {
+            // Lets nokd log its own message first.
+            sleep(Duration::from_secs(1));
+            println!("supervised: address {address}, gateway {gateway}, dns {dns}");
+            return;
+        }
+        sleep(Duration::from_millis(100));
+    }
+    panic!("no network");
+}
+
+fn network() -> Option<(IpAddr, Ipv4Addr, String)> {
+    let resolv = fs::read_to_string("/run/nok/resolv.conf").ok()?;
+    let dns = resolv.lines().find_map(|l| l.strip_prefix("nameserver "))?;
+    // Interface, destination, gateway and more; the default route has
+    // destination 0. Numbers are in the byte order of the machine.
+    let routes = fs::read_to_string("/proc/net/route").ok()?;
+    let gateway = routes.lines().find_map(|line| {
+        let mut words = line.split_whitespace().skip(1);
+        let destination = words.next()?;
+        let gateway = u32::from_str_radix(words.next()?, 16).ok()?;
+        (destination == "00000000").then(|| Ipv4Addr::from(gateway.to_ne_bytes()))
+    })?;
+    // Nothing is sent; the kernel only picks the route and the source address.
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let address = socket.local_addr().ok()?.ip();
+    Some((address, gateway, dns.to_owned()))
 }
 
 fn forever() -> ! {
@@ -138,6 +197,10 @@ mod signals {
     pub fn ask_power_off() {
         kill(Pid::from_raw(1), Signal::SIGUSR2).expect("signal PID 1");
     }
+
+    pub fn kill_parent() {
+        kill(Pid::parent(), Signal::SIGKILL).expect("kill nokd");
+    }
 }
 
 /// Runs only as a service on Linux; this lets it compile elsewhere.
@@ -146,6 +209,7 @@ mod signals {
     pub fn ignore_term() {}
     pub fn ask_reboot() {}
     pub fn ask_power_off() {}
+    pub fn kill_parent() {}
 }
 
 fn zombies() -> usize {

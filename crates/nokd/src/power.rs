@@ -14,15 +14,19 @@ pub trait Power: Send + Sync + 'static {
     fn request(&self, action: Action) -> io::Result<()>;
 }
 
+/// nok-init starts nokd itself. Run by hand on another system, nokd must not
+/// signal that system's PID 1 or change its network.
+pub fn started_by_init() -> bool {
+    getppid() == Some(Pid::INIT)
+}
+
 /// Sends the signals that nok-init understands.
 #[derive(Debug)]
 pub struct NokInit;
 
 impl Power for NokInit {
     fn request(&self, action: Action) -> io::Result<()> {
-        // nok-init starts nokd itself. Run by hand on another system, nokd must
-        // not signal that system's PID 1.
-        if getppid() != Some(Pid::INIT) {
+        if !started_by_init() {
             return Err(io::Error::other("nokd was not started by nok-init"));
         }
         let signal = match action {

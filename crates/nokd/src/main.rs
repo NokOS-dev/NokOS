@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use nok_telemetry::LogBuffer;
+use nokd::network::NetworkArgs;
 use nokd::{pki, power, server, service};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -18,6 +19,9 @@ use tokio::sync::watch;
 
 /// How long to wait before trying to open the management API again.
 const RETRY: Duration = Duration::from_secs(10);
+/// The root file system is read-only; /etc/resolv.conf will be a link to this.
+#[cfg(target_os = "linux")]
+const RESOLV_CONF: &str = "/run/nok/resolv.conf";
 
 #[derive(Debug, Parser)]
 #[command(name = "nokd", version, about = "NokOS node daemon")]
@@ -34,6 +38,8 @@ struct Args {
     /// Private key of this node (PEM, mode 0600).
     #[arg(long, default_value = "/var/lib/nok/pki/node.key")]
     key: PathBuf,
+    #[command(flatten)]
+    network: NetworkArgs,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -54,6 +60,7 @@ async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "nokd started");
 
     let (stop, stopping) = watch::channel(false);
+    let network = tokio::spawn(network(args.network.clone(), stopping.clone()));
     let api = tokio::spawn(management_api(args, logs, stopping));
     tokio::select! {
         _ = term.recv() => {}
@@ -64,8 +71,27 @@ async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
     if let Err(e) = api.await {
         tracing::error!("management API task failed: {e}");
     }
+    if let Err(e) = network.await {
+        tracing::error!("network task failed: {e}");
+    }
     tracing::info!("nokd stopped");
     Ok(())
+}
+
+/// Keeps the node network working. Wrong settings leave it off but never end
+/// nokd.
+async fn network(args: NetworkArgs, stopping: watch::Receiver<bool>) {
+    if !power::started_by_init() {
+        tracing::warn!("not started by nok-init: the network is left alone");
+        return;
+    }
+    match args.settings() {
+        #[cfg(target_os = "linux")]
+        Ok(settings) => nok_net::run(settings, PathBuf::from(RESOLV_CONF), stopping).await,
+        #[cfg(not(target_os = "linux"))]
+        Ok(_) => drop(stopping),
+        Err(e) => tracing::error!("wrong network settings: {e}"),
+    }
 }
 
 /// Keeps the management API open. Problems such as missing certificates keep it
