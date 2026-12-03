@@ -3,8 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,6 +22,7 @@ use crate::pki::{self, Paths};
 use crate::power::{Action, Power};
 use crate::server;
 use crate::service::{Management, StreamSlots};
+use crate::test_pki::{client_san, make_ca, make_cert};
 
 const DEADLINE: Duration = Duration::from_secs(20);
 
@@ -42,86 +42,6 @@ impl Power for FakePower {
     }
 }
 
-fn openssl(dir: &Path, args: &[&str]) {
-    let status = Command::new("openssl")
-        .current_dir(dir)
-        .args(args)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .expect("the openssl command is needed for this test");
-    assert!(status.success(), "openssl {args:?}");
-}
-
-/// LibreSSL (macOS) needs the last option to write keys that rustls can read.
-const NEW_KEY: [&str; 7] = [
-    "-newkey",
-    "ec",
-    "-nodes",
-    "-pkeyopt",
-    "ec_paramgen_curve:P-256",
-    "-pkeyopt",
-    "ec_param_enc:named_curve",
-];
-
-fn make_ca(dir: &Path, name: &str) {
-    let config = "[req]\ndistinguished_name=dn\nprompt=no\nx509_extensions=v3\n\
-                  [dn]\nCN=test ca\n[v3]\nbasicConstraints=critical,CA:TRUE\n";
-    fs::write(dir.join("ca.cnf"), config).unwrap();
-    let (key, cert) = (format!("{name}.key"), format!("{name}.crt"));
-    let mut args = vec!["req", "-x509", "-days", "1", "-config", "ca.cnf"];
-    args.extend(NEW_KEY);
-    args.extend(["-keyout", &key, "-out", &cert]);
-    openssl(dir, &args);
-}
-
-fn make_cert(dir: &Path, ca: &str, name: &str, usage: &str, san: &str) {
-    let mut ext = format!("basicConstraints=CA:FALSE\nextendedKeyUsage={usage}\n");
-    if !san.is_empty() {
-        ext += &format!("subjectAltName={san}\n");
-    }
-    let (key, csr, crt) = (
-        format!("{name}.key"),
-        format!("{name}.csr"),
-        format!("{name}.crt"),
-    );
-    let (ext_file, ca_crt, ca_key) = (
-        format!("{name}.ext"),
-        format!("{ca}.crt"),
-        format!("{ca}.key"),
-    );
-    fs::write(dir.join(&ext_file), ext).unwrap();
-    let mut args = vec!["req", "-new", "-subj", "/CN=test", "-config", "ca.cnf"];
-    args.extend(NEW_KEY);
-    args.extend(["-keyout", &key, "-out", &csr]);
-    openssl(dir, &args);
-    openssl(
-        dir,
-        &[
-            "x509",
-            "-req",
-            "-days",
-            "1",
-            "-sha256",
-            "-in",
-            &csr,
-            "-CA",
-            &ca_crt,
-            "-CAkey",
-            &ca_key,
-            "-CAcreateserial",
-            "-extfile",
-            &ext_file,
-            "-out",
-            &crt,
-        ],
-    );
-}
-
-fn client_san(role: &str) -> String {
-    format!("URI:urn:nokos:user:{role}-user,URI:urn:nokos:role:{role}")
-}
-
 struct Node {
     dir: PathBuf,
     port: u16,
@@ -138,10 +58,6 @@ impl Node {
         fs::create_dir_all(&dir).unwrap();
         make_ca(&dir, "ca");
         make_cert(&dir, "ca", "node", "serverAuth", "DNS:localhost");
-        // openssl versions differ in the mode of new keys.
-        let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
-        fs::set_permissions(dir.join("node.key"), private).unwrap();
-
         let tls = pki::load(&Paths {
             ca: dir.join("ca.crt"),
             cert: dir.join("node.crt"),

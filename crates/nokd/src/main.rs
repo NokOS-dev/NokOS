@@ -4,15 +4,6 @@
 //! API and update modules in one process. nokd may be restarted at any time;
 //! running containers must survive that (see docs/plan.md §4).
 
-mod auth;
-mod kmsg;
-mod pki;
-mod power;
-mod server;
-mod service;
-#[cfg(test)]
-mod tests;
-
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -20,6 +11,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use nok_telemetry::LogBuffer;
+use nokd::{pki, power, server, service};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
