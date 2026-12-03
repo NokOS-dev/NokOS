@@ -2,11 +2,13 @@
 //!
 //! Packs the static nok-init binary as `/init` in an initramfs, boots the
 //! NokOS kernel (`cargo xtask kernel`) in QEMU and checks the serial console for
-//! nok-init's startup messages.
+//! nok-init's startup messages. The `supervised` example of nok-init takes the
+//! place of nokd and fails on purpose to test supervision.
 
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -20,6 +22,9 @@ const EXPECTED: &[&str] = &[
     "started as pid 1",
     "logging to /dev/kmsg",
     "early mounts: 9 ok, 0 failed",
+    "nokd exited with code 3, restarting in 200 ms",
+    "nokd was killed by signal 6, restarting in 400 ms",
+    "supervised: run 3, 0 zombies",
 ];
 
 /// How long nok-init must keep running after the last message.
@@ -35,6 +40,20 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         .join("release")
         .join("nok-init");
 
+    let mut cargo = Command::new(util::env_or("CARGO", "cargo"));
+    cargo.current_dir(util::workspace_root()).args([
+        "build",
+        "--release",
+        "--package",
+        "nok-init",
+        "--example",
+        "supervised",
+        "--target",
+        Arch::X86_64.musl_target(),
+    ]);
+    util::run(cargo)?;
+    let service = init.with_file_name("examples").join("supervised");
+
     let work = util::target_dir().join("xtask").join("test-vm");
     fs::create_dir_all(&work)?;
     let initrd = work.join("initramfs.cpio");
@@ -42,7 +61,8 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     let _ = fs::remove_file(&log);
 
     let binary = fs::read(&init).with_context(|| format!("read {}", init.display()))?;
-    fs::write(&initrd, initramfs(&binary)?)?;
+    let nokd = fs::read(&service).with_context(|| format!("read {}", service.display()))?;
+    fs::write(&initrd, initramfs(&binary, &nokd)?)?;
 
     let kernel = match kernel {
         Some(k) => k,
@@ -134,11 +154,12 @@ fn missing(console: &str) -> Option<&'static str> {
     EXPECTED.iter().copied().find(|m| !console.contains(m))
 }
 
-/// Builds an uncompressed newc cpio archive with `/dev/console` and `/init`.
+/// Builds an uncompressed newc cpio archive with `/dev/console`, `/init` and
+/// `/usr/bin/nokd`.
 ///
 /// `/dev/console` must exist in the initramfs: the kernel opens it to give
 /// init its stdin/stdout/stderr, and devtmpfs is not mounted yet.
-pub fn initramfs(init: &[u8]) -> Result<Vec<u8>> {
+pub fn initramfs(init: &[u8], nokd: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut ino = 1;
     let mut entry = |name: &str, mode: u32, rdev: (u32, u32), data: &[u8]| -> Result<()> {
@@ -160,6 +181,9 @@ pub fn initramfs(init: &[u8]) -> Result<Vec<u8>> {
     entry("dev", 0o040755, (0, 0), &[])?;
     entry("dev/console", 0o020600, (5, 1), &[])?;
     entry("init", 0o100755, (0, 0), init)?;
+    entry("usr", 0o040755, (0, 0), &[])?;
+    entry("usr/bin", 0o040755, (0, 0), &[])?;
+    entry("usr/bin/nokd", 0o100755, (0, 0), nokd)?;
     entry("TRAILER!!!", 0, (0, 0), &[])?;
     Ok(out)
 }
@@ -202,11 +226,17 @@ mod tests {
 
     #[test]
     fn initramfs_has_newc_entries_and_alignment() {
-        let archive = initramfs(b"#!fake").unwrap();
+        let archive = initramfs(b"#!fake", b"#!service").unwrap();
         assert!(archive.starts_with(b"070701"));
         assert_eq!(archive.len() % 4, 0);
         let text = String::from_utf8_lossy(&archive);
-        for name in ["dev\0", "dev/console\0", "init\0", "TRAILER!!!\0"] {
+        for name in [
+            "dev\0",
+            "dev/console\0",
+            "init\0",
+            "usr/bin/nokd\0",
+            "TRAILER!!!\0",
+        ] {
             assert!(text.contains(name), "missing {name:?}");
         }
         // dev/console is a character device 5:1.
