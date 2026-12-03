@@ -58,7 +58,7 @@ cargo xtask vm --kernel path/to/bzImage --initrd path/to/initramfs.cpio.gz
 cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 ```
 
-`/dev/kvm`이 있으면 KVM 가속, 없으면 TCG(소프트웨어 에뮬레이션)로 실행합니다. 디스크 이미지 조립(`xtask disk`)은 Phase 1에서 추가되며, 그 전에는 배포판 커널로 nok-init를 띄워 볼 수 있습니다(계획서 10장 우회로).
+`/dev/kvm`이 있으면 KVM 가속, 없으면 TCG(소프트웨어 에뮬레이션)로 실행합니다. 디스크 이미지 조립(`xtask disk`)은 Phase 1에서 추가되며, 그 전에는 `cargo xtask test vm`으로 NokOS 커널에서 nok-init를 띄워 볼 수 있습니다.
 
 ## 5. xtask 명령 현황
 
@@ -66,7 +66,7 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: nok-init을 PID 1로 부팅해 마운트와 로그 확인 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트와 로그 확인. 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask builder image / run` | 동작 | - |
 | `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7) | **필수** |
@@ -77,7 +77,7 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 ```sh
 cargo xtask builder run cargo xtask kernel                  # 받기, 설정 검사, 빌드
 cargo xtask builder run cargo xtask kernel --config-only    # 설정 검사까지만
-cargo xtask test vm --kernel target/builder/kernel/virt-x86_64/arch/x86/boot/bzImage
+cargo xtask test vm                                         # 가장 최근에 빌드한 커널로 부팅
 ```
 
 `kernel/base.config`(공통)와 `kernel/profiles/virt-x86_64.config`(QEMU/KVM)를 tinyconfig에 합칩니다. 조각에 적은 값이 최종 `.config`와 다르면 실패합니다. 대부분 그 옵션이 의존하는 다른 옵션이 빠진 경우입니다. 결과물은 `target/kernel/`(빌더 안에서는 `target/builder/kernel/`)에 생깁니다.
@@ -102,7 +102,7 @@ KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 c
 | 워크플로 | 러너 | 실행 시점 | 내용 |
 |---|---|---|---|
 | `ci.yml` | GitHub 기본 (`ubuntu-24.04`) | 모든 PR, `main` 푸시 | fmt, clippy, nextest, cargo-deny, musl 빌드 |
-| `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, VM 부팅 테스트, 커널 빌드와 부팅. 테스트 클러스터는 수동 실행에서 선택할 때만 |
+| `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, NokOS 커널 빌드와 부팅 테스트. 테스트 클러스터는 수동 실행에서 선택할 때만 |
 
 클러스터 테스트(약 10분)는 수동으로만 돌립니다. 지금은 Ubuntu 노드만 쓰므로 NokOS를 시험하지 않기 때문입니다. `tests/cluster/`나 `xtask/src/cluster.rs`를 고치면 직접 돌려 확인합니다. Phase 3에서 NokOS 워커를 추가할 때 자동 실행을 다시 정합니다.
 

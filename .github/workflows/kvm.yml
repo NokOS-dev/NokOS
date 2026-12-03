@@ -74,34 +74,6 @@ jobs:
         if: always()
         run: bash -c "$RESTORE_OWNERSHIP"
 
-  vm-boot:
-    name: VM boot test
-    if: github.repository == 'NokOS-dev/NokOS'
-    runs-on: [self-hosted, linux, x64, kvm]
-    timeout-minutes: 20
-    steps:
-      - name: Restore workspace ownership (before checkout)
-        run: bash -c "$RESTORE_OWNERSHIP"
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Toolchain
-        run: |
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" toolchain install
-      - name: Boot nok-init as PID 1
-        run: cargo xtask test vm --timeout-secs 120
-      - name: Upload console log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: vm-boot-console
-          path: target/xtask/test-vm/console.log
-          if-no-files-found: ignore
-      - name: Restore workspace ownership
-        if: always()
-        run: bash -c "$RESTORE_OWNERSHIP"
-
   # Build and boot share one job: checkout in a later job would delete target/.
   kernel:
     name: kernel build and boot (WBS 1.1)
@@ -122,9 +94,7 @@ jobs:
       - name: Build kernel inside the builder
         run: cargo xtask builder run cargo xtask kernel
       - name: Boot nok-init on the NokOS kernel
-        run: >-
-          cargo xtask test vm --timeout-secs 120
-          --kernel target/builder/kernel/virt-x86_64/arch/x86/boot/bzImage
+        run: cargo xtask test vm --timeout-secs 120
       - name: Upload console log
         if: always()
         uses: actions/upload-artifact@v4
@@ -139,7 +109,7 @@ jobs:
   cluster:
     name: test cluster (WBS 0.7)
     # Manual only: it runs Ubuntu nodes and does not test NokOS until Phase 3.
-    needs: vm-boot
+    needs: kernel
     if: >-
       github.repository == 'NokOS-dev/NokOS' &&
       github.event_name == 'workflow_dispatch' && inputs.cluster

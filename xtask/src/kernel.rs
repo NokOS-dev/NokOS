@@ -44,6 +44,11 @@ impl Profile {
         }
     }
 
+    /// Built boot image under a Cargo target directory.
+    pub fn built_image(self, target: &Path) -> PathBuf {
+        target.join("kernel").join(self.name()).join(self.image())
+    }
+
     /// Boot image, relative to the kernel output directory.
     fn image(self) -> &'static str {
         match self {
@@ -115,7 +120,7 @@ pub fn run(profile: Profile, config_only: bool) -> Result<()> {
         &out,
         &[&format!("-j{jobs}"), "bzImage"],
     ))?;
-    let image = out.join(profile.image());
+    let image = profile.built_image(&std::path::absolute(util::target_dir())?);
     let size = fs::metadata(&image)
         .with_context(|| format!("stat {}", image.display()))?
         .len();
