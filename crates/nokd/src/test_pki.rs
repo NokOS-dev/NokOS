@@ -17,6 +17,35 @@ fn openssl(dir: &Path, args: &[&str]) {
     assert!(status.success(), "openssl {args:?}");
 }
 
+/// Runs `args`, which make the key `key` in `dir`, until the key can be used.
+///
+/// LibreSSL (macOS) leaves out a leading zero of the private value, about once
+/// in 256 keys, and rustls refuses such a key.
+fn make_key(dir: &Path, key: &str, args: &[&str]) {
+    for _ in 0..20 {
+        openssl(dir, args);
+        if has_full_length(dir, key) {
+            return;
+        }
+    }
+    panic!("openssl keeps making short keys");
+}
+
+/// Whether the P-256 private value of `key` has all 32 bytes. In the DER form it
+/// follows the version (02 01 01) as an octet string of length 0x20.
+fn has_full_length(dir: &Path, key: &str) -> bool {
+    let output = Command::new("openssl")
+        .current_dir(dir)
+        .args(["pkey", "-in", key, "-outform", "DER"])
+        .stderr(Stdio::null())
+        .output()
+        .expect("the openssl command is needed for this test");
+    output
+        .stdout
+        .windows(5)
+        .any(|w| w == [0x02, 0x01, 0x01, 0x04, 0x20])
+}
+
 /// LibreSSL (macOS) needs the last option to write keys that rustls can read.
 const NEW_KEY: [&str; 7] = [
     "-newkey",
@@ -36,7 +65,7 @@ pub fn make_ca(dir: &Path, name: &str) {
     let mut args = vec!["req", "-x509", "-days", "1", "-config", "ca.cnf"];
     args.extend(NEW_KEY);
     args.extend(["-keyout", &key, "-out", &cert]);
-    openssl(dir, &args);
+    make_key(dir, &key, &args);
 }
 
 /// Makes `<name>.crt` and `<name>.key`, signed by the CA called `ca`.
@@ -59,7 +88,7 @@ pub fn make_cert(dir: &Path, ca: &str, name: &str, usage: &str, san: &str) {
     let mut args = vec!["req", "-new", "-subj", "/CN=test", "-config", "ca.cnf"];
     args.extend(NEW_KEY);
     args.extend(["-keyout", &key, "-out", &csr]);
-    openssl(dir, &args);
+    make_key(dir, &key, &args);
     let sign = [
         "x509 -req -days 1 -sha256 -CAcreateserial -in",
         &csr,
