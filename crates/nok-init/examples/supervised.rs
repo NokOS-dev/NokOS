@@ -10,6 +10,10 @@
 //! With `nok.test=nokd` or `nok.test=nokd-nocert` it becomes the real nokd instead,
 //! and a helper process asks PID 1 to reboot a few seconds later.
 //!
+//! With `nok.test=config` it becomes the real nokd, which reads a configuration
+//! drive, and a helper prints what was set. `nok.test=config-bad` gives a wrong
+//! configuration and reboots a few seconds later.
+//!
 //! With `nok.test=net-dhcp` or `nok.test=net-static` it also becomes the real nokd. A
 //! helper then prints the network settings and how far the clock was set, and, for
 //! DHCP, kills nokd once to test a restart. The test reboots the machine from
@@ -63,6 +67,14 @@ fn main() {
             clock.show_jump();
             return;
         }
+        Some("show-config") => {
+            let clock = Clock::now();
+            show_network();
+            let hostname = fs::read_to_string("/proc/sys/kernel/hostname").expect("host name");
+            println!("supervised: host name {}", hostname.trim());
+            clock.show_jump();
+            return;
+        }
         Some("show-network-and-kill") => {
             let clock = Clock::now();
             show_network();
@@ -78,6 +90,12 @@ fn main() {
         become_nokd(Some("reboot-later"), &[]);
     } else if words.contains(&"nok.test=nokd-nocert") {
         become_nokd(Some("reboot-later"), &["--cert", "/nonexistent"]);
+    } else if words.contains(&"nok.test=config") {
+        // The configuration drive names the right time server; this wrong one
+        // must be ignored.
+        become_nokd(Some("show-config"), &["--ntp-server=10.0.2.2:9"]);
+    } else if words.contains(&"nok.test=config-bad") {
+        become_nokd(Some("reboot-later"), &[]);
     }
     let run = fs::read_to_string(COUNTER)
         .ok()

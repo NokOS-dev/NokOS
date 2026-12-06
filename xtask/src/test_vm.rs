@@ -150,6 +150,47 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: None,
     },
+    Case {
+        name: "config",
+        service: &[
+            "nokd started",
+            "machine configuration loaded",
+            "--ntp-server ignored",
+            "host name set",
+            "network configured",
+            "supervised: address 10.0.2.88, gateway 10.0.2.2, dns 10.0.2.3",
+            "supervised: host name nokos-test-1",
+            // Only the time server of the drive gives this.
+            "supervised: clock moved forward 3 h",
+        ],
+        messages: NOKD_STOPS,
+        end: Some("guest-reset"),
+        outside: Some("10.0.2.88/24"),
+    },
+    Case {
+        name: "config-bad",
+        service: &[
+            "nokd started",
+            "machine configuration not used: hostname",
+            // The defaults.
+            "network configured",
+        ],
+        messages: NOKD_STOPS,
+        end: Some("guest-reset"),
+        outside: None,
+    },
+];
+
+/// Configuration drives for some boots; `@NTP@` is the port of [`test_ntp`].
+const DRIVES: &[(&str, &str)] = &[
+    (
+        "config",
+        "version: 1\n\
+         hostname: nokos-test-1\n\
+         network:\n  ipv4:\n    address: 10.0.2.88/24\n    gateway: 10.0.2.2\n    dns: [10.0.2.3]\n\
+         time:\n  servers: [\"10.0.2.2:@NTP@\"]\n",
+    ),
+    ("config-bad", "version: 1\nhostname: Not_A_Host_Name\n"),
 ];
 
 /// Never allowed on the console.
@@ -274,11 +315,18 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         "rdinit=/init quiet nok.test={} nok.test.ntp={}",
         case.name, files.ntp_port
     );
+    let drive = match DRIVES.iter().find(|(name, _)| *name == case.name) {
+        Some((_, config)) => {
+            let config = config.replace("@NTP@", &files.ntp_port.to_string());
+            Some(config_drive(files.work, case.name, &config)?)
+        }
+        None => None,
+    };
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
         kernel: files.kernel,
         initrd: Some(files.initrd),
-        disk: None,
+        disk: drive.as_deref(),
         append: &append,
         memory_mb: 512,
         serial_log: Some(log.clone()),
@@ -367,6 +415,22 @@ fn shutdown_reason(qmp: &str) -> Option<String> {
     let event = qmp.lines().find(|l| l.contains("\"SHUTDOWN\""))?;
     let value = event.split_once("\"reason\":")?.1;
     Some(value.split('"').nth(1)?.to_owned())
+}
+
+/// Makes a 1 MiB FAT disk labelled NOKCONFIG with `config.yaml`, using
+/// mkfs.fat and mtools.
+fn config_drive(work: &Path, name: &str, config: &str) -> Result<PathBuf> {
+    let image = work.join(format!("drive-{name}.img"));
+    let text = work.join(format!("drive-{name}.yaml"));
+    let _ = fs::remove_file(&image);
+    fs::write(&text, config)?;
+    let mut mkfs = Command::new("mkfs.fat");
+    mkfs.args(["-C", "-n", "NOKCONFIG"]).arg(&image).arg("1024");
+    util::run(mkfs)?;
+    let mut copy = Command::new("mcopy");
+    copy.arg("-i").arg(&image).arg(&text).arg("::config.yaml");
+    util::run(copy)?;
+    Ok(image)
 }
 
 /// Most recently built NokOS kernel: built directly, or in the builder
@@ -494,6 +558,13 @@ mod tests {
         assert_eq!(missing(case, &good), None);
         let reversed: Vec<_> = good.lines().rev().collect();
         assert!(missing(case, &reversed.join("\n")).is_some());
+    }
+
+    #[test]
+    fn every_drive_belongs_to_a_boot() {
+        for (name, _) in DRIVES {
+            assert!(CASES.iter().any(|c| c.name == *name), "{name}");
+        }
     }
 
     #[test]

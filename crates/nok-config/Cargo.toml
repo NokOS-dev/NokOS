@@ -1,6 +1,6 @@
 [package]
 name = "nok-config"
-description = "Machine configuration schema and validation"
+description = "Machine configuration schema, validation and loading"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,13 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+nok-net.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
 
 [lints]
 workspace = true
