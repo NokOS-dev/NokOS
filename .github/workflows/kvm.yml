@@ -96,6 +96,11 @@ jobs:
         run: cargo xtask builder run cargo xtask kernel
       - name: Copy e2fsprogs from the builder (STATE partition boots)
         run: cargo xtask builder run cargo xtask e2fsprogs
+      - name: Root filesystem, disk image (built twice, must match) and OVMF (WBS 1.9)
+        run: |
+          cargo xtask builder run cargo xtask rootfs
+          cargo xtask builder run cargo xtask disk --check
+          cargo xtask builder run cargo xtask ovmf
       - name: Boot nok-init on the NokOS kernel
         run: cargo xtask test vm --timeout-secs 120
       - name: Upload console log
@@ -103,7 +108,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: kernel-boot-console
-          path: target/xtask/test-vm/console.log
+          path: |
+            target/xtask/test-vm/console.log
+            target/image/x86_64/SHA256SUMS
+            target/image/x86_64/rootfs.manifest
           if-no-files-found: ignore
       - name: Restore workspace ownership
         if: always()
