@@ -255,6 +255,22 @@ pub fn parse_mountinfo(text: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Filesystem type of `/` and whether it is mounted `ro` or `rw`, from
+/// `/proc/self/mountinfo`. The last line for `/` is the one in use.
+pub fn root_mount(text: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8_lossy(text);
+    text.lines().rev().find_map(|line| {
+        // "id parent major:minor root mount-point options ... - type source ...".
+        let (left, right) = line.split_once(" - ")?;
+        let mut left = left.split(' ').skip(4);
+        if left.next()? != "/" {
+            return None;
+        }
+        let access = left.next()?.split(',').next()?.to_owned();
+        Some((right.split(' ').next()?.to_owned(), access))
+    })
+}
+
 /// The kernel writes space, tab, newline and backslash as `\` and three octal
 /// digits.
 fn unescape(mut field: &[u8]) -> Vec<u8> {
@@ -276,6 +292,19 @@ fn unescape(mut field: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_mount_is_the_last_line_for_slash() {
+        let info = b"1 1 0:2 / / rw - rootfs rootfs rw\n\
+            22 1 253:2 / / ro,relatime shared:1 - erofs /dev/vda2 ro,user_xattr\n\
+            23 22 0:5 / /dev rw,nosuid - devtmpfs devtmpfs rw\n";
+        assert_eq!(
+            root_mount(info),
+            Some(("erofs".to_owned(), "ro".to_owned()))
+        );
+        assert_eq!(root_mount(b"23 22 0:5 / /dev rw - devtmpfs d rw\n"), None);
+        assert_eq!(root_mount(b"garbage\n\xff / /\n"), None);
+    }
 
     /// What a fake process or step does.
     #[derive(Debug, Clone, Copy, PartialEq)]
