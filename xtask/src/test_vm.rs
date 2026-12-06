@@ -490,7 +490,8 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     };
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
-        kernel: files.kernel,
+        kernel: Some(files.kernel),
+        firmware: None,
         initrd: Some(files.initrd),
         disk: drive.as_deref(),
         append: &append,
