@@ -173,7 +173,7 @@ PID 1이 죽으면 커널 패닉이 일어납니다. 그래서 nok-init는 꼭 �
 
 1. **초기 마운트**: `/proc`, `/sys`, `/dev`(devtmpfs), `/dev/pts`, `/dev/shm`, `/run`, `/tmp`, `/sys/fs/cgroup`(cgroup2), `/sys/fs/bpf`
 2. **로그**: `/dev/kmsg`와 시리얼 콘솔에 기록
-3. **상태 파티션 준비**: 최초 부팅 때 포맷하고 디스크 크기에 맞게 늘린 뒤 `/var`에 마운트
+3. **상태 파티션 준비**: 최초 부팅 때 포맷하고 디스크 크기에 맞게 늘린 뒤 `/var`에 마운트. 실제 작업은 nok-init이 한 번 실행하는 도우미 `nok-state`가 하고, 실패하면 `/var`는 tmpfs가 됩니다(ADR-014)
 4. **기본 설정**: 호스트 이름, sysctl 프로필, 머신 설정 위치 확인
 5. **서비스 감독**: nokd와 kubelet(호환 모드)을 순서대로 띄우고, 비정상 종료 시 지수 백오프로 재시작
 6. **좀비 회수와 종료 코드 보관**: 재부모화된 컨테이너 프로세스의 종료 코드를 nokd가 가져갈 때까지 보관
@@ -273,6 +273,8 @@ kubelet과는 unix socket(`/run/nok/cri.sock`) 위의 CRI v1 gRPC로 연결합�
 | VERITY-A, VERITY-B | rootfs 해시 트리 | dm-verity |
 | STATE | 이미지, Pod 볼륨, 로그, 노드 ID, 설정 | ext4 (선택: LUKS2 + TPM) |
 
+STATE 파티션 항목은 디스크 이미지가 미리 만들고, 노드는 첫 부팅 때 포맷하고 늘리기만 합니다(ADR-014).
+
 1. 관리 API로 새 버전을 지정합니다. OS 이미지는 서명된 OCI 아티팩트로 레지스트리에 올립니다.
 2. 서명을 검증하고 비활성 슬롯에 rootfs, verity, UKI를 씁니다.
 3. 다음 부팅 대상을 새 슬롯으로 바꾸고 시도 횟수(예: 3회)를 설정합니다.
@@ -353,6 +355,7 @@ nokos/
 │  ├─ nok-update/          # A/B 업데이트, 부팅 평가
 │  ├─ nok-telemetry/       # 로그·메트릭·트레이스
 │  ├─ nok-common/          # 공통 오류, 원자적 파일 쓰기 등
+│  ├─ nok-state/           # STATE 파티션 포맷·확장·마운트 (ADR-014)
 │  └─ nokctl/              # 운영자 CLI
 ├─ ebpf/                   # eBPF 프로그램 (GPL 호환 라이선스)
 ├─ kernel/
