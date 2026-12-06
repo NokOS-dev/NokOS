@@ -746,7 +746,12 @@ version = "0.0.0"
 name = "nok-state"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "nok-config",
+ "nok-telemetry",
+ "rustix",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

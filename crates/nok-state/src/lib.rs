@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod crc;
+#[cfg(target_os = "linux")]
+pub mod disk;
 pub mod ext4;
 pub mod gpt;
 
