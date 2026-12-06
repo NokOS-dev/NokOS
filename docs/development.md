@@ -73,8 +73,9 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, VM 밖에서 nokctl로 접속과 재부팅 확인(아홉 번 부팅). 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인(열세 번 부팅). 커널과 e2fsprogs를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
+| `cargo xtask e2fsprogs` | 동작 (WBS 1.8): 빌더 이미지의 mke2fs, e2fsck, resize2fs를 `target/e2fsprogs`로 복사. 빌더 안에서 실행 | - |
 | `cargo xtask proto` | 동작: 관리 API의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
 | `cargo xtask builder image / run` | 동작 | - |
 | `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7) | **필수** |
@@ -128,10 +129,30 @@ cargo xtask vm --kernel bzImage --initrd initramfs.cpio --disk drive.img
 - 설정에 있는 항목은 nokd 실행 옵션보다 앞섭니다. 둘 다 있으면 실행 옵션을 무시하고 경고를 남깁니다. 설정에 없는 항목은 실행 옵션이나 기본값을 씁니다.
 - 잘못된 설정은 하나도 쓰지 않습니다. 이유(줄, 칸, 필드)를 로그에 남기고, 마지막 성공 설정(`/var/lib/nok/config.yaml`, 권한 0600)이나 기본값을 씁니다. 관리 API는 계속 열려 있습니다. 드라이브가 없으면 기본값을 씁니다.
 - 오류 메시지에는 설정 파일의 내용을 넣지 않습니다. 비밀 값이 들어갈 수 있기 때문입니다.
-- 마지막 성공 설정은 영속 저장 파티션(1.8)이 생기기 전까지 재부팅하면 사라집니다.
+- 마지막 성공 설정은 STATE 파티션이 있을 때만 재부팅해도 남습니다.
 - 설정을 바꾸려면 nokd를 다시 시작해야 합니다.
 
 `cargo xtask test vm`은 VM의 관리 API를 이 컴퓨터의 127.0.0.1에만 엽니다. 설정 드라이브 시험에는 `mkfs.fat`와 `mcopy`(dosfstools, mtools)가 필요합니다. 시험용 시간 서버도 127.0.0.1에 띄웁니다. 이 서버는 3시간 뒤의 시각을 알려 주고, 요청마다 가짜 응답도 하나 보냅니다. `openssl`과 `curl` 명령이 필요합니다.
+
+### STATE 파티션 (WBS 1.8)
+
+nok-init은 서비스보다 먼저 `nok-state`를 한 번 실행해 `/var`를 준비합니다([ADR-014](adr/014-상태-파티션-준비.md)).
+
+- **찾기:** 파티션 유형 GUID가 `4d21b016-b534-45c2-a9fb-5c16e091fd2d`(Discoverable Partitions Specification의 var)이고 이름이 `nok-state`인 GPT 파티션을 찾습니다. 모든 디스크를 통틀어 하나일 때만 씁니다. 설정 드라이브는 뺍니다.
+- **늘리기:** 디스크가 커졌으면 마지막 파티션인 STATE를 디스크 끝(1MiB 단위)까지 늘리고 재부팅합니다. 커널은 부팅할 때 새 크기를 읽습니다. 다음 부팅에서 파일시스템을 마운트한 채 늘립니다.
+- **포맷:** 앞 1MiB와 끝 1MiB가 모두 0인 파티션만 포맷합니다. 라벨 `nok-state-new`로 포맷한 뒤 `nok-state`로 바꿉니다. 그 밖의 데이터가 있으면 손대지 않습니다.
+- **마운트:** 라벨이 `nok-state`인 ext4는 `e2fsck -p`로 검사한 뒤 `/var`에 `rw,nodev,nosuid,noatime,errors=remount-ro`로 마운트합니다.
+- **실패:** STATE 파티션이 없거나 쓸 수 없거나 5분 안에 끝나지 않으면 `/var`는 tmpfs가 됩니다. 이유는 로그와 `/run/nok/var-in-memory`에 남습니다. 부팅은 계속됩니다.
+- `/var/lib/nok`(0700)와 `/var/log`(0755)는 어느 경우든 만듭니다.
+
+mke2fs, e2fsck, resize2fs는 e2fsprogs(GPL-2)를 빌더 이미지에서 고정한 소스로 정적 빌드합니다. 소스와 고지는 이미지의 `/opt/e2fsprogs/src`에 있습니다. `cargo xtask test vm`은 이 프로그램을 initramfs에 넣으므로 먼저 복사해 둡니다.
+
+```sh
+cargo xtask builder image
+cargo xtask builder run cargo xtask e2fsprogs     # target/e2fsprogs/x86_64
+```
+
+시험의 STATE 디스크(64MiB, 나중에 128MiB로 키움)는 xtask가 nok-state의 GPT 코드로 만듭니다. 외부 도구는 필요 없습니다.
 
 ### nokctl (WBS 1.11)
 
