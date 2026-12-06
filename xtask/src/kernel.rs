@@ -3,6 +3,7 @@
 //! Starts from tinyconfig, merges `kernel/base.config` and one hardware profile
 //! (docs/plan.md §5.1), and fails if the final .config does not match the
 //! fragments: Kconfig silently drops options whose dependencies are missing.
+//! It also fails if anything is built as a module (ADR-015).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -98,7 +99,9 @@ pub fn run(profile: Profile, config_only: bool) -> Result<()> {
 
     let config = out.join(".config");
     let text = fs::read_to_string(&config).with_context(|| format!("read {}", config.display()))?;
-    let errors = mismatches(&wanted, &parse(&text)?);
+    let actual = parse(&text)?;
+    let mut errors = mismatches(&wanted, &actual);
+    errors.extend(modules(&actual));
     if !errors.is_empty() {
         bail!(
             "{} option(s) in the fragments did not reach {} \
@@ -213,6 +216,24 @@ fn mismatches(wanted: &Options, actual: &Options) -> Vec<String> {
     out
 }
 
+/// The kernel is monolithic (docs/plan.md §5.1, ADR-015): every feature is
+/// built in. Kconfig may pick `=m` for an option nobody asked for.
+fn modules(actual: &Options) -> Vec<String> {
+    actual
+        .iter()
+        .filter(|(name, value)| {
+            value.as_deref() == Some("m")
+                || (name.as_str() == "CONFIG_MODULES" && value.as_deref() == Some("y"))
+        })
+        .map(|(name, value)| {
+            format!(
+                "{name}={}: modules are not allowed, build it in (=y) or leave it out",
+                value.as_deref().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +275,26 @@ mod tests {
                 check(fragment, "CONFIG_A=y"),
                 ["CONFIG_A: wanted not set, got y"]
             );
+        }
+    }
+
+    #[test]
+    fn modules_are_rejected() {
+        let config = parse("CONFIG_A=y\n# CONFIG_MODULES is not set\nCONFIG_S=\"m\"\n").unwrap();
+        assert!(modules(&config).is_empty());
+        let config = parse("CONFIG_MODULES=y\nCONFIG_A=m\nCONFIG_B=y\n").unwrap();
+        let errors = modules(&config);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].starts_with("CONFIG_A=m"), "{errors:?}");
+        assert!(errors[1].starts_with("CONFIG_MODULES=y"), "{errors:?}");
+    }
+
+    #[test]
+    fn repository_fragments_build_in_everything() {
+        let dir = util::workspace_root().join("kernel");
+        for path in ["base.config", "profiles/virt-x86_64.config"] {
+            let text = fs::read_to_string(dir.join(path)).unwrap();
+            assert!(modules(&parse(&text).unwrap()).is_empty(), "{path}");
         }
     }
 
