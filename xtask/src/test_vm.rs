@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::kernel::Profile;
 use crate::vm::{self, Arch, DirectBoot, Forward};
-use crate::{test_net, util};
+use crate::{test_net, test_ntp, util};
 
 /// Messages nok-init prints on startup, in order.
 const EXPECTED: &[&str] = &[
@@ -116,6 +116,9 @@ const CASES: &[Case] = &[
             "nokd started",
             "network configured",
             "supervised: address 10.0.2.15, gateway 10.0.2.2, dns 10.0.2.3",
+            // As far as the test time server says; not as far as its forged
+            // answers say.
+            "supervised: clock moved forward 3 h",
             // The second run takes over the address of the first one.
             "nokd was killed by signal 9, restarting in 200 ms",
             "nokd started",
@@ -131,6 +134,7 @@ const CASES: &[Case] = &[
             "nokd started",
             "network configured",
             "supervised: address 10.0.2.77, gateway 10.0.2.2, dns 10.0.2.3",
+            "supervised: clock moved forward 3 h",
         ],
         messages: NOKD_STOPS,
         end: Some("guest-reset"),
@@ -218,6 +222,7 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         work: &work,
         nokctl: &nokctl,
         pki: &pki,
+        ntp_port: test_ntp::start()?,
     };
     let logs = CASES
         .iter()
@@ -245,6 +250,8 @@ struct Files<'a> {
     work: &'a Path,
     nokctl: &'a Path,
     pki: &'a Path,
+    /// Of [`test_ntp`], which every boot may use.
+    ntp_port: u16,
 }
 
 fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
@@ -263,7 +270,10 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     // `quiet` keeps informational kernel messages from interleaving with
     // nok-init's line on the shared console (seen on nokos-ci with KVM).
     // Warnings and panics are still printed.
-    let append = format!("rdinit=/init quiet nok.test={}", case.name);
+    let append = format!(
+        "rdinit=/init quiet nok.test={} nok.test.ntp={}",
+        case.name, files.ntp_port
+    );
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
         kernel: files.kernel,

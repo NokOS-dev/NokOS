@@ -73,7 +73,7 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, VM 밖에서 nokctl로 접속과 재부팅 확인(일곱 번 부팅). 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, VM 밖에서 nokctl로 접속과 재부팅 확인(일곱 번 부팅). 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask proto` | 동작: 관리 API의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
 | `cargo xtask builder image / run` | 동작 | - |
@@ -90,10 +90,20 @@ nokd가 첫 번째 네트워크 카드를 켜고 DHCP로 주소를 받습니다.
 | `--net-address 10.0.0.5/24` | 정적 IP. 없으면 DHCP |
 | `--net-gateway 10.0.0.1` | 정적 IP의 게이트웨이 |
 | `--net-dns 10.0.0.2` | 정적 IP의 DNS 서버. 세 개까지 |
+| `--ntp-server time.example.com:123` | 시간 서버. 세 개까지. 기본값 `time.cloudflare.com` |
 
-DNS 서버는 `/run/nok/resolv.conf`에 씁니다. 루트 파일 시스템(1.9)에서 `/etc/resolv.conf`를 이 파일에 연결해야 합니다. nok-init가 시작하지 않은 nokd는 네트워크를 바꾸지 않습니다.
+DNS 서버는 `/run/nok/resolv.conf`에 씁니다. 루트 파일 시스템(1.9)에서 `/etc/resolv.conf`를 이 파일에 연결해야 합니다. nok-init가 시작하지 않은 nokd는 네트워크와 시계를 바꾸지 않습니다.
 
-`cargo xtask test vm`은 VM의 관리 API를 이 컴퓨터의 127.0.0.1에만 엽니다. `openssl`과 `curl` 명령이 필요합니다.
+### 시간 동기화 (WBS 1.7)
+
+네트워크가 연결되면 nokd가 SNTP로 시계를 맞춥니다. DHCP가 시간 서버(옵션 42)를 알려 주면 그 서버를, 아니면 `--ntp-server`의 서버를 씁니다.
+
+- 서버마다 네 번 묻고, 응답 중 가장 빨리 온 것을 씁니다. 형식이 틀리거나, 요청에 넣은 무작위 값을 돌려주지 않거나, 1초 넘게 걸린 응답은 버립니다.
+- 차이가 0.128초보다 크면 시계를 한 번에 맞추고, 작으면 그대로 둡니다. 시계를 뒤로 돌리면 경고를 남깁니다. 2026년 이전 시각은 거절합니다.
+- 성공하면 1024초마다, 실패하면 8초부터 두 배씩 1024초까지 늘려 다시 시도합니다.
+- 하드웨어 시계(RTC)에는 쓰지 않습니다. 시간을 맞추지 못해도 관리 API는 열려 있습니다.
+
+`cargo xtask test vm`은 VM의 관리 API를 이 컴퓨터의 127.0.0.1에만 엽니다. 시험용 시간 서버도 127.0.0.1에 띄웁니다. 이 서버는 3시간 뒤의 시각을 알려 주고, 요청마다 가짜 응답도 하나 보냅니다. `openssl`과 `curl` 명령이 필요합니다.
 
 ### nokctl (WBS 1.11)
 

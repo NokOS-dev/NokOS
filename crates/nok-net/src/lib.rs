@@ -1,7 +1,7 @@
 //! Node and Pod networking, CNI executor.
 //!
 //! Node network (docs/plan.md §5.7): loopback, one network card with DHCPv4 or
-//! static settings, and resolv.conf.
+//! static settings, resolv.conf, and the clock (SNTP).
 
 pub mod config;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -14,6 +14,9 @@ mod packet;
 mod resolv;
 #[cfg(target_os = "linux")]
 mod run;
+pub mod sntp;
+#[cfg(target_os = "linux")]
+pub mod time;
 
 #[cfg(target_os = "linux")]
 pub use run::run;
@@ -23,6 +26,13 @@ pub use run::run;
 pub enum Mode {
     Dhcp,
     Static(config::Ipv4Config),
+}
+
+/// The network is configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Online {
+    /// Time servers from DHCP (option 42); empty for static settings.
+    pub ntp: Vec<std::net::Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

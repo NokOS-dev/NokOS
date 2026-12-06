@@ -20,11 +20,14 @@ const BROADCAST_FLAG: u16 = 0x8000;
 /// Shorter leases would mean constant renewing.
 const MIN_LEASE: u32 = 60;
 pub const INFINITE: u32 = u32::MAX;
+/// More time servers would only slow down a check.
+const MAX_NTP: usize = 3;
 
 mod option {
     pub const MASK: u8 = 1;
     pub const ROUTER: u8 = 3;
     pub const DNS: u8 = 6;
+    pub const NTP: u8 = 42;
     pub const REQUESTED: u8 = 50;
     pub const LEASE: u8 = 51;
     pub const OVERLOAD: u8 = 52;
@@ -70,6 +73,8 @@ pub struct Lease {
     /// Seconds until renewing and rebinding start.
     pub t1: u32,
     pub t2: u32,
+    /// Time servers (option 42), at most three.
+    pub ntp: Vec<Ipv4Addr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +140,7 @@ pub fn build(request: Request, mac: Mac, xid: u32, seconds: u16) -> Vec<u8> {
             option::MASK,
             option::ROUTER,
             option::DNS,
+            option::NTP,
             option::LEASE,
             option::T1,
             option::T2,
@@ -187,6 +193,7 @@ struct Options<'a> {
     mask: Option<&'a [u8]>,
     router: Option<&'a [u8]>,
     dns: Option<&'a [u8]>,
+    ntp: Option<&'a [u8]>,
     lease: Option<&'a [u8]>,
     overload: Option<&'a [u8]>,
     kind: Option<&'a [u8]>,
@@ -214,6 +221,7 @@ impl<'a> Options<'a> {
                 option::MASK => &mut self.mask,
                 option::ROUTER => &mut self.router,
                 option::DNS => &mut self.dns,
+                option::NTP => &mut self.ntp,
                 option::LEASE => &mut self.lease,
                 option::OVERLOAD => &mut self.overload,
                 option::TYPE => &mut self.kind,
@@ -250,6 +258,11 @@ impl<'a> Options<'a> {
         let gateway = list(self.router, option::ROUTER)?.first().copied();
         let mut dns = list(self.dns, option::DNS)?;
         dns.truncate(config::MAX_DNS);
+        let mut ntp = list(self.ntp, option::NTP)?;
+        if !ntp.iter().all(|a| config::is_machine(*a)) {
+            return Err(PacketError::Option(option::NTP));
+        }
+        ntp.truncate(MAX_NTP);
         let config = Ipv4Config::new(Cidr::from_mask(address, mask)?, gateway, dns)?;
 
         let seconds = number(need(self.lease, option::LEASE)?, option::LEASE)?;
@@ -272,6 +285,7 @@ impl<'a> Options<'a> {
             seconds,
             t1,
             t2,
+            ntp,
         })
     }
 }
@@ -333,6 +347,7 @@ pub mod tests {
             (1, vec![255, 255, 255, 0]),
             (3, vec![10, 0, 2, 2]),
             (6, vec![10, 0, 2, 3, 8, 8, 8, 8]),
+            (42, vec![10, 0, 2, 2]),
             (51, vec![0, 0, 14, 16]),
         ]
     }
@@ -371,6 +386,7 @@ pub mod tests {
         assert_eq!(lease.config.cidr().to_string(), "10.0.2.15/24");
         assert_eq!(lease.config.gateway(), Some(ip("10.0.2.2")));
         assert_eq!(lease.config.dns(), [ip("10.0.2.3"), ip("8.8.8.8")]);
+        assert_eq!(lease.ntp, [ip("10.0.2.2")]);
         assert_eq!((lease.seconds, lease.t1, lease.t2), (3600, 1800, 3150));
         assert!(matches!(
             parse(&message(XID, 2), MAC, XID),
@@ -418,7 +434,7 @@ pub mod tests {
             let result = parse(&with(XID, &missing), MAC, XID);
             assert_eq!(result, Err(PacketError::Missing(code)));
         }
-        for code in [3, 6] {
+        for code in [3, 6, 42] {
             let mut missing = options(5);
             missing.retain(|o| o.0 != code);
             assert!(parse(&with(XID, &missing), MAC, XID).is_ok());
@@ -441,6 +457,10 @@ pub mod tests {
             (6, &[8, 8, 8, 8, 8]),
             (6, &[0, 0, 0, 0]),
             (6, &[224, 0, 0, 1]),
+            (42, &[]),
+            (42, &[10, 0, 2]),
+            (42, &[0, 0, 0, 0]),
+            (42, &[127, 0, 0, 1]),
             (51, &[0, 0, 0, 59]),
             (51, &[0, 0, 60]),
             (52, &[0]),
