@@ -1691,6 +1691,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "nok-state",
  "tonic-prost-build",
 ]
 

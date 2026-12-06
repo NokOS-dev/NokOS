@@ -10,15 +10,22 @@
 //! also ends in a reset and is checked first. The last boots run the real nokd,
 //! with certificates made for the test and without, and then reach it from outside
 //! the VM with nokctl.
+//!
+//! The `state-*` boots share one disk with a STATE partition: the first formats
+//! it, the next keeps a file on it, and after the disk grows the partition and
+//! the filesystem grow, over one reboot inside QEMU. Another disk holds other
+//! data in its STATE partition, which must stay as it was.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use nok_state::gpt::{self, Guid, NewPartition};
 
 use crate::kernel::Profile;
 use crate::vm::{self, Arch, DirectBoot, Forward};
@@ -46,15 +53,57 @@ const NOKD_STOPS: &[&str] = &[
     "nokd stopped",
     "shutdown: nokd exited with code 0",
     "shutdown: all processes ended",
-    "shutdown: unmounted 8, 0 failed",
+    "shutdown: unmounted 9, 0 failed",
     "shutdown: reboot now",
 ];
+
+/// Messages when there is no STATE partition.
+const IN_MEMORY: &[&str] = &[
+    "no STATE partition",
+    "/var is in memory: no STATE partition",
+];
+
+/// Messages when the shared disk is used as it is.
+const STATE_KEPT: &[&str] = &[
+    "STATE partition /dev/vda1 (62 MiB)",
+    "checked /dev/vda1",
+    "/dev/vda1 mounted on /var",
+    "/var is on the STATE partition",
+];
+
+/// What the service reports about `/var` on the STATE partition.
+const EXT4_VAR: &str = "supervised: /var is ext4 (rw,nosuid,nodev,noatime)";
+
+/// Reboot asked by the service, which ends by SIGTERM.
+const REBOOTS: &[&str] = &[
+    "shutdown: Reboot requested",
+    "shutdown: stopping nokd",
+    "shutdown: nokd ended by signal 15",
+    "shutdown: all processes ended",
+    "shutdown: unmounted 9, 0 failed",
+    "shutdown: reboot now",
+];
+
+/// The disk of a boot with a STATE partition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StateDisk {
+    /// A new shared disk with an empty STATE partition filling it.
+    New,
+    /// The shared disk as the last boot left it.
+    Same,
+    /// The shared disk, grown.
+    Grow,
+    /// A disk whose STATE partition holds other data.
+    Foreign,
+}
 
 /// One boot of the test.
 #[derive(Debug)]
 struct Case {
     name: &'static str,
-    /// Messages after [`EXPECTED`], in order: from the service, then the rest.
+    /// Messages after [`EXPECTED`] about `/var`, in order.
+    var: &'static [&'static str],
+    /// Messages after those, in order: from the service, then the rest.
     service: &'static [&'static str],
     messages: &'static [&'static str],
     /// Why QEMU must end, or `None` if the machine must keep running.
@@ -62,32 +111,42 @@ struct Case {
     /// Address for [`test_net`], which runs after the messages of the service
     /// and reboots the VM.
     outside: Option<&'static str>,
+    state: Option<StateDisk>,
+    /// Messages that must not be on the console.
+    absent: &'static [&'static str],
 }
 
 const CASES: &[Case] = &[
     Case {
         name: "supervise",
+        var: IN_MEMORY,
         service: SUPERVISED,
         messages: &[],
         end: None,
         outside: None,
+        state: None,
+        absent: &[],
     },
     Case {
         name: "reboot",
+        var: IN_MEMORY,
         service: SUPERVISED,
         messages: &[
             "shutdown: Reboot requested",
             "shutdown: stopping nokd",
             "shutdown: nokd ended by signal 15",
             "shutdown: all processes ended",
-            "shutdown: unmounted 8, 0 failed",
+            "shutdown: unmounted 9, 0 failed",
             "shutdown: reboot now",
         ],
         end: Some("guest-reset"),
         outside: None,
+        state: None,
+        absent: &[],
     },
     Case {
         name: "poweroff",
+        var: IN_MEMORY,
         service: SUPERVISED,
         messages: &[
             "supervised: ignoring SIGTERM, with an orphan",
@@ -97,21 +156,27 @@ const CASES: &[Case] = &[
             "shutdown: stopping remaining processes",
             "shutdown: killing remaining processes",
             "shutdown: all processes ended",
-            "shutdown: unmounted 8, 0 failed",
+            "shutdown: unmounted 9, 0 failed",
             "shutdown: power off now",
         ],
         end: Some("guest-shutdown"),
         outside: None,
+        state: None,
+        absent: &[],
     },
     Case {
         name: "nokd",
+        var: IN_MEMORY,
         service: &["nokd started", "management API listening"],
         messages: NOKD_STOPS,
         end: Some("guest-reset"),
         outside: None,
+        state: None,
+        absent: &[],
     },
     Case {
         name: "net-dhcp",
+        var: IN_MEMORY,
         service: &[
             "nokd started",
             "network configured",
@@ -127,9 +192,12 @@ const CASES: &[Case] = &[
         messages: NOKD_STOPS,
         end: Some("guest-reset"),
         outside: Some("10.0.2.15/24"),
+        state: None,
+        absent: &[],
     },
     Case {
         name: "net-static",
+        var: IN_MEMORY,
         service: &[
             "nokd started",
             "network configured",
@@ -139,9 +207,12 @@ const CASES: &[Case] = &[
         messages: NOKD_STOPS,
         end: Some("guest-reset"),
         outside: Some("10.0.2.77/24"),
+        state: None,
+        absent: &[],
     },
     Case {
         name: "nokd-nocert",
+        var: IN_MEMORY,
         service: &[
             "nokd started",
             "management API closed: cannot read /nonexistent",
@@ -149,9 +220,12 @@ const CASES: &[Case] = &[
         messages: NOKD_STOPS,
         end: Some("guest-reset"),
         outside: None,
+        state: None,
+        absent: &[],
     },
     Case {
         name: "config",
+        var: IN_MEMORY,
         service: &[
             "nokd started",
             "machine configuration loaded",
@@ -166,9 +240,12 @@ const CASES: &[Case] = &[
         messages: NOKD_STOPS,
         end: Some("guest-reset"),
         outside: Some("10.0.2.88/24"),
+        state: None,
+        absent: &[],
     },
     Case {
         name: "config-bad",
+        var: IN_MEMORY,
         service: &[
             "nokd started",
             "machine configuration not used: hostname",
@@ -178,6 +255,80 @@ const CASES: &[Case] = &[
         messages: NOKD_STOPS,
         end: Some("guest-reset"),
         outside: None,
+        state: None,
+        absent: &[],
+    },
+    Case {
+        name: "state-new",
+        var: &[
+            "STATE partition /dev/vda1 (62 MiB)",
+            "formatting /dev/vda1",
+            "formatted /dev/vda1",
+            "/dev/vda1 mounted on /var",
+            "/var is on the STATE partition",
+        ],
+        service: &[EXT4_VAR, "supervised: wrote a file in /var"],
+        messages: REBOOTS,
+        end: Some("guest-reset"),
+        outside: None,
+        state: Some(StateDisk::New),
+        absent: &[],
+    },
+    Case {
+        name: "state-keep",
+        var: STATE_KEPT,
+        service: &[EXT4_VAR, "supervised: the file in /var is still there"],
+        messages: REBOOTS,
+        end: Some("guest-reset"),
+        outside: None,
+        state: Some(StateDisk::Same),
+        absent: &["formatting"],
+    },
+    Case {
+        name: "state-grow",
+        // Two boots in one QEMU run: the partition table grows, and then the
+        // filesystem.
+        var: &[
+            "STATE partition grown to 126 MiB in the partition table, reboot needed",
+            "rebooting to use the grown STATE partition",
+            "shutdown: reboot now",
+            "started as pid 1",
+            "STATE partition /dev/vda1 (126 MiB)",
+            "checked /dev/vda1",
+            "/dev/vda1 mounted on /var",
+            "filesystem grown from 62 MiB to 126 MiB",
+            "/var is on the STATE partition",
+        ],
+        service: &[
+            EXT4_VAR,
+            "supervised: the file in /var is still there",
+            "supervised: /var holds more than 100 MiB",
+        ],
+        messages: &[
+            "shutdown: PowerOff requested",
+            "shutdown: nokd ended by signal 15",
+            "shutdown: all processes ended",
+            "shutdown: unmounted 9, 0 failed",
+            "shutdown: power off now",
+        ],
+        end: Some("guest-shutdown"),
+        outside: None,
+        state: Some(StateDisk::Grow),
+        absent: &["formatting"],
+    },
+    Case {
+        name: "state-foreign",
+        var: &[
+            "STATE partition /dev/vda1 (62 MiB)",
+            "/dev/vda1 holds data that is not a NokOS STATE filesystem; leaving it alone",
+            "/var is in memory: nok-state failed with exit code 1",
+        ],
+        service: &["supervised: /var is tmpfs (rw,nosuid,nodev,noatime)"],
+        messages: REBOOTS,
+        end: Some("guest-reset"),
+        outside: None,
+        state: Some(StateDisk::Foreign),
+        absent: &["formatting", "mounted on /var"],
     },
 ];
 
@@ -243,14 +394,14 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             0o755,
             read(&init.with_file_name("nokd"))?,
         ),
-        ("var/lib/nok/pki/ca.crt", 0o644, read(&pki.join("ca.crt"))?),
+        ("etc/nok-test/pki/ca.crt", 0o644, read(&pki.join("ca.crt"))?),
         (
-            "var/lib/nok/pki/node.crt",
+            "etc/nok-test/pki/node.crt",
             0o644,
             read(&pki.join("node.crt"))?,
         ),
         (
-            "var/lib/nok/pki/node.key",
+            "etc/nok-test/pki/node.key",
             0o600,
             read(&pki.join("node.key"))?,
         ),
@@ -332,7 +483,10 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             let config = config.replace("@NTP@", &files.ntp_port.to_string());
             Some(config_drive(files.work, case.name, &config)?)
         }
-        None => None,
+        None => case
+            .state
+            .map(|step| state_disk(files.work, step))
+            .transpose()?,
     };
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
@@ -346,7 +500,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             host_port: outside.port,
             guest,
         }),
-        reboot: false,
+        reboot: case.state == Some(StateDisk::Grow),
     });
     cmd.args(["-qmp", "stdio"])
         .stdin(Stdio::piped())
@@ -390,7 +544,12 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
 
     let console = read_lossy(&log);
     let reason = exited.then(|| shutdown_reason(&read_lossy(&qmp)));
-    let judged = judge(case, &console, reason.as_ref().map(|r| r.as_deref()));
+    let mut judged = judge(case, &console, reason.as_ref().map(|r| r.as_deref()));
+    if judged.is_ok()
+        && let (Some(StateDisk::Foreign), Some(disk)) = (case.state, &drive)
+    {
+        judged = check_foreign(disk);
+    }
     if let Err(e) = checked.and(judged) {
         eprintln!("---- console (last 40 lines) ----");
         let lines: Vec<&str> = console.lines().collect();
@@ -402,7 +561,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     println!(
         "PASS {}: {} messages, {} ({:.1}s)",
         case.name,
-        EXPECTED.len() + case.service.len() + case.messages.len(),
+        EXPECTED.len() + case.var.len() + case.service.len() + case.messages.len(),
         case.end.unwrap_or("pid 1 still running"),
         start.elapsed().as_secs_f64()
     );
@@ -411,7 +570,8 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
 
 /// `ended`: `None` if QEMU was still running, else the reason it reported.
 fn judge(case: &Case, console: &str, ended: Option<Option<&str>>) -> Result<()> {
-    if let Some(text) = FORBIDDEN.iter().find(|t| console.contains(**t)) {
+    let forbidden = FORBIDDEN.iter().chain(case.absent);
+    if let Some(text) = forbidden.into_iter().find(|t| console.contains(**t)) {
         bail!("console contains {text:?}");
     }
     if let Some(message) = missing(case, console) {
@@ -446,6 +606,86 @@ fn config_drive(work: &Path, name: &str, config: &str) -> Result<PathBuf> {
     Ok(image)
 }
 
+const MIB: u64 = 1 << 20;
+const SECTOR: u64 = 512;
+const DISK_MIB: u64 = 64;
+const GROWN_MIB: u64 = 128;
+const STATE_IMAGE: &str = "state.img";
+const FOREIGN_IMAGE: &str = "state-foreign.img";
+
+/// Gets the disk for a `state-*` boot ready: raw images with a GPT made by
+/// nok-state's own code, which the kernel in the VM reads on its own.
+fn state_disk(work: &Path, step: StateDisk) -> Result<PathBuf> {
+    let shared = work.join(STATE_IMAGE);
+    match step {
+        StateDisk::New => {
+            let _ = fs::remove_file(&shared);
+            new_state_disk(&shared)?;
+            Ok(shared)
+        }
+        StateDisk::Same | StateDisk::Grow => {
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(&shared)
+                .with_context(|| format!("{} is made by the state-new boot", shared.display()))?;
+            if step == StateDisk::Grow {
+                file.set_len(GROWN_MIB * MIB)?;
+            }
+            Ok(shared)
+        }
+        StateDisk::Foreign => {
+            let path = work.join(FOREIGN_IMAGE);
+            let _ = fs::remove_file(&path);
+            let (start, len) = new_state_disk(&path)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)?
+                .write_all_at(&foreign_data(len), start)?;
+            Ok(path)
+        }
+    }
+}
+
+/// A [`DISK_MIB`] disk with an empty STATE partition from 1 MiB to the last
+/// aligned sector. Returns where the partition is, in bytes.
+fn new_state_disk(path: &Path) -> Result<(u64, u64)> {
+    let file = fs::File::create(path)?;
+    file.set_len(DISK_MIB * MIB)?;
+    let sectors = DISK_MIB * MIB / SECTOR;
+    let (_, last) = gpt::new_usable(SECTOR, sectors).context("disk too small")?;
+    let partition = NewPartition {
+        type_guid: gpt::STATE_TYPE,
+        unique: Guid([0x5a; 16]),
+        name: gpt::STATE_NAME,
+        first_lba: MIB / SECTOR,
+        last_lba: gpt::aligned_end(last, SECTOR),
+    };
+    let start = partition.first_lba * SECTOR;
+    let len = (partition.last_lba + 1) * SECTOR - start;
+    for write in gpt::new_disk(SECTOR, sectors, Guid([0x4e; 16]), &[partition])? {
+        file.write_all_at(&write.data, write.lba * SECTOR)?;
+    }
+    Ok((start, len))
+}
+
+/// Not a NokOS STATE filesystem: an XFS signature and a pattern.
+fn foreign_data(len: u64) -> Vec<u8> {
+    let mut data = vec![0xa5; len as usize];
+    data[..4].copy_from_slice(b"XFSB");
+    data
+}
+
+/// The partition with other data must be exactly as it was.
+fn check_foreign(disk: &Path) -> Result<()> {
+    let len = (DISK_MIB - 2) * MIB;
+    let mut data = vec![0; len as usize];
+    fs::File::open(disk)?.read_exact_at(&mut data, MIB)?;
+    if data != foreign_data(len) {
+        bail!("the STATE partition with other data was changed");
+    }
+    Ok(())
+}
+
 /// Most recently built NokOS kernel: built directly, or in the builder
 /// container, which has its own target directory.
 fn built_kernel(target: &Path) -> Result<PathBuf> {
@@ -470,7 +710,7 @@ fn read_lossy(path: &Path) -> String {
 
 /// First expected message that is not on the console after the ones before it.
 fn missing(case: &Case, console: &str) -> Option<&'static str> {
-    missing_of(&[EXPECTED, case.service, case.messages], console)
+    missing_of(&[EXPECTED, case.var, case.service, case.messages], console)
 }
 
 fn missing_of(groups: &[&[&'static str]], console: &str) -> Option<&'static str> {
@@ -558,7 +798,9 @@ mod tests {
     }
 
     fn good_console(case: &Case) -> String {
-        [EXPECTED, case.service, case.messages].concat().join("\n")
+        [EXPECTED, case.var, case.service, case.messages]
+            .concat()
+            .join("\n")
     }
 
     #[test]
@@ -566,11 +808,41 @@ mod tests {
         let case = case("supervise");
         assert_eq!(missing(case, ""), Some(EXPECTED[0]));
         assert_eq!(missing(case, EXPECTED[0]), Some(EXPECTED[1]));
-        assert_eq!(missing(case, &EXPECTED.join("\n")), Some(SUPERVISED[0]));
+        assert_eq!(missing(case, &EXPECTED.join("\n")), Some(IN_MEMORY[0]));
         let good = good_console(case);
         assert_eq!(missing(case, &good), None);
         let reversed: Vec<_> = good.lines().rev().collect();
         assert!(missing(case, &reversed.join("\n")).is_some());
+    }
+
+    #[test]
+    fn state_disks_have_the_partition_the_cases_expect() {
+        let dir = std::env::temp_dir().join(format!("xtask-state-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("disk.img");
+        assert_eq!(new_state_disk(&path).unwrap(), (MIB, 62 * MIB));
+        let data = fs::read(&path).unwrap();
+        let read = |lba: u64, len: usize| {
+            let at = (lba * SECTOR) as usize;
+            data.get(at..at + len).map(<[u8]>::to_vec)
+        };
+        let table = gpt::read_table(read, SECTOR, DISK_MIB * MIB / SECTOR).unwrap();
+        assert!(table.entries[0].is_state());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn state_boots_come_in_order() {
+        let steps: Vec<_> = CASES.iter().filter_map(|c| c.state).collect();
+        assert_eq!(
+            steps,
+            [
+                StateDisk::New,
+                StateDisk::Same,
+                StateDisk::Grow,
+                StateDisk::Foreign
+            ]
+        );
     }
 
     #[test]
