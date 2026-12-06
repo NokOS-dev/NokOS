@@ -149,8 +149,8 @@ containerd는 Pod마다 shim 프로세스를 둬서, 데몬이 재시작돼도 �
 
 - **기준 버전**: 착수 시점의 최신 LTS 커널을 kernel.org에서 고르고, 이후 LTS 패치를 계속 따라갑니다.
 - **설정 방식**: tinyconfig에서 출발해 필요한 기능만 더하는 조각(fragment) 파일로 관리합니다. 공통 조각에 하드웨어 프로필 조각(virt, 클라우드별, 베어메탈별)을 합칩니다.
-- **모듈**: 기본값은 `CONFIG_MODULES=n`입니다. 하드웨어 프로필상 꼭 필요할 때만 서명된 모듈을 허용합니다(`MODULE_SIG_FORCE`).
-- **initramfs**: `dm-mod.create=` 커널 파라미터로 initramfs 없이 dm-verity 장치를 구성하는 방안을 먼저 검토합니다. 부팅 단계가 하나 줄어듭니다.
+- **모듈**: 기본값은 `CONFIG_MODULES=n`입니다. 하드웨어 프로필상 꼭 필요할 때만 서명된 모듈을 허용합니다(`MODULE_SIG_FORCE`). 지금은 모듈 없이 모든 기능을 `=y`로 넣고, `cargo xtask kernel`이 이를 검사합니다(ADR-015).
+- **initramfs**: `dm-mod.create=` 커널 파라미터로 initramfs 없이 dm-verity 장치를 구성하는 방안을 먼저 검토합니다. 부팅 단계가 하나 줄어듭니다. Phase 1은 initramfs 없이 커널이 erofs 루트를 바로 마운트합니다(ADR-015).
 - **제외 대상**: 사운드, 무선랜·블루투스, 그래픽(DRM), 베어메탈이 아닌 프로필의 USB, 구형 파일시스템, 쓰지 않는 디버그 기능.
 
 | 영역 | 커널 옵션 (예) | 용도 |
@@ -273,7 +273,7 @@ kubelet과는 unix socket(`/run/nok/cri.sock`) 위의 CRI v1 gRPC로 연결합�
 | VERITY-A, VERITY-B | rootfs 해시 트리 | dm-verity |
 | STATE | 이미지, Pod 볼륨, 로그, 노드 ID, 설정 | ext4 (선택: LUKS2 + TPM) |
 
-STATE 파티션 항목은 디스크 이미지가 미리 만들고, 노드는 첫 부팅 때 포맷하고 늘리기만 합니다(ADR-014).
+STATE 파티션 항목은 디스크 이미지가 미리 만들고, 노드는 첫 부팅 때 포맷하고 늘리기만 합니다(ADR-014). 파티션 크기와 순서, Phase 1에서 비워 두는 B 슬롯과 VERITY 칸은 ADR-015를 따릅니다.
 
 1. 관리 API로 새 버전을 지정합니다. OS 이미지는 서명된 OCI 아티팩트로 레지스트리에 올립니다.
 2. 서명을 검증하고 비활성 슬롯에 rootfs, verity, UKI를 씁니다.
@@ -403,7 +403,7 @@ nokos/
 
 1. **입력 고정**: 커널 소스 해시, Go 바이너리(kubelet, CNI) 해시, Cargo.lock을 저장소에 기록합니다.
 2. **빌드**: 빌더 컨테이너에서 커널과 Rust 바이너리를 빌드합니다. SOURCE_DATE_EPOCH를 고정해 재현 가능한 빌드를 만듭니다.
-3. **조립**: rootfs → mkfs.erofs → veritysetup format → 루트 해시를 커맨드라인에 넣어 UKI 생성 → GPT 디스크 이미지.
+3. **조립**: rootfs → mkfs.erofs → veritysetup format → 루트 해시를 커맨드라인에 넣어 UKI 생성 → GPT 디스크 이미지. Phase 1은 verity와 UKI 없이 커널 EFI stub과 내장 커맨드라인으로 부팅하고, 커널과 e2fsprogs 소스를 디스크 이미지 옆 `sources/`에 둡니다(ADR-015).
 4. **서명**: UKI는 Secure Boot 키(sbsign), 릴리스 아티팩트는 cosign으로 서명합니다.
 5. **산출물**: 디스크 이미지(raw, qcow2), 설치 ISO, 클라우드 이미지(2차), OCI 업데이트 아티팩트, SBOM, 체크섬.
 
