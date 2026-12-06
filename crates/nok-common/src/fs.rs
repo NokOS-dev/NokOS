@@ -2,6 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Errors returned by [`write_atomic`].
@@ -26,6 +27,16 @@ pub enum AtomicWriteError {
 /// and renamed over `path`; the directory is then synced so the rename survives a crash.
 /// Readers see either the old contents or the new contents, never a partial write.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), AtomicWriteError> {
+    write_atomic_inner(path, data, None)
+}
+
+/// Like [`write_atomic`], for data only the owner may read: the file has `mode`
+/// from the moment it is created.
+pub fn write_atomic_private(path: &Path, data: &[u8]) -> Result<(), AtomicWriteError> {
+    write_atomic_inner(path, data, Some(0o600))
+}
+
+fn write_atomic_inner(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), AtomicWriteError> {
     let invalid = || AtomicWriteError::InvalidPath(path.to_path_buf());
     let dir = path.parent().ok_or_else(invalid)?;
     let dir = if dir.as_os_str().is_empty() {
@@ -50,11 +61,12 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), AtomicWriteError> {
     };
 
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(io_err("create", &tmp))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        if let Some(mode) = mode {
+            options.mode(mode);
+        }
+        let mut file = options.open(&tmp).map_err(io_err("create", &tmp))?;
         file.write_all(data).map_err(io_err("write", &tmp))?;
         file.sync_all().map_err(io_err("fsync", &tmp))?;
         fs::rename(&tmp, path).map_err(io_err("rename", path))?;
@@ -99,6 +111,18 @@ mod tests {
         let target = dir.join("nope").join("state.json");
         let err = write_atomic(&target, b"x").unwrap_err();
         assert!(matches!(err, AtomicWriteError::Io { op: "create", .. }));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn private_files_are_readable_by_the_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("private");
+        let target = dir.join("secret");
+        write_atomic_private(&target, b"one").unwrap();
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(fs::read(&target).unwrap(), b"one");
         fs::remove_dir_all(&dir).unwrap();
     }
 
