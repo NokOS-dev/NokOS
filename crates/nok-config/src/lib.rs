@@ -1,1 +1,9 @@
-//! Machine configuration schema and validation
+//! Machine configuration (docs/plan.md §5.9): schema, checks and loading from a
+//! configuration drive.
+
+pub mod drive;
+pub mod schema;
+pub mod secret;
+
+pub use schema::{ConfigError, Hostname, MachineConfig, parse};
+pub use secret::Secret;
