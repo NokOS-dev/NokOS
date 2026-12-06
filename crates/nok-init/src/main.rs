@@ -78,6 +78,12 @@ fn main() -> std::process::ExitCode {
         mounts::MOUNTS.len().saturating_sub(failed.len()),
         failed.len()
     ));
+    // On a disk image this is the read-only erofs root (ADR-015).
+    match std::fs::read("/proc/self/mountinfo").map(|info| shutdown::root_mount(&info)) {
+        Ok(Some((fstype, access))) => log.info(&format!("root is {fstype} ({access})")),
+        Ok(None) => log.warning("root filesystem not found in mountinfo"),
+        Err(e) => log.warning(&format!("cannot read mountinfo: {e}")),
+    }
 
     supervise(&mut log)
 }

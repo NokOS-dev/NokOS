@@ -5,9 +5,12 @@
 
 mod cc;
 mod cluster;
+mod disk;
 mod e2fsprogs;
 mod kernel;
+mod ovmf;
 mod proto;
+mod rootfs;
 mod test_net;
 mod test_ntp;
 #[path = "../../crates/nokd/src/test_pki.rs"]
@@ -27,7 +30,8 @@ use clap::{Parser, Subcommand};
 use crate::util::{env_or, render, run, target_dir, workspace_root};
 use crate::vm::{Arch, DirectBoot};
 
-/// Binaries that end up in the OS image.
+/// Binaries built by `cargo xtask build`: the OS binaries
+/// ([`rootfs::BINARIES`]) and nokctl.
 const IMAGE_BINARIES: &[&str] = &["nok-init", "nok-state", "nokd", "nokctl"];
 const BUILDER_IMAGE: &str = "nokos-builder:dev";
 
@@ -56,22 +60,46 @@ enum Cmd {
         #[arg(long)]
         config_only: bool,
     },
+    /// Build the read-only root filesystem (erofs) of the disk image in
+    /// target/image/<arch> (run it in the builder).
+    Rootfs {
+        #[arg(long, value_enum, default_value_t = Arch::X86_64)]
+        arch: Arch,
+    },
+    /// Assemble the GPT disk image from the root filesystem and the kernel in
+    /// target/image/<arch>, with the GPL sources next to it (run it in the
+    /// builder).
+    Disk {
+        #[arg(long, value_enum, default_value_t = Arch::X86_64)]
+        arch: Arch,
+        /// Also write a qcow2 copy.
+        #[arg(long)]
+        qcow2: bool,
+        /// Build everything a second time and fail unless the bytes match.
+        #[arg(long)]
+        check: bool,
+    },
     /// Copy the e2fsprogs programs built in the builder image to
     /// target/e2fsprogs (run it in the builder).
     E2fsprogs,
+    /// Copy the pinned UEFI firmware of the builder image to target/ovmf
+    /// (run it in the builder).
+    Ovmf,
     /// Generate the management API code from its proto file (needs protoc).
     Proto {
         /// Only check that the committed code is up to date.
         #[arg(long)]
         check: bool,
     },
-    /// Boot a kernel (and optional initramfs or disk) in QEMU with a serial console.
+    /// Boot a kernel (and optional initramfs or disk), or a disk image with
+    /// UEFI firmware, in QEMU with a serial console.
     Vm {
         #[arg(long, value_enum, default_value_t = Arch::X86_64)]
         arch: Arch,
-        /// Kernel image (bzImage / Image). Required until `xtask disk` exists.
-        #[arg(long)]
-        kernel: PathBuf,
+        /// Kernel image (bzImage / Image) booted by QEMU. Without it, UEFI
+        /// firmware (`cargo xtask ovmf`) boots the disk.
+        #[arg(long, required_unless_present = "disk")]
+        kernel: Option<PathBuf>,
         #[arg(long)]
         initrd: Option<PathBuf>,
         /// Raw or qcow2 disk image attached as virtio-blk.
@@ -133,7 +161,10 @@ fn main() -> Result<()> {
             profile,
             config_only,
         } => kernel::run(profile, config_only),
+        Cmd::Rootfs { arch } => rootfs::run(arch),
+        Cmd::Disk { arch, qcow2, check } => disk::run(arch, qcow2, check),
         Cmd::E2fsprogs => e2fsprogs::copy(),
+        Cmd::Ovmf => ovmf::copy(),
         Cmd::Proto { check } => proto::run(check),
         Cmd::Vm {
             arch,
@@ -144,9 +175,26 @@ fn main() -> Result<()> {
             memory_mb,
             dry_run,
         } => {
+            // Firmware for a disk boot; the variable store is per VM.
+            let vars = target_dir().join("xtask").join("vm-vars.fd");
+            let firmware = match kernel {
+                Some(_) => None,
+                None => {
+                    if !matches!(arch, Arch::X86_64) {
+                        anyhow::bail!("UEFI disk boot is x86_64 only (ADR-015)");
+                    }
+                    let (code, template) = ovmf::files()?;
+                    std::fs::create_dir_all(vars.parent().unwrap_or(&vars))?;
+                    std::fs::copy(template, &vars)?;
+                    Some(code)
+                }
+            };
             let cmd = vm::direct_boot_command(&DirectBoot {
                 arch,
-                kernel: &kernel,
+                kernel: kernel.as_deref(),
+                firmware: firmware
+                    .as_deref()
+                    .map(|code| vm::Firmware { code, vars: &vars }),
                 initrd: initrd.as_deref(),
                 disk: disk.as_deref(),
                 append: &append,

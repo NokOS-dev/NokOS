@@ -3,6 +3,7 @@
 //! Starts from tinyconfig, merges `kernel/base.config` and one hardware profile
 //! (docs/plan.md §5.1), and fails if the final .config does not match the
 //! fragments: Kconfig silently drops options whose dependencies are missing.
+//! It also fails if anything is built as a module (ADR-015).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -17,7 +18,7 @@ use crate::util::{self, Pinned};
 const VERSION: &str = "6.18.66";
 
 /// Hash from https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc.
-const SOURCE: Pinned = Pinned {
+pub const SOURCE: Pinned = Pinned {
     url: "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.66.tar.xz",
     sha256: "ec20b4abccab56c0656ae93aa869d650b3436edb6a88cf557b66fb44911811a9",
     file: "linux-6.18.66.tar.xz",
@@ -98,7 +99,9 @@ pub fn run(profile: Profile, config_only: bool) -> Result<()> {
 
     let config = out.join(".config");
     let text = fs::read_to_string(&config).with_context(|| format!("read {}", config.display()))?;
-    let errors = mismatches(&wanted, &parse(&text)?);
+    let actual = parse(&text)?;
+    let mut errors = mismatches(&wanted, &actual);
+    errors.extend(modules(&actual));
     if !errors.is_empty() {
         bail!(
             "{} option(s) in the fragments did not reach {} \
@@ -126,6 +129,26 @@ pub fn run(profile: Profile, config_only: bool) -> Result<()> {
         .len();
     println!("{} ({size} bytes)", image.display());
     Ok(())
+}
+
+/// License files of the pinned source, relative to its top directory.
+pub const LICENSE_FILES: &[&str] = &[
+    "COPYING",
+    "LICENSES/preferred/GPL-2.0",
+    "LICENSES/exceptions/Linux-syscall-note",
+];
+
+/// Extracts only [`LICENSE_FILES`] of the pinned source into `dir` and returns
+/// the top directory they are in.
+pub fn licenses(dir: &Path) -> Result<PathBuf> {
+    let tarball = util::fetch(&SOURCE)?;
+    let top = format!("linux-{VERSION}");
+    fs::create_dir_all(dir)?;
+    let mut tar = Command::new("tar");
+    tar.arg("-xf").arg(&tarball).arg("-C").arg(dir);
+    tar.args(LICENSE_FILES.iter().map(|f| format!("{top}/{f}")));
+    util::run(tar)?;
+    Ok(dir.join(top))
 }
 
 /// Unpacks the verified source once and returns its directory.
@@ -213,6 +236,24 @@ fn mismatches(wanted: &Options, actual: &Options) -> Vec<String> {
     out
 }
 
+/// The kernel is monolithic (docs/plan.md §5.1, ADR-015): every feature is
+/// built in. Kconfig may pick `=m` for an option nobody asked for.
+fn modules(actual: &Options) -> Vec<String> {
+    actual
+        .iter()
+        .filter(|(name, value)| {
+            value.as_deref() == Some("m")
+                || (name.as_str() == "CONFIG_MODULES" && value.as_deref() == Some("y"))
+        })
+        .map(|(name, value)| {
+            format!(
+                "{name}={}: modules are not allowed, build it in (=y) or leave it out",
+                value.as_deref().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +295,26 @@ mod tests {
                 check(fragment, "CONFIG_A=y"),
                 ["CONFIG_A: wanted not set, got y"]
             );
+        }
+    }
+
+    #[test]
+    fn modules_are_rejected() {
+        let config = parse("CONFIG_A=y\n# CONFIG_MODULES is not set\nCONFIG_S=\"m\"\n").unwrap();
+        assert!(modules(&config).is_empty());
+        let config = parse("CONFIG_MODULES=y\nCONFIG_A=m\nCONFIG_B=y\n").unwrap();
+        let errors = modules(&config);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].starts_with("CONFIG_A=m"), "{errors:?}");
+        assert!(errors[1].starts_with("CONFIG_MODULES=y"), "{errors:?}");
+    }
+
+    #[test]
+    fn repository_fragments_build_in_everything() {
+        let dir = util::workspace_root().join("kernel");
+        for path in ["base.config", "profiles/virt-x86_64.config"] {
+            let text = fs::read_to_string(dir.join(path)).unwrap();
+            assert!(modules(&parse(&text).unwrap()).is_empty(), "{path}");
         }
     }
 

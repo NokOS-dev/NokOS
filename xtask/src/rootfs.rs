@@ -1,0 +1,253 @@
+//! `cargo xtask rootfs`: the read-only root filesystem (erofs) of the disk
+//! image (ADR-015).
+//!
+//! Lays out the OS binaries, e2fsprogs (ADR-014), a few files in `/etc` and the
+//! license notices in a staging directory, then packs it with mkfs.erofs. The
+//! same inputs give the same bytes: times, UUID and owners are fixed. Runs in
+//! the builder, which has mkfs.erofs.
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+
+use crate::vm::Arch;
+use crate::{e2fsprogs, kernel, util};
+
+/// OS binaries in `/usr/bin`; nokctl runs on the operator's machine.
+pub const BINARIES: &[&str] = &["nok-init", "nok-state", "nokd"];
+/// UUID of the erofs filesystem, fixed for reproducible images.
+const UUID: &str = "a6a80b5a-4dcd-429b-9b19-9ad309de9bdb";
+/// Mount points: a read-only root cannot get them at boot.
+const MOUNT_POINTS: &[&str] = &["dev", "proc", "sys", "run", "tmp", "var"];
+pub const IMAGE: &str = "rootfs.erofs";
+const MANIFEST: &str = "rootfs.manifest";
+
+/// Outputs for `arch`; `NOK_IMAGE` overrides `target/image`. Outside the
+/// Cargo target directory so that the builder and the host share it.
+pub fn dir(arch: Arch) -> PathBuf {
+    std::env::var_os("NOK_IMAGE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| util::workspace_root().join("target").join("image"))
+        .join(arch.name())
+}
+
+pub fn run(arch: Arch) -> Result<()> {
+    check_arch(arch)?;
+    crate::build(arch, false)?;
+    let out = dir(arch);
+    make(arch, &out)?;
+    println!("{}", out.join(IMAGE).display());
+    Ok(())
+}
+
+pub fn check_arch(arch: Arch) -> Result<()> {
+    if !matches!(arch, Arch::X86_64) {
+        bail!("disk images are x86_64 only for now (ADR-015)");
+    }
+    if !util::which("mkfs.erofs") {
+        bail!(
+            "mkfs.erofs not found; run this in the builder: `cargo xtask builder run cargo xtask rootfs`"
+        );
+    }
+    Ok(())
+}
+
+/// One entry of the root filesystem.
+#[derive(Debug)]
+enum Entry {
+    Dir,
+    File { from: Source, mode: u32 },
+    Link(&'static str),
+}
+
+#[derive(Debug)]
+enum Source {
+    Path(PathBuf),
+    Text(String),
+}
+
+/// Builds `rootfs.erofs` and its manifest in `out` from binaries already built.
+pub fn make(arch: Arch, out: &Path) -> Result<()> {
+    let entries = entries(arch, &kernel::licenses(&out.join("linux-licenses"))?)?;
+    let staging = out.join("rootfs");
+    if staging.exists() {
+        fs::remove_dir_all(&staging).with_context(|| format!("remove {}", staging.display()))?;
+    }
+    fs::create_dir_all(&staging)?;
+    let mut manifest = String::new();
+    for (path, entry) in &entries {
+        let target = staging.join(path);
+        match entry {
+            Entry::Dir => {
+                fs::create_dir(&target)?;
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+                manifest.push_str(&format!("dir  0755 /{path}\n"));
+            }
+            Entry::File { from, mode } => {
+                match from {
+                    Source::Path(from) => {
+                        fs::copy(from, &target)
+                            .with_context(|| format!("copy {}", from.display()))?;
+                    }
+                    Source::Text(text) => fs::write(&target, text)?,
+                }
+                fs::set_permissions(&target, fs::Permissions::from_mode(*mode))?;
+                manifest.push_str(&format!(
+                    "file {mode:04o} /{path} {}\n",
+                    util::sha256(&target)?
+                ));
+            }
+            Entry::Link(to) => {
+                symlink(to, &target)?;
+                manifest.push_str(&format!("link      /{path} -> {to}\n"));
+            }
+        }
+    }
+    let image = out.join(IMAGE);
+    let _ = fs::remove_file(&image);
+    util::run(mkfs(&image, &staging))?;
+    fs::write(out.join(MANIFEST), manifest)?;
+    Ok(())
+}
+
+fn mkfs(image: &Path, staging: &Path) -> Command {
+    let mut cmd = Command::new("mkfs.erofs");
+    // -T0 and --ignore-mtime: every time is 0. --all-root: owned by root.
+    // -x-1: no extended attributes from the build machine. 4 KiB blocks
+    // whatever the page size of the build machine.
+    cmd.args([
+        "-zlz4hc",
+        "-b4096",
+        "-T0",
+        "--ignore-mtime",
+        "--all-root",
+        "-x-1",
+        "-U",
+        UUID,
+        "--quiet",
+    ])
+    .arg(image)
+    .arg(staging)
+    .env("SOURCE_DATE_EPOCH", "0");
+    cmd
+}
+
+/// Everything in the root filesystem, parents before children.
+/// `linux` is the unpacked kernel source, for its license files.
+fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
+    let bin = util::target_dir().join(arch.musl_target()).join("release");
+    let e2fs = e2fsprogs::dir();
+    let file = |from: PathBuf, mode| Entry::File {
+        from: Source::Path(from),
+        mode,
+    };
+    let mut entries: Vec<(String, Entry)> = MOUNT_POINTS
+        .iter()
+        .map(|d| ((*d).to_owned(), Entry::Dir))
+        .collect();
+    for dir in [
+        "etc",
+        "usr",
+        "usr/bin",
+        "usr/sbin",
+        "usr/share",
+        "usr/share/licenses",
+        "usr/share/licenses/nokos",
+        "usr/share/licenses/e2fsprogs",
+        "usr/share/licenses/linux",
+        "usr/share/nokos",
+        "usr/share/nokos/sbom",
+    ] {
+        entries.push((dir.to_owned(), Entry::Dir));
+    }
+    for name in BINARIES {
+        entries.push((format!("usr/bin/{name}"), file(bin.join(name), 0o755)));
+    }
+    for name in e2fsprogs::PROGRAMS {
+        let from = e2fs.join(arch.name()).join(name);
+        entries.push((format!("usr/sbin/{name}"), file(from, 0o755)));
+    }
+    entries.push((
+        "etc/os-release".to_owned(),
+        Entry::File {
+            from: Source::Text(os_release()),
+            mode: 0o644,
+        },
+    ));
+    // nokd writes the DNS servers there (WBS 1.6); musl reads it at every lookup.
+    entries.push((
+        "etc/resolv.conf".to_owned(),
+        Entry::Link("../run/nok/resolv.conf"),
+    ));
+    let licenses: [(&str, PathBuf); 3] = [
+        ("nokos/LICENSE", util::workspace_root().join("LICENSE")),
+        ("e2fsprogs/NOTICE", e2fs.join("src/NOTICE")),
+        ("e2fsprogs/uuid-COPYING", e2fs.join("src/uuid-COPYING")),
+    ];
+    for (path, from) in licenses {
+        entries.push((format!("usr/share/licenses/{path}"), file(from, 0o644)));
+    }
+    for path in kernel::LICENSE_FILES {
+        let name = Path::new(path).file_name().context("license file")?;
+        entries.push((
+            format!("usr/share/licenses/linux/{}", name.to_string_lossy()),
+            file(linux.join(path), 0o644),
+        ));
+    }
+    for (path, text) in [
+        ("usr/share/licenses/README", SOURCES_NOTE),
+        ("usr/share/nokos/sbom/README", SBOM_NOTE),
+    ] {
+        entries.push((
+            path.to_owned(),
+            Entry::File {
+                from: Source::Text(text.to_owned()),
+                mode: 0o644,
+            },
+        ));
+    }
+    Ok(entries)
+}
+
+fn os_release() -> String {
+    let version = env!("CARGO_PKG_VERSION");
+    format!("NAME=\"NokOS\"\nID=nokos\nVERSION_ID={version}\nPRETTY_NAME=\"NokOS {version}\"\n")
+}
+
+const SOURCES_NOTE: &str = "\
+The Linux kernel (on the EFI system partition) and e2fsprogs (mke2fs, e2fsck,
+resize2fs in /usr/sbin) are licensed under the GNU General Public License,
+version 2. Their complete source code, with the kernel configuration, is
+published next to every NokOS disk image in the sources/ directory.
+";
+
+const SBOM_NOTE: &str = "\
+The software bill of materials of this image will be placed here (Phase 4).
+";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parents_come_before_children() {
+        let entries = entries(Arch::X86_64, Path::new("linux")).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for (path, _) in &entries {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                assert!(seen.contains(parent), "{path} before {parent}");
+            }
+            assert!(seen.insert(path.as_str()), "{path} twice");
+        }
+    }
+
+    #[test]
+    fn os_release_names_nokos() {
+        let text = os_release();
+        assert!(text.starts_with("NAME=\"NokOS\"\nID=nokos\n"), "{text}");
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+    }
+}

@@ -12,6 +12,14 @@ pub enum Arch {
 }
 
 impl Arch {
+    /// Name as `uname -m` prints it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64",
+            Arch::Aarch64 => "aarch64",
+        }
+    }
+
     pub fn musl_target(self) -> &'static str {
         match self {
             Arch::X86_64 => "x86_64-unknown-linux-musl",
@@ -20,11 +28,15 @@ impl Arch {
     }
 }
 
-/// Options for booting a kernel directly (no firmware, no disk bootloader).
+/// Options for a VM: a kernel booted directly by QEMU, or a disk booted by
+/// UEFI firmware.
 #[derive(Debug)]
 pub struct DirectBoot<'a> {
     pub arch: Arch,
-    pub kernel: &'a Path,
+    /// Booted by QEMU itself; `None` leaves booting to the firmware.
+    pub kernel: Option<&'a Path>,
+    /// UEFI firmware; QEMU's default BIOS when `None`.
+    pub firmware: Option<Firmware<'a>>,
     pub initrd: Option<&'a Path>,
     pub disk: Option<&'a Path>,
     pub append: &'a str,
@@ -34,6 +46,15 @@ pub struct DirectBoot<'a> {
     pub forward: Option<Forward<'a>>,
     /// Restart the VM when the guest reboots, instead of exiting QEMU.
     pub reboot: bool,
+}
+
+/// OVMF as two flash devices (x86_64 only).
+#[derive(Debug, Clone, Copy)]
+pub struct Firmware<'a> {
+    /// Firmware code, read-only.
+    pub code: &'a Path,
+    /// Writable copy of the variable store, owned by this VM.
+    pub vars: &'a Path,
 }
 
 /// Makes a TCP port of the VM reachable on 127.0.0.1 of this machine only.
@@ -80,9 +101,21 @@ pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
             cmd.arg("-nographic");
         }
     }
-    cmd.arg("-kernel").arg(opts.kernel);
-    if let Some(initrd) = opts.initrd {
-        cmd.arg("-initrd").arg(initrd);
+    if let Some(firmware) = opts.firmware {
+        cmd.arg("-drive").arg(format!(
+            "if=pflash,format=raw,unit=0,readonly=on,file={}",
+            firmware.code.display()
+        ));
+        cmd.arg("-drive").arg(format!(
+            "if=pflash,format=raw,unit=1,file={}",
+            firmware.vars.display()
+        ));
+    }
+    if let Some(kernel) = opts.kernel {
+        cmd.arg("-kernel").arg(kernel);
+        if let Some(initrd) = opts.initrd {
+            cmd.arg("-initrd").arg(initrd);
+        }
     }
     if let Some(disk) = opts.disk {
         // A raw image must be named raw: if QEMU guesses, it refuses writes
@@ -91,8 +124,15 @@ pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
             Some("qcow2") => "qcow2",
             _ => "raw",
         };
-        cmd.arg("-drive")
-            .arg(format!("if=virtio,format={format},file={}", disk.display()));
+        let file = format!("format={format},file={}", disk.display());
+        if opts.firmware.is_some() {
+            // The firmware boots the disk first instead of trying the network.
+            cmd.arg("-drive")
+                .arg(format!("if=none,id=disk0,{file}"))
+                .args(["-device", "virtio-blk-pci,drive=disk0,bootindex=0"]);
+        } else {
+            cmd.arg("-drive").arg(format!("if=virtio,{file}"));
+        }
     }
     let forward = opts.forward.map_or_else(String::new, |f| {
         format!(",hostfwd=tcp:127.0.0.1:{}-{}", f.host_port, f.guest)
@@ -104,8 +144,11 @@ pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
         "virtio-net-pci,netdev=n0",
     ]);
     cmd.args(["-device", "virtio-rng-pci"]);
-    let cmdline = format!("console={console} panic=-1 {}", opts.append);
-    cmd.args(["-append", cmdline.trim()]);
+    // Without -kernel the kernel takes its built-in command line (ADR-015).
+    if opts.kernel.is_some() {
+        let cmdline = format!("console={console} panic=-1 {}", opts.append);
+        cmd.args(["-append", cmdline.trim()]);
+    }
     if !opts.reboot {
         cmd.arg("-no-reboot");
     }
@@ -121,7 +164,8 @@ mod tests {
     fn direct_boot_includes_kernel_and_console() {
         let opts = DirectBoot {
             arch: Arch::X86_64,
-            kernel: Path::new("bzImage"),
+            kernel: Some(Path::new("bzImage")),
+            firmware: None,
             initrd: None,
             disk: None,
             append: "quiet",
@@ -142,7 +186,8 @@ mod tests {
     fn serial_log_replaces_nographic() {
         let opts = DirectBoot {
             arch: Arch::X86_64,
-            kernel: Path::new("k"),
+            kernel: Some(Path::new("k")),
+            firmware: None,
             initrd: Some(Path::new("i")),
             disk: None,
             append: "",
@@ -166,7 +211,8 @@ mod tests {
     fn disks_name_their_format() {
         let mut opts = DirectBoot {
             arch: Arch::X86_64,
-            kernel: Path::new("k"),
+            kernel: Some(Path::new("k")),
+            firmware: None,
             initrd: None,
             disk: Some(Path::new("state.img")),
             append: "",
@@ -181,5 +227,32 @@ mod tests {
         opts.disk = Some(Path::new("node.qcow2"));
         let line = render(&direct_boot_command(&opts));
         assert!(line.contains("format=qcow2,file=node.qcow2"));
+    }
+
+    #[test]
+    fn firmware_boots_the_disk_without_kernel_arguments() {
+        let opts = DirectBoot {
+            arch: Arch::X86_64,
+            kernel: None,
+            firmware: Some(Firmware {
+                code: Path::new("CODE.fd"),
+                vars: Path::new("vars.fd"),
+            }),
+            initrd: Some(Path::new("ignored")),
+            disk: Some(Path::new("nokos.qcow2")),
+            append: "ignored",
+            memory_mb: 512,
+            serial_log: None,
+            forward: None,
+            reboot: false,
+        };
+        let line = render(&direct_boot_command(&opts));
+        assert!(line.contains("-drive if=pflash,format=raw,unit=0,readonly=on,file=CODE.fd"));
+        assert!(line.contains("-drive if=pflash,format=raw,unit=1,file=vars.fd"));
+        assert!(line.contains("-drive if=none,id=disk0,format=qcow2,file=nokos.qcow2"));
+        assert!(line.contains("-device virtio-blk-pci,drive=disk0,bootindex=0"));
+        for absent in ["-kernel", "-initrd", "-append", "if=virtio"] {
+            assert!(!line.contains(absent), "{absent}: {line}");
+        }
     }
 }
