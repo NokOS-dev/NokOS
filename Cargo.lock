@@ -656,6 +656,7 @@ dependencies = [
  "netlink-packet-route",
  "nok-common",
  "rtnetlink",
+ "rustix",
  "thiserror",
  "tokio",
  "tokio-stream",
