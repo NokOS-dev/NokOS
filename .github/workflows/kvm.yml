@@ -94,6 +94,8 @@ jobs:
           "$HOME/.cargo/bin/rustup" toolchain install
       - name: Build kernel inside the builder
         run: cargo xtask builder run cargo xtask kernel
+      - name: Copy e2fsprogs from the builder (STATE partition boots)
+        run: cargo xtask builder run cargo xtask e2fsprogs
       - name: Boot nok-init on the NokOS kernel
         run: cargo xtask test vm --timeout-secs 120
       - name: Upload console log
