@@ -11,15 +11,16 @@
 //! and a helper process asks PID 1 to reboot a few seconds later.
 //!
 //! With `nok.test=net-dhcp` or `nok.test=net-static` it also becomes the real nokd. A
-//! helper then prints the network settings and, for DHCP, kills nokd once to test a
-//! restart. The test reboots the machine from outside.
+//! helper then prints the network settings and how far the clock was set, and, for
+//! DHCP, kills nokd once to test a restart. The test reboots the machine from
+//! outside.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio, exit};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, io, process};
 
 const COUNTER: &str = "/run/supervised-runs";
@@ -57,11 +58,15 @@ fn main() {
             forever();
         }
         Some("show-network") => {
+            let clock = Clock::now();
             show_network();
+            clock.show_jump();
             return;
         }
         Some("show-network-and-kill") => {
+            let clock = Clock::now();
             show_network();
+            clock.show_jump();
             signals::kill_parent();
             return;
         }
@@ -80,13 +85,20 @@ fn main() {
         .unwrap_or(0)
         + 1;
     fs::write(COUNTER, run.to_string()).expect("write run counter");
+    // The time server of the test, on the machine that runs QEMU.
+    let ntp = words
+        .iter()
+        .find_map(|w| w.strip_prefix("nok.test.ntp="))
+        .map(|port| format!("--ntp-server=10.0.2.2:{port}"))
+        .unwrap_or_default();
     if words.contains(&"nok.test=net-dhcp") {
-        become_nokd((run == 1).then_some("show-network-and-kill"), &[]);
+        become_nokd((run == 1).then_some("show-network-and-kill"), &[&ntp]);
     } else if words.contains(&"nok.test=net-static") {
         let args = [
             "--net-address=10.0.2.77/24",
             "--net-gateway=10.0.2.2",
             "--net-dns=10.0.2.3",
+            &ntp,
         ];
         become_nokd(Some("show-network"), &args);
     }
@@ -127,6 +139,46 @@ fn become_nokd(helper: Option<&str>, args: &[&str]) -> ! {
     }
     let error = Command::new("/usr/bin/nokd-real").args(args).exec();
     panic!("cannot run nokd: {error}");
+}
+
+/// The wall clock and a clock that never jumps, read together.
+struct Clock {
+    wall: SystemTime,
+    steady: Instant,
+}
+
+impl Clock {
+    fn now() -> Self {
+        Self {
+            wall: SystemTime::now(),
+            steady: Instant::now(),
+        }
+    }
+
+    /// How far the wall clock was set forward since `self`, in seconds.
+    fn jump(&self) -> i64 {
+        let wall = SystemTime::now()
+            .duration_since(self.wall)
+            .map_or(0, |d| d.as_secs() as i64);
+        wall - self.steady.elapsed().as_secs() as i64
+    }
+
+    /// Waits until the clock was set forward by an hour or more, then prints
+    /// by how many hours.
+    fn show_jump(&self) {
+        for _ in 0..600 {
+            let jump = self.jump();
+            if jump >= 3600 {
+                // Lets nokd log its own message first.
+                sleep(Duration::from_secs(1));
+                let hours = (jump + 1800) / 3600;
+                println!("supervised: clock moved forward {hours} h");
+                return;
+            }
+            sleep(Duration::from_millis(100));
+        }
+        panic!("the clock was not set");
+    }
 }
 
 /// Waits until the network is set up and prints it in one line.
