@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::kernel::Profile;
 use crate::vm::{self, Arch, DirectBoot, Forward};
-use crate::{test_net, test_ntp, util};
+use crate::{e2fsprogs, test_net, test_ntp, util};
 
 /// Messages nok-init prints on startup, in order.
 const EXPECTED: &[&str] = &[
@@ -230,8 +230,13 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     let pki = std::path::absolute(work.join("pki"))?;
     test_net::make_certificates(&pki)?;
     let read = |path: &Path| fs::read(path).with_context(|| format!("read {}", path.display()));
-    let files = [
+    let mut files = vec![
         ("init", 0o755, read(&init)?),
+        (
+            "usr/bin/nok-state",
+            0o755,
+            read(&init.with_file_name("nok-state"))?,
+        ),
         ("usr/bin/nokd", 0o755, read(&service)?),
         (
             "usr/bin/nokd-real",
@@ -250,6 +255,13 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             read(&pki.join("node.key"))?,
         ),
     ];
+    let sbin: Vec<_> = e2fsprogs::programs("x86_64")?
+        .into_iter()
+        .map(|(name, data)| (format!("usr/sbin/{name}"), data))
+        .collect();
+    for (path, data) in &sbin {
+        files.push((path, 0o755, data.clone()));
+    }
     fs::write(&initrd, initramfs(&files)?)?;
 
     let kernel = match kernel {

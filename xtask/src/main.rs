@@ -5,6 +5,7 @@
 
 mod cc;
 mod cluster;
+mod e2fsprogs;
 mod kernel;
 mod proto;
 mod test_net;
@@ -27,7 +28,7 @@ use crate::util::{env_or, render, run, target_dir, workspace_root};
 use crate::vm::{Arch, DirectBoot};
 
 /// Binaries that end up in the OS image.
-const IMAGE_BINARIES: &[&str] = &["nok-init", "nokd", "nokctl"];
+const IMAGE_BINARIES: &[&str] = &["nok-init", "nok-state", "nokd", "nokctl"];
 const BUILDER_IMAGE: &str = "nokos-builder:dev";
 
 #[derive(Debug, Parser)]
@@ -55,6 +56,9 @@ enum Cmd {
         #[arg(long)]
         config_only: bool,
     },
+    /// Copy the e2fsprogs programs built in the builder image to
+    /// target/e2fsprogs (run it in the builder).
+    E2fsprogs,
     /// Generate the management API code from its proto file (needs protoc).
     Proto {
         /// Only check that the committed code is up to date.
@@ -129,6 +133,7 @@ fn main() -> Result<()> {
             profile,
             config_only,
         } => kernel::run(profile, config_only),
+        Cmd::E2fsprogs => e2fsprogs::copy(),
         Cmd::Proto { check } => proto::run(check),
         Cmd::Vm {
             arch,
