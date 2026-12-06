@@ -30,8 +30,33 @@ RUN set -eu; \
     out="/opt/e2fsprogs/$(uname -m)"; \
     mkdir -p "$out" /opt/e2fsprogs/src; \
     install -m 0755 -s misc/mke2fs e2fsck/e2fsck resize/resize2fs "$out/"; \
+    # NOTICE holds the GPL-2 and LGPL-2 texts; libuuid has its own license.
     cp "/tmp/$name.tar.xz" NOTICE /opt/e2fsprogs/src/; \
+    cp lib/uuid/COPYING /opt/e2fsprogs/src/uuid-COPYING; \
     rm -rf "/tmp/$name" "/tmp/$name.tar.xz" /tmp/kernel-headers
+
+# UEFI firmware for disk boots in VM tests (ADR-015); never part of the OS
+# image. A pinned Debian package (hash from the signed Debian index), so the
+# tests do not depend on the OVMF of the host or of the apt mirror of the day.
+# deb.debian.org drops old versions, so snapshot.debian.org is the fallback.
+FROM rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581 AS ovmf
+ARG OVMF_VERSION=2025.02-8+deb13u1
+ARG OVMF_SHA256=78e0d54df11fc77406cb7a0bc9a39e5bca6d1cbe06556b91d9a73491c52decdf
+ARG OVMF_SNAPSHOT=20260104T203950Z
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    deb="ovmf_${OVMF_VERSION}_all.deb"; \
+    curl -fsSLo /tmp/ovmf.deb "https://deb.debian.org/debian/pool/main/e/edk2/$deb" \
+      || curl -fsSLo /tmp/ovmf.deb \
+        "https://snapshot.debian.org/archive/debian/${OVMF_SNAPSHOT}/pool/main/e/edk2/$deb"; \
+    echo "${OVMF_SHA256}  /tmp/ovmf.deb" | sha256sum -c -; \
+    dpkg-deb -x /tmp/ovmf.deb /tmp/ovmf; \
+    mkdir -p /opt/ovmf; \
+    cp /tmp/ovmf/usr/share/OVMF/OVMF_CODE_4M.fd /tmp/ovmf/usr/share/OVMF/OVMF_VARS_4M.fd \
+        /tmp/ovmf/usr/share/doc/ovmf/copyright /opt/ovmf/; \
+    echo "$OVMF_VERSION" > /opt/ovmf/VERSION; \
+    rm -rf /tmp/ovmf /tmp/ovmf.deb
 
 FROM rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581
 
@@ -59,5 +84,6 @@ RUN cargo install --locked cargo-nextest@${CARGO_NEXTEST_VERSION} cargo-deny@${C
     && rm -rf ${CARGO_HOME}/registry
 
 COPY --from=e2fsprogs /opt/e2fsprogs /opt/e2fsprogs
+COPY --from=ovmf /opt/ovmf /opt/ovmf
 
 WORKDIR /src
