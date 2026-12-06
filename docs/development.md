@@ -63,18 +63,22 @@ cargo xtask builder run bash                      # 대화형 쉘
 ```sh
 cargo xtask vm --kernel path/to/bzImage --initrd path/to/initramfs.cpio.gz
 cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
+cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 UEFI(OVMF)로 부팅
 ```
 
-`/dev/kvm`이 있으면 KVM 가속, 없으면 TCG(소프트웨어 에뮬레이션)로 실행합니다. 디스크 이미지 조립(`xtask disk`)은 Phase 1에서 추가되며, 그 전에는 `cargo xtask test vm`으로 NokOS 커널에서 nok-init를 띄워 볼 수 있습니다.
+`/dev/kvm`이 있으면 KVM 가속, 없으면 TCG(소프트웨어 에뮬레이션)로 실행합니다. `--kernel` 없이 `--disk`만 주면 `cargo xtask ovmf`로 복사한 펌웨어가 디스크를 부팅합니다. 디스크 이미지를 만드는 방법은 아래 "디스크 이미지 (WBS 1.9)"를 참고하세요. 디스크에 쓰므로 이미지를 지키려면 qcow2 overlay(`qemu-img create -f qcow2 -F raw -b nokos.img node.qcow2`)를 씁니다.
 
 ## 5. xtask 명령 현황
 
 | 명령 | 상태 | KVM 필요 |
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
-| `cargo xtask vm` | 동작 (커널 직접 지정) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인(열세 번 부팅). 커널과 e2fsprogs를 먼저 준비해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅) | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 디스크 이미지를 UEFI로 부팅(열여섯 번 부팅). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
+| `cargo xtask rootfs` | 동작 (WBS 1.9): 읽기 전용 루트 파일시스템(erofs)을 `target/image/x86_64`에 만듦. 빌더 안에서 실행 | - |
+| `cargo xtask disk` | 동작 (WBS 1.9): GPT 디스크 이미지와 GPL 소스(`sources/`), `SHA256SUMS`. `--qcow2`는 qcow2 사본, `--check`는 두 번 만들어 바이트 비교. 빌더 안에서 실행 | - |
+| `cargo xtask ovmf` | 동작 (WBS 1.9): 빌더 이미지의 고정 OVMF를 `target/ovmf`로 복사(시험 전용). 빌더 안에서 실행 | - |
 | `cargo xtask e2fsprogs` | 동작 (WBS 1.8): 빌더 이미지의 mke2fs, e2fsck, resize2fs를 `target/e2fsprogs`로 복사. 빌더 안에서 실행 | - |
 | `cargo xtask proto` | 동작: 관리 API의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
 | `cargo xtask builder image / run` | 동작 | - |
@@ -154,6 +158,32 @@ cargo xtask builder run cargo xtask e2fsprogs     # target/e2fsprogs/x86_64
 
 시험의 STATE 디스크(64MiB, 나중에 128MiB로 키움)는 xtask가 nok-state의 GPT 코드로 만듭니다. 외부 도구는 필요 없습니다.
 
+### 디스크 이미지 (WBS 1.9)
+
+배치와 부팅 방법은 [ADR-015](adr/015-디스크-배치와-Phase-1-부팅.md)를 따릅니다.
+
+```sh
+cargo xtask builder run cargo xtask kernel
+cargo xtask builder run cargo xtask e2fsprogs
+cargo xtask builder run cargo xtask rootfs        # target/image/x86_64/rootfs.erofs
+cargo xtask builder run cargo xtask disk --check  # target/image/x86_64/nokos.img
+cargo xtask builder run cargo xtask ovmf          # target/ovmf (시험용 펌웨어)
+```
+
+| 순서 | 파티션 (GPT 이름) | 크기 | 내용 |
+|---|---|---|---|
+| 1 | ESP (`esp`) | 256MiB | FAT32. 커널을 `\EFI\BOOT\BOOTX64.EFI`에 둠 |
+| 2 | ROOT-A (`nok-root-a`) | 1GiB | erofs 루트 |
+| 3 | ROOT-B (`nok-root-b`) | 1GiB | 비움 (Phase 4) |
+| 4, 5 | VERITY-A·B (`nok-verity-a`, `-b`) | 64MiB씩 | 비움 (Phase 4) |
+| 6 | STATE (`nok-state`) | 64MiB | 비움. 첫 부팅 때 포맷하고 디스크 끝까지 늘림(ADR-014) |
+
+- **부팅:** UEFI 펌웨어가 ESP의 커널(EFI stub)을 바로 실행합니다. 부트로더와 initramfs는 없습니다. 커널 인자는 커널 설정에 들어 있습니다(`console=ttyS0 root=PARTLABEL=nok-root-a rootfstype=erofs ro rootwait init=/usr/bin/nok-init`).
+- **루트:** `/usr/bin`에 nok-init, nok-state, nokd, `/usr/sbin`에 e2fsprogs 세 프로그램, `/etc/os-release`, `/etc/resolv.conf`(`/run/nok/resolv.conf`로 가는 링크), `/usr/share/licenses`의 라이선스 고지가 있습니다. 모두 root 소유이고 읽기 전용입니다. 파일 목록과 sha256은 `rootfs.manifest`에 있습니다.
+- **같은 입력, 같은 이미지:** 시각, UUID, GUID, FAT 볼륨 ID를 고정합니다. `--check`가 두 번 만들어 비교합니다.
+- **GPL 소스:** 이미지에 들어가는 커널과 e2fsprogs의 소스, 커널 설정 조각을 `sources/`에 함께 둡니다. 이미지를 밖에 줄 때는 `sources/`도 함께 줍니다.
+- **시험:** `cargo xtask test vm`의 `disk-*` 세 부팅이 이 이미지를 OVMF로 부팅합니다. qcow2 overlay를 쓰므로 이미지는 바뀌지 않습니다. 첫 부팅은 STATE를 포맷한 뒤 전원을 끊듯이 끝나고, 두 번째는 포맷하지 않고 검사만 하며, 세 번째는 디스크를 64MiB 키워 STATE가 늘어나는지 봅니다.
+
 ### nokctl (WBS 1.11)
 
 ```sh
@@ -192,7 +222,7 @@ cargo xtask builder run cargo xtask kernel --config-only    # 설정 검사까�
 cargo xtask test vm                                         # 가장 최근에 빌드한 커널로 부팅
 ```
 
-`kernel/base.config`(공통)와 `kernel/profiles/virt-x86_64.config`(QEMU/KVM)를 tinyconfig에 합칩니다. 조각에 적은 값이 최종 `.config`와 다르면 실패합니다. 대부분 그 옵션이 의존하는 다른 옵션이 빠진 경우입니다. 결과물은 `target/kernel/`(빌더 안에서는 `target/builder/kernel/`)에 생깁니다.
+`kernel/base.config`(공통)와 `kernel/profiles/virt-x86_64.config`(QEMU/KVM)를 tinyconfig에 합칩니다. 조각에 적은 값이 최종 `.config`와 다르면 실패합니다. 대부분 그 옵션이 의존하는 다른 옵션이 빠진 경우입니다. 커널은 모놀리식이라 최종 `.config`에 `=m` 항목이나 `CONFIG_MODULES=y`가 있어도 실패합니다(ADR-015). 필요한 기능은 프로필 조각에 `=y`로 더합니다. 결과물은 `target/kernel/`(빌더 안에서는 `target/builder/kernel/`)에 생깁니다.
 
 macOS에서는 빌더로도 작업 폴더 안에서 커널을 빌드할 수 없습니다. 커널 소스에는 대소문자만 다른 파일이 있는데 macOS 파일 시스템은 이를 구분하지 않기 때문입니다. CI(`kvm.yml`)로 빌드하거나, `CARGO_TARGET_DIR`을 Docker 볼륨으로 지정합니다. x86_64가 아닌 컴퓨터에서는 크로스 컴파일러를 설치하고 `CROSS_COMPILE`도 지정합니다.
 
