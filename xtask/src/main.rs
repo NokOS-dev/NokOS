@@ -8,6 +8,7 @@ mod cluster;
 mod kernel;
 mod proto;
 mod test_net;
+mod test_ntp;
 #[path = "../../crates/nokd/src/test_pki.rs"]
 mod test_pki;
 mod test_vm;

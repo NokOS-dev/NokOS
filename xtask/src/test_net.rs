@@ -63,6 +63,9 @@ impl Outside<'_> {
         self.expect_log("kernel", "Linux version")?;
         self.expect_log("nok-init", "started as pid 1")?;
         self.expect_log("nokd", address)?;
+        // The clock was set hours ahead before; the API still works after
+        // the jump, and nokd keeps checking the time.
+        self.wait_for_log("nokd", "time synchronized")?;
 
         // The same request with and without a certificate.
         let code = self.curl(&["--cert", "reader.crt", "--key", "reader.key"])?;
@@ -94,6 +97,17 @@ impl Outside<'_> {
                 );
             }
             std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    fn wait_for_log(&self, source: &str, text: &str) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            match self.expect_log(source, text) {
+                Err(e) if start.elapsed() > PATIENCE => return Err(e),
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+                Ok(()) => return Ok(()),
+            }
         }
     }
 
