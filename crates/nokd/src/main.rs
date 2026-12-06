@@ -12,7 +12,7 @@ use anyhow::Context;
 use clap::Parser;
 use nok_telemetry::LogBuffer;
 use nokd::network::NetworkArgs;
-use nokd::{pki, power, server, service};
+use nokd::{machine, pki, power, server, service};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -91,16 +91,34 @@ async fn network(args: NetworkArgs, stopping: watch::Receiver<bool>) {
         tracing::warn!("not started by nok-init: the network is left alone");
         return;
     }
-    let settings = match args.settings() {
-        Ok(settings) => settings,
-        Err(e) => return tracing::error!("wrong network settings: {e}"),
+    #[cfg(target_os = "linux")]
+    let config = tokio::task::spawn_blocking(machine::load)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!("reading the machine configuration failed: {e}");
+            None
+        });
+    #[cfg(not(target_os = "linux"))]
+    let config = None;
+    let (
+        machine::Settings {
+            hostname,
+            network: settings,
+            time_servers: servers,
+        },
+        ignored,
+    ) = match machine::merge(config.as_ref(), &args) {
+        Ok(merged) => merged,
+        Err(e) => return tracing::error!("{e}"),
     };
-    let servers = match args.time_servers() {
-        Ok(servers) => servers,
-        Err(e) => return tracing::error!("wrong time servers: {e}"),
-    };
+    for option in ignored {
+        tracing::warn!("{option} ignored: the machine configuration sets it");
+    }
     #[cfg(target_os = "linux")]
     {
+        if let Some(hostname) = &hostname {
+            machine::apply_hostname(hostname);
+        }
         // The clock is checked once the network is up; the management API does
         // not wait for either.
         let (online, network_state) = watch::channel(None);
@@ -111,7 +129,7 @@ async fn network(args: NetworkArgs, stopping: watch::Receiver<bool>) {
         );
     }
     #[cfg(not(target_os = "linux"))]
-    drop((settings, servers, stopping));
+    drop((hostname, settings, servers, stopping));
 }
 
 /// Keeps the management API open. Problems such as missing certificates keep it
