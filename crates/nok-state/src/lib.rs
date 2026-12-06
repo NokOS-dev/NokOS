@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod crc;
+pub mod ext4;
 pub mod gpt;
 
 /// Exit codes of the `nok-state` program. nok-init has its own copy.
