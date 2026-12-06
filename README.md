@@ -19,6 +19,8 @@ cargo xtask build        # nok-init, nokd, nokctl을 musl 정적 바이너리로
 
 자세한 내용은 [개발 가이드](docs/development.md)를 보세요.
 
+> **macOS의 `openssl`(LibreSSL)로 만든 EC 키:** 약 256개에 1개꼴로 nokd와 nokctl이 읽지 못합니다. 그런 키는 다시 만들거나, OpenSSL 3으로 만드세요. 시험은 이런 키를 알아서 다시 만듭니다.
+
 ## 문서
 
 - [개발 계획서](docs/plan.md) — 목표, 아키텍처, 로드맵, WBS
