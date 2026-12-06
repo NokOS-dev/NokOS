@@ -153,6 +153,7 @@ fn main() -> Result<()> {
                 memory_mb,
                 serial_log: None,
                 forward: None,
+                reboot: false,
             });
             if dry_run {
                 println!("{}", render(&cmd));

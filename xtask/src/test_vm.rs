@@ -346,6 +346,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             host_port: outside.port,
             guest,
         }),
+        reboot: false,
     });
     cmd.args(["-qmp", "stdio"])
         .stdin(Stdio::piped())
