@@ -30,6 +30,9 @@ mod process;
 mod shutdown;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod state;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod supervisor;
 #[cfg(target_os = "linux")]
 mod system;
@@ -93,8 +96,16 @@ fn supervise(log: &mut log::Logger) -> ! {
     if let Err(e) = system::disable_instant_reboot() {
         log.error(&format!("cannot disable Ctrl-Alt-Del reboot: {e}"));
     }
+    // /var must be ready before any service.
+    let (state, request) = state::prepare(&mut waiter, log);
     let mut wait_failed = false;
     let mut supervisor = supervisor::Supervisor::new(SERVICES, Instant::now());
+    if let Some(action) = request {
+        shut_down(action, &supervisor, &mut waiter, log);
+    }
+    if state == state::Verdict::Reboot {
+        shut_down(shutdown::Action::Reboot, &supervisor, &mut waiter, log);
+    }
     loop {
         while let Some((pid, exit)) = process::reap() {
             supervisor.on_exit(pid, exit, Instant::now(), log);

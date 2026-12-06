@@ -1,0 +1,22 @@
+[package]
+name = "nok-state"
+description = "Prepares the STATE partition and mounts it on /var (ADR-014)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+nok-config.workspace = true
+nok-telemetry.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
+[lints]
+workspace = true

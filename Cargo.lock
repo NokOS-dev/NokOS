@@ -743,6 +743,18 @@ name = "nok-runtime"
 version = "0.0.0"
 
 [[package]]
+name = "nok-state"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "nok-config",
+ "nok-telemetry",
+ "rustix",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "nok-telemetry"
 version = "0.0.0"
 dependencies = [
@@ -1679,6 +1691,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "nok-state",
  "tonic-prost-build",
 ]
 

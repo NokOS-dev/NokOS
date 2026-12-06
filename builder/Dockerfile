@@ -1,5 +1,38 @@
 # NokOS builder: pinned toolchain and image-assembly tools (docs/plan.md §8, WBS 0.2).
 # Bump the digest and rust-toolchain.toml together.
+
+# e2fsprogs for the STATE partition (ADR-014): mke2fs, e2fsck and resize2fs as
+# static musl programs for the architecture of this image, from a pinned source.
+# They are GPL-2 and go into the OS image, so the source tarball and the notices
+# are kept next to them in /opt/e2fsprogs/src.
+FROM rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581 AS e2fsprogs
+ARG E2FSPROGS_VERSION=1.47.4
+ARG E2FSPROGS_SHA256=fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        ca-certificates curl make musl-tools xz-utils \
+    && rm -rf /var/lib/apt/lists/*
+RUN set -eu; \
+    name="e2fsprogs-${E2FSPROGS_VERSION}"; \
+    curl -fsSLo "/tmp/$name.tar.xz" \
+        "https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v${E2FSPROGS_VERSION}/$name.tar.xz"; \
+    echo "${E2FSPROGS_SHA256}  /tmp/$name.tar.xz" | sha256sum -c -; \
+    tar -xJf "/tmp/$name.tar.xz" -C /tmp; \
+    cd "/tmp/$name"; \
+    # musl-gcc sees only the musl headers; the kernel headers come from Debian.
+    mkdir /tmp/kernel-headers; \
+    ln -s /usr/include/linux /usr/include/asm-generic /tmp/kernel-headers/; \
+    ln -s "/usr/include/$(gcc -dumpmachine)/asm" /tmp/kernel-headers/asm; \
+    ./configure CC=musl-gcc CFLAGS="-O2 -I/tmp/kernel-headers" LDFLAGS=-static \
+        --disable-nls --disable-fuse2fs --disable-debugfs --disable-imager \
+        --disable-defrag --disable-uuidd --disable-e2initrd-helper \
+        --without-libarchive; \
+    make -j"$(nproc)"; \
+    out="/opt/e2fsprogs/$(uname -m)"; \
+    mkdir -p "$out" /opt/e2fsprogs/src; \
+    install -m 0755 -s misc/mke2fs e2fsck/e2fsck resize/resize2fs "$out/"; \
+    cp "/tmp/$name.tar.xz" NOTICE /opt/e2fsprogs/src/; \
+    rm -rf "/tmp/$name" "/tmp/$name.tar.xz" /tmp/kernel-headers
+
 FROM rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -24,5 +57,7 @@ ARG CARGO_NEXTEST_VERSION=0.9.152
 ARG CARGO_DENY_VERSION=0.22.2
 RUN cargo install --locked cargo-nextest@${CARGO_NEXTEST_VERSION} cargo-deny@${CARGO_DENY_VERSION} \
     && rm -rf ${CARGO_HOME}/registry
+
+COPY --from=e2fsprogs /opt/e2fsprogs /opt/e2fsprogs
 
 WORKDIR /src

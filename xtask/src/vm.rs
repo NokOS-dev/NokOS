@@ -32,6 +32,8 @@ pub struct DirectBoot<'a> {
     /// Write the serial console to this file instead of stdio.
     pub serial_log: Option<PathBuf>,
     pub forward: Option<Forward<'a>>,
+    /// Restart the VM when the guest reboots, instead of exiting QEMU.
+    pub reboot: bool,
 }
 
 /// Makes a TCP port of the VM reachable on 127.0.0.1 of this machine only.
@@ -83,8 +85,14 @@ pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
         cmd.arg("-initrd").arg(initrd);
     }
     if let Some(disk) = opts.disk {
+        // A raw image must be named raw: if QEMU guesses, it refuses writes
+        // to sector 0.
+        let format = match disk.extension().and_then(|e| e.to_str()) {
+            Some("qcow2") => "qcow2",
+            _ => "raw",
+        };
         cmd.arg("-drive")
-            .arg(format!("if=virtio,file={}", disk.display()));
+            .arg(format!("if=virtio,format={format},file={}", disk.display()));
     }
     let forward = opts.forward.map_or_else(String::new, |f| {
         format!(",hostfwd=tcp:127.0.0.1:{}-{}", f.host_port, f.guest)
@@ -97,7 +105,10 @@ pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
     ]);
     cmd.args(["-device", "virtio-rng-pci"]);
     let cmdline = format!("console={console} panic=-1 {}", opts.append);
-    cmd.args(["-append", cmdline.trim(), "-no-reboot"]);
+    cmd.args(["-append", cmdline.trim()]);
+    if !opts.reboot {
+        cmd.arg("-no-reboot");
+    }
     cmd
 }
 
@@ -117,6 +128,7 @@ mod tests {
             memory_mb: 1024,
             serial_log: None,
             forward: None,
+            reboot: false,
         };
         let line = render(&direct_boot_command(&opts));
         assert!(!line.contains("hostfwd"));
@@ -140,11 +152,34 @@ mod tests {
                 host_port: 1234,
                 guest: "10.0.2.15:50443",
             }),
+            reboot: true,
         };
         let line = render(&direct_boot_command(&opts));
         assert!(line.contains("user,id=n0,hostfwd=tcp:127.0.0.1:1234-10.0.2.15:50443 "));
         assert!(line.contains("-serial file:/tmp/console.log"));
         assert!(!line.contains("-nographic"));
         assert!(line.contains("-initrd i"));
+        assert!(!line.contains("-no-reboot"));
+    }
+
+    #[test]
+    fn disks_name_their_format() {
+        let mut opts = DirectBoot {
+            arch: Arch::X86_64,
+            kernel: Path::new("k"),
+            initrd: None,
+            disk: Some(Path::new("state.img")),
+            append: "",
+            memory_mb: 512,
+            serial_log: None,
+            forward: None,
+            reboot: false,
+        };
+        let line = render(&direct_boot_command(&opts));
+        assert!(line.contains("-drive if=virtio,format=raw,file=state.img"));
+        assert!(line.ends_with("-no-reboot"));
+        opts.disk = Some(Path::new("node.qcow2"));
+        let line = render(&direct_boot_command(&opts));
+        assert!(line.contains("format=qcow2,file=node.qcow2"));
     }
 }
