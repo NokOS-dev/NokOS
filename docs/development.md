@@ -73,7 +73,7 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, VM 밖에서 nokctl로 접속과 재부팅 확인(일곱 번 부팅). 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, VM 밖에서 nokctl로 접속과 재부팅 확인(아홉 번 부팅). 커널을 먼저 빌드해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask proto` | 동작: 관리 API의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
 | `cargo xtask builder image / run` | 동작 | - |
@@ -82,7 +82,7 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 
 ### 노드 네트워크 (WBS 1.6)
 
-nokd가 첫 번째 네트워크 카드를 켜고 DHCP로 주소를 받습니다. 머신 설정(1.5)이 생기기 전까지는 nokd 실행 옵션으로 바꿉니다.
+nokd가 첫 번째 네트워크 카드를 켜고 DHCP로 주소를 받습니다. 머신 설정(아래)이 있으면 그것을 쓰고, 없으면 nokd 실행 옵션을 씁니다.
 
 | 옵션 | 뜻 |
 |---|---|
@@ -103,7 +103,35 @@ DNS 서버는 `/run/nok/resolv.conf`에 씁니다. 루트 파일 시스템(1.9)�
 - 성공하면 1024초마다, 실패하면 8초부터 두 배씩 1024초까지 늘려 다시 시도합니다.
 - 하드웨어 시계(RTC)에는 쓰지 않습니다. 시간을 맞추지 못해도 관리 API는 열려 있습니다.
 
-`cargo xtask test vm`은 VM의 관리 API를 이 컴퓨터의 127.0.0.1에만 엽니다. 시험용 시간 서버도 127.0.0.1에 띄웁니다. 이 서버는 3시간 뒤의 시각을 알려 주고, 요청마다 가짜 응답도 하나 보냅니다. `openssl`과 `curl` 명령이 필요합니다.
+### 머신 설정 (WBS 1.5)
+
+nokd는 시작할 때 설정 드라이브를 찾습니다. 설정 드라이브는 라벨이 `NOKCONFIG`인 FAT 디스크이고, 그 안의 `config.yaml`을 읽습니다. 라벨은 커널 커맨드라인의 `nok.config.label=`로 바꿀 수 있습니다.
+
+```yaml
+version: 1
+hostname: node-1                 # 선택
+network:                         # 선택
+  interface: eth0                # 선택
+  ipv4: dhcp                     # 또는 아래처럼 정적 IP
+  # ipv4: { address: 10.0.0.5/24, gateway: 10.0.0.1, dns: [10.0.0.2] }
+time:                            # 선택
+  servers: [time.example.com]    # 세 개까지
+```
+
+```sh
+mkfs.fat -C -n NOKCONFIG drive.img 1024
+mcopy -i drive.img config.yaml ::config.yaml
+cargo xtask vm --kernel bzImage --initrd initramfs.cpio --disk drive.img
+```
+
+- 알 수 없는 필드, 다른 버전, 64KiB보다 큰 파일, 너무 깊은 구조는 거절합니다.
+- 설정에 있는 항목은 nokd 실행 옵션보다 앞섭니다. 둘 다 있으면 실행 옵션을 무시하고 경고를 남깁니다. 설정에 없는 항목은 실행 옵션이나 기본값을 씁니다.
+- 잘못된 설정은 하나도 쓰지 않습니다. 이유(줄, 칸, 필드)를 로그에 남기고, 마지막 성공 설정(`/var/lib/nok/config.yaml`, 권한 0600)이나 기본값을 씁니다. 관리 API는 계속 열려 있습니다. 드라이브가 없으면 기본값을 씁니다.
+- 오류 메시지에는 설정 파일의 내용을 넣지 않습니다. 비밀 값이 들어갈 수 있기 때문입니다.
+- 마지막 성공 설정은 영속 저장 파티션(1.8)이 생기기 전까지 재부팅하면 사라집니다.
+- 설정을 바꾸려면 nokd를 다시 시작해야 합니다.
+
+`cargo xtask test vm`은 VM의 관리 API를 이 컴퓨터의 127.0.0.1에만 엽니다. 설정 드라이브 시험에는 `mkfs.fat`와 `mcopy`(dosfstools, mtools)가 필요합니다. 시험용 시간 서버도 127.0.0.1에 띄웁니다. 이 서버는 3시간 뒤의 시각을 알려 주고, 요청마다 가짜 응답도 하나 보냅니다. `openssl`과 `curl` 명령이 필요합니다.
 
 ### nokctl (WBS 1.11)
 
