@@ -15,6 +15,14 @@
 //! it, the next keeps a file on it, and after the disk grows the partition and
 //! the filesystem grow, over one reboot inside QEMU. Another disk holds other
 //! data in its STATE partition, which must stay as it was.
+//!
+//! The `disk-*` boots start the disk image of `cargo xtask disk` with UEFI
+//! firmware (ADR-015): the real nok-init and nokd from the read-only erofs root,
+//! with the kernel's built-in command line. They share a qcow2 overlay, so the
+//! image itself is never written. The first boot formats STATE and is then cut
+//! off like a power failure; the second keeps it; the third grows the disk.
+//! The other boots get the same kernel with QEMU's -append, and their
+//! initramfs must win over the built-in `root=`.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -29,7 +37,7 @@ use nok_state::gpt::{self, Guid, NewPartition};
 
 use crate::kernel::Profile;
 use crate::vm::{self, Arch, DirectBoot, Forward};
-use crate::{e2fsprogs, test_net, test_ntp, util};
+use crate::{disk, e2fsprogs, ovmf, rootfs, test_net, test_ntp, util};
 
 /// Messages nok-init prints on startup, in order.
 const EXPECTED: &[&str] = &[
@@ -37,6 +45,11 @@ const EXPECTED: &[&str] = &[
     "logging to /dev/kmsg",
     "early mounts: 9 ok, 0 failed",
 ];
+
+/// Root filesystem of the initramfs boots: the kernel did not mount `root=`.
+const ROOT_INITRAMFS: &[&str] = &["root is rootfs (rw)"];
+/// Root filesystem of the disk boots.
+const ROOT_DISK: &[&str] = &["root is erofs (ro)"];
 
 /// Messages when the `supervised` example runs in place of nokd.
 const SUPERVISED: &[&str] = &[
@@ -97,6 +110,20 @@ enum StateDisk {
     Foreign,
 }
 
+/// The disk of a boot from the disk image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiskImage {
+    /// A new overlay on the image.
+    First,
+    /// The overlay as the last boot left it.
+    Again,
+    /// The overlay, grown.
+    Grown,
+}
+
+/// The real nokd on the disk image, before the clock is set from the network.
+const DISK_NOKD: &[&str] = &["nokd started", "network configured"];
+
 /// One boot of the test.
 #[derive(Debug)]
 struct Case {
@@ -112,6 +139,8 @@ struct Case {
     /// and reboots the VM.
     outside: Option<&'static str>,
     state: Option<StateDisk>,
+    /// Booted from the disk image by UEFI firmware instead of `-kernel`.
+    image: Option<DiskImage>,
     /// Messages that must not be on the console.
     absent: &'static [&'static str],
 }
@@ -125,6 +154,7 @@ const CASES: &[Case] = &[
         end: None,
         outside: None,
         state: None,
+        image: None,
         absent: &[],
     },
     Case {
@@ -142,6 +172,7 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: None,
         state: None,
+        image: None,
         absent: &[],
     },
     Case {
@@ -162,6 +193,7 @@ const CASES: &[Case] = &[
         end: Some("guest-shutdown"),
         outside: None,
         state: None,
+        image: None,
         absent: &[],
     },
     Case {
@@ -172,6 +204,7 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: None,
         state: None,
+        image: None,
         absent: &[],
     },
     Case {
@@ -193,6 +226,7 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: Some("10.0.2.15/24"),
         state: None,
+        image: None,
         absent: &[],
     },
     Case {
@@ -208,6 +242,7 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: Some("10.0.2.77/24"),
         state: None,
+        image: None,
         absent: &[],
     },
     Case {
@@ -221,6 +256,7 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: None,
         state: None,
+        image: None,
         absent: &[],
     },
     Case {
@@ -241,6 +277,7 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: Some("10.0.2.88/24"),
         state: None,
+        image: None,
         absent: &[],
     },
     Case {
@@ -256,6 +293,7 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: None,
         state: None,
+        image: None,
         absent: &[],
     },
     Case {
@@ -272,6 +310,7 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: None,
         state: Some(StateDisk::New),
+        image: None,
         absent: &[],
     },
     Case {
@@ -282,6 +321,7 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: None,
         state: Some(StateDisk::Same),
+        image: None,
         absent: &["formatting"],
     },
     Case {
@@ -314,6 +354,7 @@ const CASES: &[Case] = &[
         end: Some("guest-shutdown"),
         outside: None,
         state: Some(StateDisk::Grow),
+        image: None,
         absent: &["formatting"],
     },
     Case {
@@ -328,7 +369,64 @@ const CASES: &[Case] = &[
         end: Some("guest-reset"),
         outside: None,
         state: Some(StateDisk::Foreign),
+        image: None,
         absent: &["formatting", "mounted on /var"],
+    },
+    Case {
+        name: "disk-boot",
+        var: &[
+            "STATE partition /dev/vda6 (64 MiB)",
+            "formatting /dev/vda6",
+            "formatted /dev/vda6",
+            "/dev/vda6 mounted on /var",
+            "/var is on the STATE partition",
+        ],
+        service: DISK_NOKD,
+        messages: &[],
+        // Then QEMU is killed: a power failure with /var mounted.
+        end: None,
+        outside: None,
+        state: None,
+        image: Some(DiskImage::First),
+        absent: &[],
+    },
+    Case {
+        name: "disk-again",
+        var: &[
+            "STATE partition /dev/vda6 (64 MiB)",
+            "checked /dev/vda6",
+            "/dev/vda6 mounted on /var",
+            "/var is on the STATE partition",
+        ],
+        service: DISK_NOKD,
+        messages: &[],
+        end: None,
+        outside: None,
+        state: None,
+        image: Some(DiskImage::Again),
+        absent: &["formatting"],
+    },
+    Case {
+        name: "disk-grow",
+        var: &[
+            "STATE partition grown to 128 MiB in the partition table, reboot needed",
+            "rebooting to use the grown STATE partition",
+            "shutdown: reboot now",
+            "started as pid 1",
+            "root is erofs (ro)",
+            "STATE partition /dev/vda6 (128 MiB)",
+            "checked /dev/vda6",
+            "/dev/vda6 mounted on /var",
+            "filesystem grown from 64 MiB to 128 MiB",
+            "/var is on the STATE partition",
+        ],
+        service: DISK_NOKD,
+        messages: &[],
+        end: None,
+        outside: None,
+        state: None,
+        image: Some(DiskImage::Grown),
+        absent: &["formatting"],
     },
 ];
 
@@ -345,7 +443,14 @@ const DRIVES: &[(&str, &str)] = &[
 ];
 
 /// Never allowed on the console.
-const FORBIDDEN: &[&str] = &["Kernel panic", "panicked at", "shutdown: still running"];
+const FORBIDDEN: &[&str] = &[
+    "Kernel panic",
+    "panicked at",
+    "shutdown: still running",
+    // The initramfs boots must never try the built-in root=.
+    "Waiting for root device",
+    "Cannot open root device",
+];
 
 /// How long nok-init must keep running after the last message.
 const SETTLE: Duration = Duration::from_secs(1);
@@ -419,6 +524,15 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         Some(k) => k,
         None => built_kernel(&util::target_dir())?,
     };
+    let image = rootfs::dir(Arch::X86_64).join(disk::IMAGE);
+    if !image.is_file() {
+        bail!(
+            "{} not found; build it with `cargo xtask builder run cargo xtask rootfs` \
+             and `cargo xtask builder run cargo xtask disk`",
+            image.display()
+        );
+    }
+    let firmware = ovmf::files()?;
 
     let files = Files {
         kernel: &kernel,
@@ -427,6 +541,8 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         nokctl: &nokctl,
         pki: &pki,
         ntp_port: test_ntp::start()?,
+        image: &image,
+        firmware: (&firmware.0, &firmware.1),
     };
     let logs = CASES
         .iter()
@@ -456,6 +572,10 @@ struct Files<'a> {
     pki: &'a Path,
     /// Of [`test_ntp`], which every boot may use.
     ntp_port: u16,
+    /// Disk image of `cargo xtask disk`, only read.
+    image: &'a Path,
+    /// OVMF code and the template of its variable store.
+    firmware: (&'a Path, &'a Path),
 }
 
 fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
@@ -478,7 +598,14 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         "rdinit=/init quiet nok.test={} nok.test.ntp={}",
         case.name, files.ntp_port
     );
+    let vars = files.work.join(format!("vars-{}.fd", case.name));
     let drive = match DRIVES.iter().find(|(name, _)| *name == case.name) {
+        _ if case.image.is_some() => {
+            fs::copy(files.firmware.1, &vars)?;
+            case.image
+                .map(|step| disk_image(files.work, files.image, step))
+                .transpose()?
+        }
         Some((_, config)) => {
             let config = config.replace("@NTP@", &files.ntp_port.to_string());
             Some(config_drive(files.work, case.name, &config)?)
@@ -490,8 +617,11 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     };
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
-        kernel: Some(files.kernel),
-        firmware: None,
+        kernel: case.image.is_none().then_some(files.kernel),
+        firmware: case.image.map(|_| vm::Firmware {
+            code: files.firmware.0,
+            vars: &vars,
+        }),
         initrd: Some(files.initrd),
         disk: drive.as_deref(),
         append: &append,
@@ -501,7 +631,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             host_port: outside.port,
             guest,
         }),
-        reboot: case.state == Some(StateDisk::Grow),
+        reboot: case.state == Some(StateDisk::Grow) || case.image == Some(DiskImage::Grown),
     });
     cmd.args(["-qmp", "stdio"])
         .stdin(Stdio::piped())
@@ -562,7 +692,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     println!(
         "PASS {}: {} messages, {} ({:.1}s)",
         case.name,
-        EXPECTED.len() + case.var.len() + case.service.len() + case.messages.len(),
+        EXPECTED.len() + 1 + case.var.len() + case.service.len() + case.messages.len(),
         case.end.unwrap_or("pid 1 still running"),
         start.elapsed().as_secs_f64()
     );
@@ -687,6 +817,37 @@ fn check_foreign(disk: &Path) -> Result<()> {
     Ok(())
 }
 
+const OVERLAY: &str = "disk.qcow2";
+/// How much the `disk-grow` boot adds to the disk.
+const GROW_MIB: u64 = 64;
+
+/// The qcow2 overlay on the disk image for a `disk-*` boot.
+fn disk_image(work: &Path, image: &Path, step: DiskImage) -> Result<PathBuf> {
+    let overlay = work.join(OVERLAY);
+    let mut cmd = Command::new("qemu-img");
+    match step {
+        DiskImage::First => {
+            let _ = fs::remove_file(&overlay);
+            cmd.args(["create", "-q", "-f", "qcow2", "-F", "raw", "-b"])
+                .arg(std::path::absolute(image)?)
+                .arg(&overlay);
+        }
+        DiskImage::Again => {
+            if !overlay.is_file() {
+                bail!("{} is made by the disk-boot boot", overlay.display());
+            }
+            return Ok(overlay);
+        }
+        DiskImage::Grown => {
+            cmd.args(["resize", "-q"])
+                .arg(&overlay)
+                .arg(format!("+{GROW_MIB}M"));
+        }
+    }
+    util::run(cmd)?;
+    Ok(overlay)
+}
+
 /// Most recently built NokOS kernel: built directly, or in the builder
 /// container, which has its own target directory.
 fn built_kernel(target: &Path) -> Result<PathBuf> {
@@ -711,7 +872,19 @@ fn read_lossy(path: &Path) -> String {
 
 /// First expected message that is not on the console after the ones before it.
 fn missing(case: &Case, console: &str) -> Option<&'static str> {
-    missing_of(&[EXPECTED, case.var, case.service, case.messages], console)
+    missing_of(
+        &[EXPECTED, case.root(), case.var, case.service, case.messages],
+        console,
+    )
+}
+
+impl Case {
+    fn root(&self) -> &'static [&'static str] {
+        match self.image {
+            Some(_) => ROOT_DISK,
+            None => ROOT_INITRAMFS,
+        }
+    }
 }
 
 fn missing_of(groups: &[&[&'static str]], console: &str) -> Option<&'static str> {
@@ -799,7 +972,7 @@ mod tests {
     }
 
     fn good_console(case: &Case) -> String {
-        [EXPECTED, case.var, case.service, case.messages]
+        [EXPECTED, case.root(), case.var, case.service, case.messages]
             .concat()
             .join("\n")
     }
@@ -809,7 +982,9 @@ mod tests {
         let case = case("supervise");
         assert_eq!(missing(case, ""), Some(EXPECTED[0]));
         assert_eq!(missing(case, EXPECTED[0]), Some(EXPECTED[1]));
-        assert_eq!(missing(case, &EXPECTED.join("\n")), Some(IN_MEMORY[0]));
+        assert_eq!(missing(case, &EXPECTED.join("\n")), Some(ROOT_INITRAMFS[0]));
+        let started = [EXPECTED, ROOT_INITRAMFS].concat().join("\n");
+        assert_eq!(missing(case, &started), Some(IN_MEMORY[0]));
         let good = good_console(case);
         assert_eq!(missing(case, &good), None);
         let reversed: Vec<_> = good.lines().rev().collect();
@@ -844,6 +1019,20 @@ mod tests {
                 StateDisk::Foreign
             ]
         );
+    }
+
+    #[test]
+    fn disk_boots_come_in_order_after_the_others() {
+        let images: Vec<_> = CASES.iter().filter_map(|c| c.image).collect();
+        assert_eq!(
+            images,
+            [DiskImage::First, DiskImage::Again, DiskImage::Grown]
+        );
+        let first = CASES.iter().position(|c| c.image.is_some()).unwrap();
+        assert!(CASES[first..].iter().all(|c| c.image.is_some()));
+        assert!(CASES[first..].iter().all(|c| c.state.is_none()));
+        // Initramfs boots must show the initramfs root, disk boots erofs.
+        assert!(missing(&CASES[0], ROOT_DISK[0]).is_some());
     }
 
     #[test]
