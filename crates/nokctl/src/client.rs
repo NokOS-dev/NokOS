@@ -114,6 +114,17 @@ fn chain(error: &dyn std::error::Error) -> String {
     out
 }
 
+/// Explains the most likely cause when rustls cannot read a private key.
+fn key_hint(error: &str) -> String {
+    if !error.contains("failed to parse private key") {
+        return error.to_owned();
+    }
+    format!(
+        "{error}. An EC key made by LibreSSL (the openssl of macOS) is refused \
+         about once in 256 keys; make a new key, preferably with OpenSSL 3"
+    )
+}
+
 /// Connects with mTLS. Only `paths.ca` is trusted, and the node certificate must
 /// be valid for the host name or address in `node`.
 pub async fn connect(
@@ -134,7 +145,7 @@ pub async fn connect(
         .keep_alive_timeout(KEEPALIVE)
         .http2_max_header_list_size(MAX_HEADERS)
         .tls_config(tls)
-        .map_err(|e| Error::Certificate(chain(&e)))?;
+        .map_err(|e| Error::Certificate(key_hint(&chain(&e))))?;
     // `connect_timeout` does not cover the TLS handshake.
     let connecting = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect());
     let channel = match connecting.await {
@@ -196,6 +207,13 @@ mod tests {
         assert_eq!(error.exit_code(), 1);
         let lost = Status::from_error(Box::new(io::Error::other("lost")));
         assert_eq!(Error::from(lost).exit_code(), 3);
+    }
+
+    #[test]
+    fn hint_is_added_only_for_key_errors() {
+        let key = "failed to parse private key as RSA, ECDSA, or EdDSA";
+        assert!(key_hint(key).contains("LibreSSL"));
+        assert_eq!(key_hint("no certificate"), "no certificate");
     }
 
     #[test]
