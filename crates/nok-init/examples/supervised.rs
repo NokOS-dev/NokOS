@@ -14,6 +14,13 @@
 //! drive, and a helper prints what was set. `nok.test=config-bad` gives a wrong
 //! configuration and reboots a few seconds later.
 //!
+//! With `nok.test=state-new`, `state-keep`, `state-grow` or `state-foreign` it
+//! reports what is mounted on `/var`, writes or checks a file there, and asks
+//! PID 1 to reboot, or to power off after `state-grow`.
+//!
+//! The certificates of the test are in [`TEST_PKI`]: `/var` is mounted over the
+//! initramfs.
+//!
 //! With `nok.test=net-dhcp` or `nok.test=net-static` it also becomes the real nokd. A
 //! helper then prints the network settings and how far the clock was set, and, for
 //! DHCP, kills nokd once to test a restart. The test reboots the machine from
@@ -28,6 +35,9 @@ use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs, io, process};
 
 const COUNTER: &str = "/run/supervised-runs";
+const TEST_PKI: &str = "/etc/nok-test/pki";
+/// Written on the first boot with a STATE partition, read on the next ones.
+const STATE_FILE: &str = "/var/lib/nok/state-test";
 
 fn main() {
     match env::args().nth(1).as_deref() {
@@ -86,6 +96,9 @@ fn main() {
     }
     let cmdline = fs::read_to_string("/proc/cmdline").expect("read command line");
     let words: Vec<_> = cmdline.split_whitespace().collect();
+    if let Some(test) = words.iter().find_map(|w| w.strip_prefix("nok.test=state-")) {
+        state(test);
+    }
     if words.contains(&"nok.test=nokd") {
         become_nokd(Some("reboot-later"), &[]);
     } else if words.contains(&"nok.test=nokd-nocert") {
@@ -155,8 +168,60 @@ fn become_nokd(helper: Option<&str>, args: &[&str]) -> ! {
             .spawn()
             .expect("helper process");
     }
-    let error = Command::new("/usr/bin/nokd-real").args(args).exec();
+    let mut command = Command::new("/usr/bin/nokd-real");
+    for (flag, file) in [
+        ("--ca", "ca.crt"),
+        ("--cert", "node.crt"),
+        ("--key", "node.key"),
+    ] {
+        if !args.contains(&flag) {
+            command.arg(flag).arg(format!("{TEST_PKI}/{file}"));
+        }
+    }
+    let error = command.args(args).exec();
     panic!("cannot run nokd: {error}");
+}
+
+/// Checks `/var` for the boots with a STATE partition.
+fn state(test: &str) -> ! {
+    let (fstype, options) = var_mount().expect("/var is mounted");
+    println!("supervised: /var is {fstype} ({options})");
+    match test {
+        "new" => {
+            fs::write(STATE_FILE, "kept").expect("write in /var");
+            println!("supervised: wrote a file in /var");
+        }
+        "keep" | "grow" => {
+            let kept = fs::read_to_string(STATE_FILE).unwrap_or_default();
+            assert_eq!(kept, "kept", "the file in /var");
+            println!("supervised: the file in /var is still there");
+        }
+        _ => {}
+    }
+    if test == "grow" {
+        let mib = signals::var_mib();
+        assert!(mib > 100, "/var holds {mib} MiB");
+        println!("supervised: /var holds more than 100 MiB");
+        signals::ask_power_off();
+    } else {
+        signals::ask_reboot();
+    }
+    forever()
+}
+
+/// Filesystem type and options of `/var`.
+fn var_mount() -> Option<(String, String)> {
+    // "id parent major:minor root mount-point options ... - type source ...".
+    let info = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    info.lines().rev().find_map(|line| {
+        let (left, right) = line.split_once(" - ")?;
+        let mut left = left.split(' ').skip(4);
+        if left.next()? != "/var" {
+            return None;
+        }
+        let options = left.next()?.to_owned();
+        Some((right.split(' ').next()?.to_owned(), options))
+    })
 }
 
 /// The wall clock and a clock that never jumps, read together.
@@ -271,6 +336,12 @@ mod signals {
     pub fn kill_parent() {
         kill(Pid::parent(), Signal::SIGKILL).expect("kill nokd");
     }
+
+    /// Size of the filesystem on `/var`.
+    pub fn var_mib() -> u64 {
+        let stat = rustix::fs::statvfs("/var").expect("statvfs /var");
+        (stat.f_blocks * stat.f_frsize) >> 20
+    }
 }
 
 /// Runs only as a service on Linux; this lets it compile elsewhere.
@@ -280,6 +351,9 @@ mod signals {
     pub fn ask_reboot() {}
     pub fn ask_power_off() {}
     pub fn kill_parent() {}
+    pub fn var_mib() -> u64 {
+        0
+    }
 }
 
 fn zombies() -> usize {
