@@ -5,6 +5,7 @@
 
 mod cc;
 mod cluster;
+mod disk;
 mod e2fsprogs;
 mod kernel;
 mod ovmf;
@@ -64,6 +65,19 @@ enum Cmd {
     Rootfs {
         #[arg(long, value_enum, default_value_t = Arch::X86_64)]
         arch: Arch,
+    },
+    /// Assemble the GPT disk image from the root filesystem and the kernel in
+    /// target/image/<arch>, with the GPL sources next to it (run it in the
+    /// builder).
+    Disk {
+        #[arg(long, value_enum, default_value_t = Arch::X86_64)]
+        arch: Arch,
+        /// Also write a qcow2 copy.
+        #[arg(long)]
+        qcow2: bool,
+        /// Build everything a second time and fail unless the bytes match.
+        #[arg(long)]
+        check: bool,
     },
     /// Copy the e2fsprogs programs built in the builder image to
     /// target/e2fsprogs (run it in the builder).
@@ -148,6 +162,7 @@ fn main() -> Result<()> {
             config_only,
         } => kernel::run(profile, config_only),
         Cmd::Rootfs { arch } => rootfs::run(arch),
+        Cmd::Disk { arch, qcow2, check } => disk::run(arch, qcow2, check),
         Cmd::E2fsprogs => e2fsprogs::copy(),
         Cmd::Ovmf => ovmf::copy(),
         Cmd::Proto { check } => proto::run(check),
