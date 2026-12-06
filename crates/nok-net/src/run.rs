@@ -13,7 +13,7 @@ use crate::config::Ipv4Config;
 use crate::lease::{Action, Client};
 use crate::link::{Interface, Netlink};
 use crate::packet::{INFINITE, MAX_PACKET};
-use crate::{Mode, NodeNetwork, resolv};
+use crate::{Mode, NodeNetwork, Online, resolv};
 
 /// Pause after a failure.
 const RETRY: Duration = Duration::from_secs(5);
@@ -41,13 +41,19 @@ enum Error {
 }
 
 /// Runs until `stopping` becomes true. Problems are logged and never end it.
-/// Addresses stay set at the end: nokd may only be restarting.
-pub async fn run(network: NodeNetwork, resolv: PathBuf, mut stopping: watch::Receiver<bool>) {
+/// Addresses stay set at the end: nokd may only be restarting. `online` tells
+/// whether the network is configured.
+pub async fn run(
+    network: NodeNetwork,
+    resolv: PathBuf,
+    online: watch::Sender<Option<Online>>,
+    mut stopping: watch::Receiver<bool>,
+) {
     let mut last_error = String::new();
     loop {
         tokio::select! {
             _ = stopping.wait_for(|stop| *stop) => return,
-            Err(e) = attempt(&network, &resolv) => {
+            Err(e) = attempt(&network, &resolv, &online) => {
                 // Logged once for each new problem, not at every attempt.
                 let error = e.to_string();
                 if error != last_error {
@@ -62,7 +68,11 @@ pub async fn run(network: NodeNetwork, resolv: PathBuf, mut stopping: watch::Rec
     }
 }
 
-async fn attempt(network: &NodeNetwork, resolv: &Path) -> Result<(), Error> {
+async fn attempt(
+    network: &NodeNetwork,
+    resolv: &Path,
+    online: &watch::Sender<Option<Online>>,
+) -> Result<(), Error> {
     let netlink = Netlink::open().map_err(Error::Open)?;
     netlink.loopback_up().await?;
     let name = network.interface.as_deref();
@@ -75,6 +85,7 @@ async fn attempt(network: &NodeNetwork, resolv: &Path) -> Result<(), Error> {
         netlink,
         card,
         resolv,
+        online,
     };
     match &network.mode {
         Mode::Static(config) => setup.keep_static(config).await,
@@ -86,9 +97,18 @@ struct Setup<'a> {
     netlink: Netlink,
     card: Interface,
     resolv: &'a Path,
+    online: &'a watch::Sender<Option<Online>>,
 }
 
 impl Setup<'_> {
+    fn report(&self, state: Option<Online>) {
+        self.online.send_if_modified(|old| {
+            let changed = *old != state;
+            *old = state;
+            changed
+        });
+    }
+
     async fn configure(&self, config: &Ipv4Config, seconds: u32) -> Result<(), Error> {
         self.netlink
             .configure(self.card.index, config, seconds)
@@ -99,6 +119,7 @@ impl Setup<'_> {
     async fn keep_static(&self, config: &Ipv4Config) -> Result<(), Error> {
         self.configure(config, INFINITE).await?;
         log_config("static", &self.card, config);
+        self.report(Some(Online { ntp: Vec::new() }));
         loop {
             tokio::time::sleep(CHECK).await;
             self.configure(config, INFINITE).await?;
@@ -172,12 +193,14 @@ impl Setup<'_> {
                         log_config("dhcp", &self.card, &lease.config);
                         *used = Some(lease.config);
                     }
+                    self.report(Some(Online { ntp: lease.ntp }));
                 }
                 Action::Deconfigure { reason } => {
                     warn!(interface = self.card.name, "address given up: {reason}");
                     *used = None;
                     self.netlink.deconfigure(self.card.index).await?;
                     resolv::write(self.resolv, &[])?;
+                    self.report(None);
                 }
             }
         }

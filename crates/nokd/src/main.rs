@@ -19,6 +19,8 @@ use tokio::sync::watch;
 
 /// How long to wait before trying to open the management API again.
 const RETRY: Duration = Duration::from_secs(10);
+/// Longest wait for unfinished blocking work at exit.
+const EXIT_WAIT: Duration = Duration::from_secs(1);
 /// The root file system is read-only; /etc/resolv.conf will be a link to this.
 #[cfg(target_os = "linux")]
 const RESOLV_CONF: &str = "/run/nok/resolv.conf";
@@ -45,12 +47,16 @@ struct Args {
 fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     let logs = nok_telemetry::init_logging("nokd")?;
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
-        .context("start the async runtime")?
-        .block_on(run(args, logs))
+        .context("start the async runtime")?;
+    let result = runtime.block_on(run(args, logs));
+    // A name lookup can still be running in a thread of its own; dropping the
+    // runtime would wait for it, past the time nok-init allows.
+    runtime.shutdown_timeout(EXIT_WAIT);
+    result
 }
 
 async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
@@ -85,13 +91,27 @@ async fn network(args: NetworkArgs, stopping: watch::Receiver<bool>) {
         tracing::warn!("not started by nok-init: the network is left alone");
         return;
     }
-    match args.settings() {
-        #[cfg(target_os = "linux")]
-        Ok(settings) => nok_net::run(settings, PathBuf::from(RESOLV_CONF), stopping).await,
-        #[cfg(not(target_os = "linux"))]
-        Ok(_) => drop(stopping),
-        Err(e) => tracing::error!("wrong network settings: {e}"),
+    let settings = match args.settings() {
+        Ok(settings) => settings,
+        Err(e) => return tracing::error!("wrong network settings: {e}"),
+    };
+    let servers = match args.time_servers() {
+        Ok(servers) => servers,
+        Err(e) => return tracing::error!("wrong time servers: {e}"),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // The clock is checked once the network is up; the management API does
+        // not wait for either.
+        let (online, network_state) = watch::channel(None);
+        let resolv = PathBuf::from(RESOLV_CONF);
+        tokio::join!(
+            nok_net::run(settings, resolv, online, stopping.clone()),
+            nok_net::time::run(servers, network_state, stopping),
+        );
     }
+    #[cfg(not(target_os = "linux"))]
+    drop((settings, servers, stopping));
 }
 
 /// Keeps the management API open. Problems such as missing certificates keep it
