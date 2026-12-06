@@ -12,6 +12,14 @@ pub enum Arch {
 }
 
 impl Arch {
+    /// Name as `uname -m` prints it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "x86_64",
+            Arch::Aarch64 => "aarch64",
+        }
+    }
+
     pub fn musl_target(self) -> &'static str {
         match self {
             Arch::X86_64 => "x86_64-unknown-linux-musl",

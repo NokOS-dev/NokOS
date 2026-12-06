@@ -18,7 +18,7 @@ use crate::util::{self, Pinned};
 const VERSION: &str = "6.18.66";
 
 /// Hash from https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc.
-const SOURCE: Pinned = Pinned {
+pub const SOURCE: Pinned = Pinned {
     url: "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.18.66.tar.xz",
     sha256: "ec20b4abccab56c0656ae93aa869d650b3436edb6a88cf557b66fb44911811a9",
     file: "linux-6.18.66.tar.xz",
@@ -129,6 +129,26 @@ pub fn run(profile: Profile, config_only: bool) -> Result<()> {
         .len();
     println!("{} ({size} bytes)", image.display());
     Ok(())
+}
+
+/// License files of the pinned source, relative to its top directory.
+pub const LICENSE_FILES: &[&str] = &[
+    "COPYING",
+    "LICENSES/preferred/GPL-2.0",
+    "LICENSES/exceptions/Linux-syscall-note",
+];
+
+/// Extracts only [`LICENSE_FILES`] of the pinned source into `dir` and returns
+/// the top directory they are in.
+pub fn licenses(dir: &Path) -> Result<PathBuf> {
+    let tarball = util::fetch(&SOURCE)?;
+    let top = format!("linux-{VERSION}");
+    fs::create_dir_all(dir)?;
+    let mut tar = Command::new("tar");
+    tar.arg("-xf").arg(&tarball).arg("-C").arg(dir);
+    tar.args(LICENSE_FILES.iter().map(|f| format!("{top}/{f}")));
+    util::run(tar)?;
+    Ok(dir.join(top))
 }
 
 /// Unpacks the verified source once and returns its directory.

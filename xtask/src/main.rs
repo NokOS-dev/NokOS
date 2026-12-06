@@ -9,6 +9,7 @@ mod e2fsprogs;
 mod kernel;
 mod ovmf;
 mod proto;
+mod rootfs;
 mod test_net;
 mod test_ntp;
 #[path = "../../crates/nokd/src/test_pki.rs"]
@@ -28,7 +29,8 @@ use clap::{Parser, Subcommand};
 use crate::util::{env_or, render, run, target_dir, workspace_root};
 use crate::vm::{Arch, DirectBoot};
 
-/// Binaries that end up in the OS image.
+/// Binaries built by `cargo xtask build`: the OS binaries
+/// ([`rootfs::BINARIES`]) and nokctl.
 const IMAGE_BINARIES: &[&str] = &["nok-init", "nok-state", "nokd", "nokctl"];
 const BUILDER_IMAGE: &str = "nokos-builder:dev";
 
@@ -56,6 +58,12 @@ enum Cmd {
         /// Generate and check the .config without building.
         #[arg(long)]
         config_only: bool,
+    },
+    /// Build the read-only root filesystem (erofs) of the disk image in
+    /// target/image/<arch> (run it in the builder).
+    Rootfs {
+        #[arg(long, value_enum, default_value_t = Arch::X86_64)]
+        arch: Arch,
     },
     /// Copy the e2fsprogs programs built in the builder image to
     /// target/e2fsprogs (run it in the builder).
@@ -139,6 +147,7 @@ fn main() -> Result<()> {
             profile,
             config_only,
         } => kernel::run(profile, config_only),
+        Cmd::Rootfs { arch } => rootfs::run(arch),
         Cmd::E2fsprogs => e2fsprogs::copy(),
         Cmd::Ovmf => ovmf::copy(),
         Cmd::Proto { check } => proto::run(check),

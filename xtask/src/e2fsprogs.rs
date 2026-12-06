@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use crate::util;
 
 const IN_BUILDER: &str = "/opt/e2fsprogs";
-const PROGRAMS: &[&str] = &["mke2fs", "e2fsck", "resize2fs"];
+pub const PROGRAMS: &[&str] = &["mke2fs", "e2fsck", "resize2fs"];
 
 /// Where the copies go; `NOK_E2FSPROGS` overrides it.
 pub fn dir() -> PathBuf {
