@@ -20,6 +20,9 @@ prost = { version = "0.14", default-features = false, features = ["derive", "std
 rtnetlink = "0.24"
 rustix = { version = "1", features = ["event", "fs", "mount", "process", "stdio", "system"] }
 rustls-webpki = { version = "0.103", default-features = false }
+serde = { version = "1", features = ["derive"] }
+# Reading only. Pinned: minor releases change the API (docs/plan.md §7).
+serde-saphyr = { version = "=2.2.0", default-features = false, features = ["deserialize"] }
 thiserror = "2"
 tokio = { version = "1", default-features = false }
 tokio-stream = { version = "0.1", default-features = false }
@@ -31,6 +34,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 nok-api = { path = "crates/nok-api" }
 nok-common = { path = "crates/nok-common" }
+nok-config = { path = "crates/nok-config" }
 nok-net = { path = "crates/nok-net" }
 nok-telemetry = { path = "crates/nok-telemetry" }
 nokd = { path = "crates/nokd" }
