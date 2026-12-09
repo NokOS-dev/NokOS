@@ -254,7 +254,7 @@ Phase 1 완료 기준(G1) "부팅 100회 반복 무실패"를 확인합니다. K
 
 ```sh
 gh workflow run boot-loop.yml --ref <브랜치>                       # 100회 + 디스크를 키운 뒤 5회
-gh workflow run boot-loop.yml --ref <브랜치> -f fresh_vars=true    # 펌웨어 변수를 회차마다 새로
+gh workflow run boot-loop.yml --ref <브랜치> -f keep_vars=true     # 펌웨어 변수를 회차 사이에 이어 씀
 gh workflow run boot-loop.yml --ref <브랜치> -f count=20           # 짧게
 ```
 
@@ -279,7 +279,9 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
   - 1회차와 실패한 회차의 콘솔 로그
 - **실패 처리:** 한 회차가 실패해도 끝까지 돌고, 실패 수를 보고한 뒤 실패로 끝납니다.
 - **멈춘 회차 진단:** 시간을 넘긴 회차는 끄기 전에 QMP로 QEMU 상태, CPU 레지스터(`info registers -a`), 디스크 목록을 묻고 화면을 캡처합니다(`qmp-NNN.log`, `screen-NNN.ppm`). 그 회차를 시작할 때와 끝났을 때의 펌웨어 변수(`vars-NNN-before.fd`, `vars-NNN-after.fd`)도 남깁니다.
-- **`--fresh-vars`:** 기본은 펌웨어 변수가 실제 기계처럼 회차 사이에 이어집니다. 이 옵션을 주면 회차마다 처음 상태로 시작합니다. 펌웨어 변수 때문에 생기는 문제를 가려내는 용도입니다.
+- **펌웨어 변수:** 기본은 회차마다 OVMF 변수 파일을 처음 상태로 새로 복사합니다. `--keep-vars`를 주면 실제 기계처럼 회차 사이에 이어 씁니다.
+  - 이어 쓰면 OVMF 변수 저장소가 약 63회 부팅 뒤 가득 차고, 64·65회차에서 펌웨어가 저장소를 정리하느라 60초 넘게 멈춥니다. 커널은 시작도 하지 않습니다.
+  - 그래서 기본값에서는 이 펌웨어 문제를 빼고 NokOS의 부팅만 셉니다. 원인은 따로 이슈로 추적합니다.
 
 ### 커널 빌드 (WBS 1.1)
 
