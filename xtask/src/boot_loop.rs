@@ -16,6 +16,7 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -86,6 +87,9 @@ pub struct Options {
     /// After `count` rounds the disk grows and this many more follow.
     pub grown_rounds: u32,
     pub timeout: Duration,
+    /// Start every round with new firmware variables instead of the ones the
+    /// last round left (to tell firmware problems apart).
+    pub fresh_vars: bool,
 }
 
 /// What a round expects of the STATE partition.
@@ -154,8 +158,10 @@ pub fn run(options: Options) -> Result<()> {
     let ntp_port = test_ntp::start()?;
     let config = CONFIG.replace("@NTP@", &ntp_port.to_string());
     let drive = test_vm::config_drive(&work, "boot-loop", &config)?;
-    // One machine: the firmware variables stay between rounds.
+    // One machine: the firmware variables stay between rounds, unless
+    // `fresh_vars` starts each round from the template.
     let vars = work.join("vars.fd");
+    let vars_before = work.join("vars-before.fd");
     fs::copy(&vars_template, &vars)?;
     let overlay = test_vm::disk_image(&work, &image, DiskImage::First)?;
 
@@ -171,6 +177,11 @@ pub fn run(options: Options) -> Result<()> {
             }
             _ => Kind::Again,
         };
+        if options.fresh_vars {
+            fs::copy(&vars_template, &vars)?;
+        }
+        // The variables this round starts with, kept if it fails.
+        fs::copy(&vars, &vars_before)?;
         let machine = Machine {
             code: &code,
             vars: &vars,
@@ -179,6 +190,13 @@ pub fn run(options: Options) -> Result<()> {
         };
         let round = boot(&machine, &work, number, kind, options.timeout)?;
         println!("{}", round_line(&round));
+        if round.error.is_some() {
+            fs::rename(
+                &vars_before,
+                work.join(format!("vars-{number:03}-before.fd")),
+            )?;
+            fs::copy(&vars, work.join(format!("vars-{number:03}-after.fd")))?;
+        }
         if number == 1 && round.error.is_none() {
             uuid = Some(state_uuid(&work, &overlay)?);
         }
@@ -188,7 +206,7 @@ pub fn run(options: Options) -> Result<()> {
     }
 
     let state = check_state(&work, &overlay, &e2fsck, uuid);
-    let report = summary(&rounds, &state);
+    let report = summary(&rounds, &state, options.fresh_vars);
     fs::write(work.join("boot-loop.md"), &report)?;
     println!("{report}");
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
@@ -239,13 +257,22 @@ fn boot(
         // Only the round that grows the disk reboots by itself.
         reboot: kind == Kind::Grown,
     });
-    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    // QMP answers go to a file, read when a round times out.
+    let qmp = work.join(format!("qmp-{number:03}.log"));
+    cmd.args(["-qmp", "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(fs::File::create(&qmp)?);
     let limit = match kind {
         Kind::Grown => timeout * 2,
         _ => timeout,
     };
     let start = Instant::now();
     let mut child = cmd.spawn().context("failed to start QEMU")?;
+    // QMP takes commands only after this. If QEMU already ended, the loop
+    // below reports it.
+    if let Some(stdin) = &mut child.stdin {
+        let _ = stdin.write_all(b"{\"execute\":\"qmp_capabilities\"}\n");
+    }
     let mut host_init = None;
     let error = loop {
         let console = test_vm::read_lossy(&log);
@@ -273,6 +300,13 @@ fn boot(
     if error.is_none() {
         // The power cut comes at a different moment each round.
         std::thread::sleep(cut_delay(number));
+    } else if child.try_wait()?.is_none() {
+        // A hanging VM: what QEMU says about it, before it is killed.
+        let screen = work.join(format!("screen-{number:03}.ppm"));
+        if let Some(stdin) = &mut child.stdin {
+            let _ = stdin.write_all(diagnostics(&screen).as_bytes());
+        }
+        wait_for_answers(&qmp, DIAGNOSTICS + 1);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -283,9 +317,12 @@ fn boot(
         Some(Judgement::Failed(e)) => Some(e),
         _ => None,
     });
-    if error.is_none() && number != 1 {
-        // Only round 1 and failed rounds are kept.
-        let _ = fs::remove_file(&log);
+    if error.is_none() {
+        let _ = fs::remove_file(&qmp);
+        if number != 1 {
+            // Only round 1 and failed rounds are kept.
+            let _ = fs::remove_file(&log);
+        }
     }
     Ok(Round {
         number,
@@ -314,6 +351,42 @@ fn judge(kind: Kind, console: &str) -> Option<Judgement> {
         return Some(Judgement::Failed("STATE was formatted again".into()));
     }
     test_vm::missing_of(&kind.expected(), console).map(Judgement::Waiting)
+}
+
+/// Commands in [`diagnostics`].
+const DIAGNOSTICS: usize = 4;
+/// Longest wait for their answers.
+const DIAGNOSTICS_WAIT: Duration = Duration::from_secs(5);
+
+/// QMP commands for a VM that hangs: whether it runs, where the CPUs are,
+/// what the firmware shows on the screen and the boot order it was given.
+fn diagnostics(screen: &Path) -> String {
+    let screen = screen.display().to_string().replace(['\\', '"'], "");
+    format!(
+        "{{\"execute\":\"query-status\"}}\n\
+         {{\"execute\":\"human-monitor-command\",\"arguments\":{{\"command-line\":\"info registers -a\"}}}}\n\
+         {{\"execute\":\"screendump\",\"arguments\":{{\"filename\":\"{screen}\"}}}}\n\
+         {{\"execute\":\"query-block\"}}\n"
+    )
+}
+
+/// Waits until the QMP log holds `count` answers, or for a few seconds.
+fn wait_for_answers(qmp: &Path, count: usize) {
+    let start = Instant::now();
+    while start.elapsed() < DIAGNOSTICS_WAIT {
+        let log = test_vm::read_lossy(qmp);
+        if answers(&log) >= count {
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Answers and errors in a QMP log; events do not count.
+fn answers(log: &str) -> usize {
+    log.lines()
+        .filter(|l| l.starts_with("{\"return\"") || l.starts_with("{\"error\""))
+        .count()
 }
 
 fn cut_delay(number: u32) -> Duration {
@@ -524,7 +597,7 @@ fn csv(rounds: &[Round]) -> String {
 
 /// Markdown: the result, then the times. Statistics leave out round 1 (the
 /// first boot formats STATE) and the rounds after the disk grew.
-fn summary(rounds: &[Round], state: &StateCheck) -> String {
+fn summary(rounds: &[Round], state: &StateCheck, fresh_vars: bool) -> String {
     let failed: Vec<&Round> = rounds.iter().filter(|r| r.error.is_some()).collect();
     let mut out = String::from("## Boot loop (WBS 1.13)\n\n");
     let _ = writeln!(
@@ -538,6 +611,15 @@ fn summary(rounds: &[Round], state: &StateCheck) -> String {
         out,
         "- Each round ends with a power cut (QEMU killed) up to {} s after the last check",
         MAX_CUT_DELAY_MS / 1000
+    );
+    let _ = writeln!(
+        out,
+        "- Firmware variables: {}",
+        if fresh_vars {
+            "new for every round (--fresh-vars)"
+        } else {
+            "kept from round to round"
+        }
     );
     match state {
         Ok(text) => {
@@ -663,6 +745,26 @@ INFO nokd::boot: boot stage time.sync at 5.682 s
     }
 
     #[test]
+    fn diagnostics_are_one_qmp_command_per_line() {
+        let text = diagnostics(Path::new("/w/screen-064.ppm"));
+        assert_eq!(text.lines().count(), DIAGNOSTICS);
+        assert!(text.contains("\"query-status\""));
+        assert!(text.contains("\"command-line\":\"info registers -a\""));
+        assert!(text.contains("\"filename\":\"/w/screen-064.ppm\""));
+        assert!(text.ends_with('\n'));
+    }
+
+    #[test]
+    fn only_answers_are_counted() {
+        let log = "{\"QMP\": {\"version\": {}}}\n\
+                   {\"return\": {}}\n\
+                   {\"timestamp\": {}, \"event\": \"RESET\"}\n\
+                   {\"return\": {\"status\": \"running\", \"running\": true}}\n\
+                   {\"error\": {\"class\": \"GenericError\"}}\n";
+        assert_eq!(answers(log), 3);
+    }
+
+    #[test]
     fn the_power_cut_moves_within_the_limit() {
         let delays: Vec<_> = (1..=100).map(cut_delay).collect();
         assert!(
@@ -699,12 +801,15 @@ INFO nokd::boot: boot stage time.sync at 5.682 s
         assert!(
             csv.contains("\n3,again,fail,9.000,5.000,4.000,-,-,-,-,-,8.000,\"no  x  in 60 s\"\n")
         );
-        let report = summary(&rounds, &Ok("STATE fine".into()));
+        let report = summary(&rounds, &Ok("STATE fine".into()), false);
+        assert!(report.contains("- Firmware variables: kept from round to round\n"));
+        let fresh = summary(&rounds, &Ok("STATE fine".into()), true);
+        assert!(fresh.contains("(--fresh-vars)"));
         assert!(report.contains("- Rounds: 4, passed: 3, failed: 1\n"));
         assert!(report.contains("- FAIL round 3 (again): no \"x\" in 60 s (9.0s)\n"));
         assert!(report.contains("| init.start | 9.000 | 1 | 2.000 | 2.000 | 2.000 | 2.000 |\n"));
         assert!(report.contains("| host: nok-init | 10.000 | 1 | 3.000 |"));
-        let failed = summary(&rounds, &Err(anyhow::anyhow!("e2fsck")));
+        let failed = summary(&rounds, &Err(anyhow::anyhow!("e2fsck")), false);
         assert!(failed.contains("- STATE check FAILED: e2fsck\n"));
     }
 
