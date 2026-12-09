@@ -14,7 +14,7 @@
 
 | 설정 | 위치 | 효과 |
 |---|---|---|
-| PR 트리거 없음 | `.github/workflows/kvm.yml` | `workflow_dispatch`(수동)와 `main` 푸시만. PR 코드는 머지되기 전까지 러너에서 돌지 않음 |
+| PR 트리거 없음 | `.github/workflows/kvm.yml` | `workflow_dispatch`(수동), `main` 푸시, 하루 한 번 `schedule`만. `schedule`은 기본 브랜치(`main`)의 코드만 실행함. PR 코드는 머지되기 전까지 러너에서 돌지 않음 |
 | `pull_request_target` 금지 | `CLAUDE.md` 규칙 | PR 코드를 base 저장소 권한으로 실행하는 트리거라 특히 위험 |
 | 저장소 확인 | 각 job의 `if: github.repository == 'NokOS-dev/NokOS'` | 포크에 복사된 워크플로가 실행되지 않음 |
 | 최소 권한 토큰 | `permissions: contents: read` | 작업 중 GITHUB_TOKEN으로 저장소를 바꿀 수 없음. |
