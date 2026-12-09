@@ -721,6 +721,7 @@ name = "nok-init"
 version = "0.0.0"
 dependencies = [
  "nix 0.32.0",
+ "nok-common",
  "rustix",
 ]
 

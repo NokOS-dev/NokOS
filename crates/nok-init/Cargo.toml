@@ -8,9 +8,13 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+nok-common.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 nix.workspace = true
-rustix.workspace = true
+# time: CLOCK_BOOTTIME for the boot timeline.
+rustix = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true
