@@ -3,6 +3,7 @@
 //! Every build step is reachable from here so CI and developers run the same
 //! commands (docs/plan.md §8).
 
+mod boot_loop;
 mod cc;
 mod cluster;
 mod disk;
@@ -141,6 +142,20 @@ enum TestCmd {
         #[arg(long, default_value_t = 300)]
         timeout_secs: u64,
     },
+    /// Boot the disk image again and again with UEFI firmware, each round
+    /// ended by a power cut, and report the boot stage times (needs the disk
+    /// image, OVMF and e2fsprogs).
+    BootLoop {
+        /// Rounds on the disk as built.
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..))]
+        count: u32,
+        /// Rounds after the disk grows by 64 MiB once; 0 skips growing.
+        #[arg(long, default_value_t = 5)]
+        grown_rounds: u32,
+        /// For one round; a round that grows the disk gets twice as long.
+        #[arg(long, default_value_t = 60)]
+        timeout_secs: u64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -217,6 +232,18 @@ fn main() -> Result<()> {
                 timeout_secs,
             },
         } => test_vm::run(kernel, Duration::from_secs(timeout_secs)),
+        Cmd::Test {
+            what:
+                TestCmd::BootLoop {
+                    count,
+                    grown_rounds,
+                    timeout_secs,
+                },
+        } => boot_loop::run(boot_loop::Options {
+            count,
+            grown_rounds,
+            timeout: Duration::from_secs(timeout_secs),
+        }),
         Cmd::Builder {
             action: BuilderAction::Image,
         } => {
