@@ -197,6 +197,7 @@ fn main() -> Result<()> {
                     .map(|code| vm::Firmware { code, vars: &vars }),
                 initrd: initrd.as_deref(),
                 disk: disk.as_deref(),
+                config_drive: None,
                 append: &append,
                 memory_mb,
                 serial_log: None,

@@ -633,6 +633,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         }),
         initrd: Some(files.initrd),
         disk: drive.as_deref(),
+        config_drive: None,
         append: &append,
         memory_mb: 512,
         serial_log: Some(log.clone()),
