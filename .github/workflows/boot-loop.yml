@@ -1,0 +1,95 @@
+# Boot loop (WBS 1.13) on the self-hosted runner nokos-ci: boots the disk image
+# again and again with UEFI firmware. Run by hand when needed; it takes about
+# half an hour.
+#
+# Security (docs/ci-runner-security.md): manual dispatch only. Do not add
+# pull_request, pull_request_target, push or schedule triggers here.
+name: Boot loop
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Rounds on the disk as built (5 more follow after it grows)"
+        type: number
+        default: 100
+      keep_vars:
+        description: "Keep firmware variables from round to round (OVMF stalls in rounds 64-65)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# The same group as kvm.yml: one KVM workflow at a time on the host.
+concurrency:
+  group: kvm-host
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  NOK_CACHE_DIR: /home/runner/.cache/nokos
+  # As in kvm.yml: gives the workspace back to the runner user if a container
+  # left files owned by another UID.
+  RESTORE_OWNERSHIP: |
+    ws="$GITHUB_WORKSPACE"
+    [ -d "$ws" ] || exit 0
+    if [ -n "$(find "$ws" ! -user "$(id -u)" -print -quit 2>/dev/null)" ]; then
+      echo "restoring ownership of $ws to $(id -un)"
+      docker run --rm -v "$ws:/w" \
+        busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec \
+        chown -R "$(id -u):$(id -g)" /w
+    else
+      echo "workspace ownership OK"
+    fi
+
+jobs:
+  boot-loop:
+    name: boot loop (WBS 1.13)
+    if: github.repository == 'NokOS-dev/NokOS'
+    runs-on: [self-hosted, linux, x64, kvm]
+    # About 10 minutes to build, 20 to boot 105 times.
+    timeout-minutes: 90
+    steps:
+      - name: Restore workspace ownership (before checkout)
+        run: bash -c "$RESTORE_OWNERSHIP"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+      - name: Build builder image
+        run: cargo xtask builder image
+      - name: Kernel, e2fsprogs, root filesystem, disk image and OVMF
+        run: |
+          cargo xtask builder run cargo xtask kernel
+          cargo xtask builder run cargo xtask e2fsprogs
+          cargo xtask builder run cargo xtask rootfs
+          cargo xtask builder run cargo xtask disk
+          cargo xtask builder run cargo xtask ovmf
+      - name: Boot the disk image again and again
+        env:
+          COUNT: ${{ inputs.count }}
+          KEEP_VARS: ${{ inputs.keep_vars && '--keep-vars' || '' }}
+        run: cargo xtask test boot-loop --count "$COUNT" --grown-rounds 5 $KEEP_VARS
+      - name: Upload boot loop results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-loop
+          path: |
+            target/xtask/boot-loop/boot-loop.csv
+            target/xtask/boot-loop/boot-loop.md
+            target/xtask/boot-loop/console-*.log
+            target/xtask/boot-loop/qmp-*.log
+            target/xtask/boot-loop/screen-*.ppm
+            target/xtask/boot-loop/vars-*-*.fd
+          if-no-files-found: ignore
+      - name: Prune dangling images
+        if: always()
+        run: docker image prune -f
+      - name: Restore workspace ownership
+        if: always()
+        run: bash -c "$RESTORE_OWNERSHIP"

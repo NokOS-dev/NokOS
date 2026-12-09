@@ -75,6 +75,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅) | 권장 (없으면 TCG) |
 | `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅(열여섯 번 부팅). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test boot-loop` | 동작: 디스크 이미지를 UEFI로 100번 부팅하고(매번 전원 차단), 디스크를 키운 뒤 5번 더 부팅. STATE 유지 확인, 부팅 단계별 통계(WBS 1.13). e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 필요 (서버에서만) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask rootfs` | 동작 (WBS 1.9): 읽기 전용 루트 파일시스템(erofs)을 `target/image/x86_64`에 만듦. 빌더 안에서 실행 | - |
 | `cargo xtask disk` | 동작 (WBS 1.9): GPT 디스크 이미지와 GPL 소스(`sources/`), `SHA256SUMS`. `--qcow2`는 qcow2 사본, `--check`는 두 번 만들어 바이트 비교. 빌더 안에서 실행 | - |
@@ -247,6 +248,41 @@ booted 2026-12-09 10:00:01 UTC by the node clock, boot id 3f2a…
 - **아직 없는 것:** Prometheus 메트릭은 Phase 5에서 더합니다. 이전 부팅의 기록(예: STATE를 늘리느라 한 번 더 재부팅한 경우)은 남지 않습니다.
 - **시험:** `cargo xtask test vm`이 VM 밖에서 `nokctl boot-timeline`으로 단계가 모두 순서대로 있는지 확인합니다. 디스크 부팅은 nokd 로그의 `boot stage` 줄을 확인하고, 시각을 CI 로그에 남깁니다. 시각 자체는 판정하지 않습니다.
 
+### 부팅 반복 시험 (WBS 1.13)
+
+Phase 1 완료 기준(G1) "부팅 100회 반복 무실패"를 확인합니다. KVM이 필요하고 약 30분이 걸리므로, 서버에서 필요할 때만 수동으로 돌립니다(`boot-loop.yml`).
+
+```sh
+gh workflow run boot-loop.yml --ref <브랜치>                       # 100회 + 디스크를 키운 뒤 5회
+gh workflow run boot-loop.yml --ref <브랜치> -f keep_vars=true     # 펌웨어 변수를 회차 사이에 이어 씀
+gh workflow run boot-loop.yml --ref <브랜치> -f count=20           # 짧게
+```
+
+서버에서 실행하는 명령은 다음과 같습니다.
+
+```sh
+cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
+```
+
+- **방식:** 디스크 이미지 위의 qcow2 overlay 하나를 회차마다 QEMU를 새로 띄워 UEFI로 부팅합니다. 그래서 STATE(`/var`)가 회차 사이에 이어집니다. 100회 뒤 디스크를 64MiB 키우고 5회 더 부팅합니다.
+- **설정 드라이브:** 시간 서버를 시험용 서버로 바꾸는 설정 드라이브를 함께 붙입니다. 인터넷 상태와 상관없이 결과가 나오게 하기 위해서입니다.
+- **성공 조건:** 회차마다 60초 안에(디스크를 키우는 회차는 120초) 콘솔에 다음이 순서대로 나와야 합니다.
+  - `root is erofs (ro)`
+  - `/var`가 디스크에 있음 (1회차만 포맷하고, 그 뒤로는 포맷하면 실패)
+  - nokd의 `boot stage network.up`, `boot stage time.sync`
+  - 패닉, `/var is in memory` 같은 문구가 없어야 합니다.
+- **끝내는 방법:** 매 회차 QEMU를 강제로 끕니다(전원 차단). 회차마다 0~2초 사이로 끄는 때를 바꿉니다. 노드를 밖에서 정상 종료시킬 방법(인증서, 전원 버튼)이 아직 디스크 이미지에 없습니다. 정상 종료 경로는 `test vm`이 확인합니다.
+- **STATE 확인:** 끝난 뒤 STATE 파티션을 overlay에서 꺼냅니다. UUID가 1회차와 같은지(다시 포맷되지 않음) 보고, 저널을 재생한 뒤 `e2fsck -fn`이 깨끗한지 봅니다.
+- **결과:** `target/xtask/boot-loop/`에 남고, Actions 아티팩트 `boot-loop`로 올라갑니다. 요약 표는 실행 요약에도 붙습니다.
+  - `boot-loop.csv`: 회차별 결과와 단계 시각
+  - `boot-loop.md`: 단계별 p50·p95·p99·최대값. 1회차(포맷)는 따로 보이고, 디스크를 키운 회차는 통계에서 뺍니다. `host: nok-init`은 QEMU 시작부터 nok-init까지 밖에서 잰 시간이라 펌웨어 시간이 들어 있습니다.
+  - 1회차와 실패한 회차의 콘솔 로그
+- **실패 처리:** 한 회차가 실패해도 끝까지 돌고, 실패 수를 보고한 뒤 실패로 끝납니다.
+- **멈춘 회차 진단:** 시간을 넘긴 회차는 끄기 전에 QMP로 QEMU 상태, CPU 레지스터(`info registers -a`), 디스크 목록을 묻고 화면을 캡처합니다(`qmp-NNN.log`, `screen-NNN.ppm`). 그 회차를 시작할 때와 끝났을 때의 펌웨어 변수(`vars-NNN-before.fd`, `vars-NNN-after.fd`)도 남깁니다.
+- **펌웨어 변수:** 기본은 회차마다 OVMF 변수 파일을 처음 상태로 새로 복사합니다. `--keep-vars`를 주면 실제 기계처럼 회차 사이에 이어 씁니다.
+  - 이어 쓰면 OVMF 변수 저장소가 약 63회 부팅 뒤 가득 차고, 64·65회차에서 펌웨어가 저장소를 정리하느라 60초 넘게 멈춥니다. 커널은 시작도 하지 않습니다.
+  - 그래서 기본값에서는 이 펌웨어 문제를 빼고 NokOS의 부팅만 셉니다. 원인은 따로 이슈로 추적합니다.
+
 ### 커널 빌드 (WBS 1.1)
 
 ```sh
@@ -278,6 +314,7 @@ KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 c
 |---|---|---|---|
 | `ci.yml` | GitHub 기본 (`ubuntu-24.04`) | 모든 PR, `main` 푸시 | fmt, clippy, nextest, cargo-deny, musl 빌드 |
 | `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, NokOS 커널 빌드와 부팅 테스트. 테스트 클러스터는 수동 실행에서 선택할 때만 |
+| `boot-loop.yml` | 자체 호스팅 `nokos-ci` | 수동 실행만 | 디스크 이미지 부팅 반복 시험(WBS 1.13). `kvm.yml`과 같은 동시 실행 그룹이라 함께 돌지 않음 |
 
 클러스터 테스트(약 10분)는 수동으로만 돌립니다. 지금은 Ubuntu 노드만 쓰므로 NokOS를 시험하지 않기 때문입니다. `tests/cluster/`나 `xtask/src/cluster.rs`를 고치면 직접 돌려 확인합니다. Phase 3에서 NokOS 워커를 추가할 때 자동 실행을 다시 정합니다.
 

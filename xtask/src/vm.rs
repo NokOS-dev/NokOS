@@ -39,6 +39,8 @@ pub struct DirectBoot<'a> {
     pub firmware: Option<Firmware<'a>>,
     pub initrd: Option<&'a Path>,
     pub disk: Option<&'a Path>,
+    /// A second disk, raw, such as a configuration drive. Never booted.
+    pub config_drive: Option<&'a Path>,
     pub append: &'a str,
     pub memory_mb: u32,
     /// Write the serial console to this file instead of stdio.
@@ -134,6 +136,10 @@ pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
             cmd.arg("-drive").arg(format!("if=virtio,{file}"));
         }
     }
+    if let Some(drive) = opts.config_drive {
+        cmd.arg("-drive")
+            .arg(format!("if=virtio,format=raw,file={}", drive.display()));
+    }
     let forward = opts.forward.map_or_else(String::new, |f| {
         format!(",hostfwd=tcp:127.0.0.1:{}-{}", f.host_port, f.guest)
     });
@@ -168,6 +174,7 @@ mod tests {
             firmware: None,
             initrd: None,
             disk: None,
+            config_drive: None,
             append: "quiet",
             memory_mb: 1024,
             serial_log: None,
@@ -190,6 +197,7 @@ mod tests {
             firmware: None,
             initrd: Some(Path::new("i")),
             disk: None,
+            config_drive: None,
             append: "",
             memory_mb: 512,
             serial_log: Some(PathBuf::from("/tmp/console.log")),
@@ -215,6 +223,7 @@ mod tests {
             firmware: None,
             initrd: None,
             disk: Some(Path::new("state.img")),
+            config_drive: None,
             append: "",
             memory_mb: 512,
             serial_log: None,
@@ -240,6 +249,7 @@ mod tests {
             }),
             initrd: Some(Path::new("ignored")),
             disk: Some(Path::new("nokos.qcow2")),
+            config_drive: None,
             append: "ignored",
             memory_mb: 512,
             serial_log: None,
@@ -254,5 +264,29 @@ mod tests {
         for absent in ["-kernel", "-initrd", "-append", "if=virtio"] {
             assert!(!line.contains(absent), "{absent}: {line}");
         }
+    }
+
+    #[test]
+    fn a_config_drive_is_a_second_disk_that_is_not_booted() {
+        let opts = DirectBoot {
+            arch: Arch::X86_64,
+            kernel: None,
+            firmware: Some(Firmware {
+                code: Path::new("CODE.fd"),
+                vars: Path::new("vars.fd"),
+            }),
+            initrd: None,
+            disk: Some(Path::new("nokos.qcow2")),
+            config_drive: Some(Path::new("drive.img")),
+            append: "",
+            memory_mb: 512,
+            serial_log: None,
+            forward: None,
+            reboot: true,
+        };
+        let line = render(&direct_boot_command(&opts));
+        assert!(line.contains("-device virtio-blk-pci,drive=disk0,bootindex=0"));
+        assert!(line.contains("-drive if=virtio,format=raw,file=drive.img"));
+        assert_eq!(line.matches("bootindex").count(), 1);
     }
 }
