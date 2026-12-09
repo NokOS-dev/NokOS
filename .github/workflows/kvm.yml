@@ -16,6 +16,10 @@ on:
         description: "Boot the disk image 105 times (WBS 1.13, takes ~20 minutes)"
         type: boolean
         default: false
+      fresh_vars:
+        description: "Boot loop: new firmware variables for every round"
+        type: boolean
+        default: false
   push:
     branches: [main]
   # Nightly, on main only: the boot loop (WBS 1.13) and the usual boot tests.
@@ -113,7 +117,7 @@ jobs:
         run: cargo xtask test vm --timeout-secs 120
       - name: Boot the disk image 100 times, then 5 more after it grows (WBS 1.13)
         if: github.event_name == 'schedule' || inputs.boot_loop
-        run: cargo xtask test boot-loop --count 100 --grown-rounds 5
+        run: cargo xtask test boot-loop --count 100 --grown-rounds 5 ${{ inputs.fresh_vars && '--fresh-vars' || '' }}
       - name: Upload console log
         if: always()
         uses: actions/upload-artifact@v4
@@ -133,6 +137,9 @@ jobs:
             target/xtask/boot-loop/boot-loop.csv
             target/xtask/boot-loop/boot-loop.md
             target/xtask/boot-loop/console-*.log
+            target/xtask/boot-loop/qmp-*.log
+            target/xtask/boot-loop/screen-*.ppm
+            target/xtask/boot-loop/vars-*-*.fd
           if-no-files-found: ignore
       - name: Restore workspace ownership
         if: always()
