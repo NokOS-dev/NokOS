@@ -802,9 +802,9 @@ INFO nokd::boot: boot stage time.sync at 5.682 s
             csv.contains("\n3,again,fail,9.000,5.000,4.000,-,-,-,-,-,8.000,\"no  x  in 60 s\"\n")
         );
         let report = summary(&rounds, &Ok("STATE fine".into()), false);
-        assert!(report.contains("- Firmware variables: kept from round to round\n"));
+        assert!(report.contains("- Firmware variables: kept from round to round"));
         let fresh = summary(&rounds, &Ok("STATE fine".into()), true);
-        assert!(fresh.contains("(--fresh-vars)"));
+        assert!(fresh.contains("- Firmware variables: new for every round"));
         assert!(report.contains("- Rounds: 4, passed: 3, failed: 1\n"));
         assert!(report.contains("- FAIL round 3 (again): no \"x\" in 60 s (9.0s)\n"));
         assert!(report.contains("| init.start | 9.000 | 1 | 2.000 | 2.000 | 2.000 | 2.000 |\n"));
