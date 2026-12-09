@@ -155,9 +155,10 @@ enum TestCmd {
         /// For one round; a round that grows the disk gets twice as long.
         #[arg(long, default_value_t = 60)]
         timeout_secs: u64,
-        /// Give every round new firmware variables instead of keeping them.
+        /// Keep the firmware variables from round to round instead of giving
+        /// every round new ones (OVMF then stalls in rounds 64 and 65).
         #[arg(long)]
-        fresh_vars: bool,
+        keep_vars: bool,
     },
 }
 
@@ -241,13 +242,13 @@ fn main() -> Result<()> {
                     count,
                     grown_rounds,
                     timeout_secs,
-                    fresh_vars,
+                    keep_vars,
                 },
         } => boot_loop::run(boot_loop::Options {
             count,
             grown_rounds,
             timeout: Duration::from_secs(timeout_secs),
-            fresh_vars,
+            keep_vars,
         }),
         Cmd::Builder {
             action: BuilderAction::Image,

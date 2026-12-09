@@ -87,9 +87,11 @@ pub struct Options {
     /// After `count` rounds the disk grows and this many more follow.
     pub grown_rounds: u32,
     pub timeout: Duration,
-    /// Start every round with new firmware variables instead of the ones the
-    /// last round left (to tell firmware problems apart).
-    pub fresh_vars: bool,
+    /// Keep the firmware variables from round to round instead of starting
+    /// each round with new ones. OVMF's variable store fills up after about
+    /// 63 boots and then stalls for over a minute while it is cleaned up, so
+    /// rounds 64 and 65 fail with it.
+    pub keep_vars: bool,
 }
 
 /// What a round expects of the STATE partition.
@@ -158,8 +160,8 @@ pub fn run(options: Options) -> Result<()> {
     let ntp_port = test_ntp::start()?;
     let config = CONFIG.replace("@NTP@", &ntp_port.to_string());
     let drive = test_vm::config_drive(&work, "boot-loop", &config)?;
-    // One machine: the firmware variables stay between rounds, unless
-    // `fresh_vars` starts each round from the template.
+    // Each round starts from the template, unless `keep_vars` carries the
+    // firmware variables over like on one real machine.
     let vars = work.join("vars.fd");
     let vars_before = work.join("vars-before.fd");
     fs::copy(&vars_template, &vars)?;
@@ -177,7 +179,7 @@ pub fn run(options: Options) -> Result<()> {
             }
             _ => Kind::Again,
         };
-        if options.fresh_vars {
+        if !options.keep_vars {
             fs::copy(&vars_template, &vars)?;
         }
         // The variables this round starts with, kept if it fails.
@@ -206,7 +208,7 @@ pub fn run(options: Options) -> Result<()> {
     }
 
     let state = check_state(&work, &overlay, &e2fsck, uuid);
-    let report = summary(&rounds, &state, options.fresh_vars);
+    let report = summary(&rounds, &state, !options.keep_vars);
     fs::write(work.join("boot-loop.md"), &report)?;
     println!("{report}");
     if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") {
@@ -616,9 +618,9 @@ fn summary(rounds: &[Round], state: &StateCheck, fresh_vars: bool) -> String {
         out,
         "- Firmware variables: {}",
         if fresh_vars {
-            "new for every round (--fresh-vars)"
+            "new for every round"
         } else {
-            "kept from round to round"
+            "kept from round to round (--keep-vars)"
         }
     );
     match state {
