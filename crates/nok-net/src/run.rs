@@ -109,6 +109,14 @@ impl Setup<'_> {
         });
     }
 
+    fn online(&self, config: &Ipv4Config, ntp: Vec<std::net::Ipv4Addr>) -> Online {
+        Online {
+            interface: self.card.name.clone(),
+            address: config.cidr().to_string(),
+            ntp,
+        }
+    }
+
     async fn configure(&self, config: &Ipv4Config, seconds: u32) -> Result<(), Error> {
         self.netlink
             .configure(self.card.index, config, seconds)
@@ -119,7 +127,7 @@ impl Setup<'_> {
     async fn keep_static(&self, config: &Ipv4Config) -> Result<(), Error> {
         self.configure(config, INFINITE).await?;
         log_config("static", &self.card, config);
-        self.report(Some(Online { ntp: Vec::new() }));
+        self.report(Some(self.online(config, Vec::new())));
         loop {
             tokio::time::sleep(CHECK).await;
             self.configure(config, INFINITE).await?;
@@ -189,11 +197,12 @@ impl Setup<'_> {
                 }
                 Action::Configure { lease, seconds } => {
                     self.configure(&lease.config, seconds).await?;
+                    let online = self.online(&lease.config, lease.ntp);
                     if used.as_ref() != Some(&lease.config) {
                         log_config("dhcp", &self.card, &lease.config);
                         *used = Some(lease.config);
                     }
-                    self.report(Some(Online { ntp: lease.ntp }));
+                    self.report(Some(online));
                 }
                 Action::Deconfigure { reason } => {
                     warn!(interface = self.card.name, "address given up: {reason}");

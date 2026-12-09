@@ -123,9 +123,10 @@ async fn network(args: NetworkArgs, stopping: watch::Receiver<bool>) {
         // not wait for either.
         let (online, network_state) = watch::channel(None);
         let resolv = PathBuf::from(RESOLV_CONF);
+        let (synchronized, _) = watch::channel(false);
         tokio::join!(
             nok_net::run(settings, resolv, online, stopping.clone()),
-            nok_net::time::run(servers, network_state, stopping),
+            nok_net::time::run(servers, network_state, synchronized, stopping),
         );
     }
     #[cfg(not(target_os = "linux"))]
