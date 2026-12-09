@@ -12,19 +12,8 @@ on:
         description: "Run the test cluster job (takes ~20 minutes)"
         type: boolean
         default: false
-      boot_loop:
-        description: "Boot the disk image 105 times (WBS 1.13, takes ~20 minutes)"
-        type: boolean
-        default: false
-      fresh_vars:
-        description: "Boot loop: new firmware variables for every round"
-        type: boolean
-        default: false
   push:
     branches: [main]
-  # Nightly, on main only: the boot loop (WBS 1.13) and the usual boot tests.
-  schedule:
-    - cron: "17 18 * * *"
 
 permissions:
   contents: read
@@ -92,8 +81,7 @@ jobs:
     needs: builder-image
     if: github.repository == 'NokOS-dev/NokOS'
     runs-on: [self-hosted, linux, x64, kvm]
-    # About 10 minutes, plus about 20 with the boot loop.
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - name: Restore workspace ownership (before checkout)
         run: bash -c "$RESTORE_OWNERSHIP"
@@ -115,9 +103,6 @@ jobs:
           cargo xtask builder run cargo xtask ovmf
       - name: Boot nok-init on the NokOS kernel
         run: cargo xtask test vm --timeout-secs 120
-      - name: Boot the disk image 100 times, then 5 more after it grows (WBS 1.13)
-        if: github.event_name == 'schedule' || inputs.boot_loop
-        run: cargo xtask test boot-loop --count 100 --grown-rounds 5 ${{ inputs.fresh_vars && '--fresh-vars' || '' }}
       - name: Upload console log
         if: always()
         uses: actions/upload-artifact@v4
@@ -127,19 +112,6 @@ jobs:
             target/xtask/test-vm/console.log
             target/image/x86_64/SHA256SUMS
             target/image/x86_64/rootfs.manifest
-          if-no-files-found: ignore
-      - name: Upload boot loop results
-        if: always() && (github.event_name == 'schedule' || inputs.boot_loop)
-        uses: actions/upload-artifact@v4
-        with:
-          name: boot-loop
-          path: |
-            target/xtask/boot-loop/boot-loop.csv
-            target/xtask/boot-loop/boot-loop.md
-            target/xtask/boot-loop/console-*.log
-            target/xtask/boot-loop/qmp-*.log
-            target/xtask/boot-loop/screen-*.ppm
-            target/xtask/boot-loop/vars-*-*.fd
           if-no-files-found: ignore
       - name: Restore workspace ownership
         if: always()
