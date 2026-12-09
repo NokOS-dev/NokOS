@@ -41,6 +41,44 @@ pub struct PowerOffRequest {}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PowerOffResponse {}
 #[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct GetBootTimelineRequest {}
+/// One stage of the boot, such as "init.start" or "network.up". Names never
+/// change; new stages get new names. Stages that have not happened yet, or do
+/// not happen on this node, are missing.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BootStage {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// Nanoseconds since the kernel started (CLOCK_BOOTTIME). Setting the wall
+    /// clock does not change it. Stages before the kernel, such as "firmware",
+    /// have 0 and say more in the detail.
+    #[prost(uint64, tag = "2")]
+    pub since_boot_ns: u64,
+    /// Free text for people, such as an address. May be empty.
+    #[prost(string, tag = "3")]
+    pub detail: ::prost::alloc::string::String,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetBootTimelineResponse {
+    /// /proc/sys/kernel/random/boot_id: tells boots apart.
+    #[prost(string, tag = "1")]
+    pub boot_id: ::prost::alloc::string::String,
+    /// In time order.
+    #[prost(message, repeated, tag = "2")]
+    pub stages: ::prost::alloc::vec::Vec<BootStage>,
+    /// Whether the node clock was synchronized in this boot; only then is
+    /// boot_unix_ns right.
+    #[prost(bool, tag = "3")]
+    pub clock_synchronized: bool,
+    /// When the kernel started, in nanoseconds since 1970-01-01 UTC by the node
+    /// clock.
+    #[prost(int64, tag = "4")]
+    pub boot_unix_ns: i64,
+}
+#[allow(clippy::all)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum LogSource {
@@ -261,6 +299,36 @@ pub mod management_service_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Role: reader. The boot stages of the current boot so far.
+        pub async fn get_boot_timeline(
+            &mut self,
+            request: impl tonic::IntoRequest<super::GetBootTimelineRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetBootTimelineResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/nok.management.v1.ManagementService/GetBootTimeline",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "nok.management.v1.ManagementService",
+                        "GetBootTimeline",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -306,6 +374,14 @@ pub mod management_service_server {
             request: tonic::Request<super::PowerOffRequest>,
         ) -> std::result::Result<
             tonic::Response<super::PowerOffResponse>,
+            tonic::Status,
+        >;
+        /// Role: reader. The boot stages of the current boot so far.
+        async fn get_boot_timeline(
+            &self,
+            request: tonic::Request<super::GetBootTimelineRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::GetBootTimelineResponse>,
             tonic::Status,
         >;
     }
@@ -553,6 +629,52 @@ pub mod management_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = PowerOffSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/nok.management.v1.ManagementService/GetBootTimeline" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetBootTimelineSvc<T: ManagementService>(pub Arc<T>);
+                    impl<
+                        T: ManagementService,
+                    > tonic::server::UnaryService<super::GetBootTimelineRequest>
+                    for GetBootTimelineSvc<T> {
+                        type Response = super::GetBootTimelineResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::GetBootTimelineRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ManagementService>::get_boot_timeline(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetBootTimelineSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

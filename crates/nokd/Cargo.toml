@@ -16,7 +16,8 @@ nok-common.workspace = true
 nok-config.workspace = true
 nok-net.workspace = true
 nok-telemetry.workspace = true
-rustix.workspace = true
+# time: CLOCK_BOOTTIME for the boot timeline.
+rustix = { workspace = true, features = ["time"] }
 rustls-webpki = { workspace = true, features = ["alloc"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }

@@ -3,6 +3,7 @@
 mod client;
 mod node;
 mod output;
+mod timeline;
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -11,8 +12,10 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nok_api::v1::{
-    GetVersionRequest, LogSource, PowerOffRequest, RebootRequest, StreamLogsRequest,
+    GetBootTimelineRequest, GetVersionRequest, LogSource, PowerOffRequest, RebootRequest,
+    StreamLogsRequest,
 };
+use tonic::Code;
 
 use crate::client::{Error, answer, connect};
 use crate::node::Node;
@@ -98,6 +101,9 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
+    /// Print when each boot stage of a node was reached, in seconds since its
+    /// kernel started.
+    BootTimeline,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -178,6 +184,25 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 .await
                 .map_err(Error::of_change)?;
             print(&format!("{}: power off requested", target.node()?))
+        }
+        Command::BootTimeline => {
+            let mut client = connect(target.node()?, &target.paths()?).await?;
+            let timeline = answer(client.get_boot_timeline(GetBootTimelineRequest {}))
+                .await
+                .map_err(|e| match e {
+                    Error::Node {
+                        code: Code::Unimplemented,
+                        ..
+                    } => Error::Node {
+                        code: Code::Unimplemented,
+                        message: "this node has no boot timeline; its nokd is older".into(),
+                    },
+                    other => other,
+                })?;
+            for line in timeline::lines(&timeline.into_inner()) {
+                print(&line)?;
+            }
+            Ok(())
         }
     }
 }

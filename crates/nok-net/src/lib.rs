@@ -31,6 +31,10 @@ pub enum Mode {
 /// The network is configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Online {
+    /// Name of the network card.
+    pub interface: String,
+    /// Address with prefix length, such as `10.0.2.15/24`.
+    pub address: String,
     /// Time servers from DHCP (option 42); empty for static settings.
     pub ntp: Vec<std::net::Ipv4Addr>,
 }

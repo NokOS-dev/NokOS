@@ -21,10 +21,12 @@ const ANSWER: Duration = MAX_DELAY;
 const LOOKUP: Duration = Duration::from_secs(5);
 
 /// Runs until `stopping` becomes true; never gives up. Uses the time servers from
-/// DHCP if there are any, else `fallback`.
+/// DHCP if there are any, else `fallback`. `synchronized` becomes true after
+/// the first successful check.
 pub async fn run(
     fallback: Vec<Server>,
     mut online: watch::Receiver<Option<Online>>,
+    synchronized: watch::Sender<bool>,
     mut stopping: watch::Receiver<bool>,
 ) {
     let mut schedule = Schedule::new();
@@ -38,7 +40,10 @@ pub async fn run(
             },
         };
         let wait = match check(&servers).await {
-            Ok(()) => schedule.succeeded(),
+            Ok(()) => {
+                synchronized.send_if_modified(|done| !std::mem::replace(done, true));
+                schedule.succeeded()
+            }
             Err(e) => {
                 let wait = schedule.failed();
                 warn!(
@@ -226,10 +231,13 @@ mod tests {
     #[test]
     fn dhcp_servers_win_over_the_fallback() {
         let fallback: Vec<Server> = vec!["time.example.com".parse().unwrap()];
-        let dhcp = Online {
-            ntp: vec!["10.0.2.2".parse().unwrap()],
+        let online = |ntp| Online {
+            interface: "eth0".into(),
+            address: "10.0.2.15/24".into(),
+            ntp,
         };
-        let none = Online { ntp: vec![] };
+        let dhcp = online(vec!["10.0.2.2".parse().unwrap()]);
+        let none = online(vec![]);
         let used = servers(Some(&dhcp), &fallback);
         assert_eq!(used, ["10.0.2.2:123".parse::<Server>().unwrap()]);
         assert_eq!(servers(Some(&none), &fallback), fallback);

@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use nok_api::v1::management_service_server::ManagementService;
 use nok_api::v1::{
-    GetVersionRequest, GetVersionResponse, LogSource, PowerOffRequest, PowerOffResponse,
-    RebootRequest, RebootResponse, StreamLogsRequest, StreamLogsResponse,
+    BootStage, GetBootTimelineRequest, GetBootTimelineResponse, GetVersionRequest,
+    GetVersionResponse, LogSource, PowerOffRequest, PowerOffResponse, RebootRequest,
+    RebootResponse, StreamLogsRequest, StreamLogsResponse,
 };
+use nok_common::boot::stage;
 use nok_telemetry::{AUDIT, LogBuffer};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -17,6 +19,7 @@ use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tonic::{Request, Response, Status};
 
 use crate::auth::{Caller, Role};
+use crate::boot::Recorder;
 use crate::kmsg;
 use crate::power::{Action, Power};
 
@@ -38,6 +41,7 @@ pub struct Management<P> {
     /// Becomes true when nokd stops; ends log streams.
     pub stopping: watch::Receiver<bool>,
     pub streams: StreamSlots,
+    pub boot: Arc<Recorder>,
 }
 
 impl<P: Power> Management<P> {
@@ -140,6 +144,28 @@ impl<P: Power> ManagementService for Management<P> {
     ) -> Result<Response<PowerOffResponse>, Status> {
         self.change(caller(&request), Action::PowerOff)?;
         Ok(Response::new(PowerOffResponse {}))
+    }
+
+    async fn get_boot_timeline(
+        &self,
+        request: Request<GetBootTimelineRequest>,
+    ) -> Result<Response<GetBootTimelineResponse>, Status> {
+        caller(&request)?.0.require(Role::Reader)?;
+        let timeline = self.boot.timeline();
+        Ok(Response::new(GetBootTimelineResponse {
+            boot_id: self.boot.boot_id().to_owned(),
+            clock_synchronized: timeline.get(stage::TIME_SYNC).is_some(),
+            stages: timeline
+                .stages()
+                .iter()
+                .map(|stage| BootStage {
+                    name: stage.name.clone(),
+                    since_boot_ns: stage.since_boot_ns,
+                    detail: stage.detail.clone(),
+                })
+                .collect(),
+            boot_unix_ns: self.boot.boot_unix_ns(),
+        }))
     }
 }
 

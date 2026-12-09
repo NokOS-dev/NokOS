@@ -74,7 +74,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 디스크 이미지를 UEFI로 부팅(열여섯 번 부팅). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅(열여섯 번 부팅). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask rootfs` | 동작 (WBS 1.9): 읽기 전용 루트 파일시스템(erofs)을 `target/image/x86_64`에 만듦. 빌더 안에서 실행 | - |
 | `cargo xtask disk` | 동작 (WBS 1.9): GPT 디스크 이미지와 GPL 소스(`sources/`), `SHA256SUMS`. `--qcow2`는 qcow2 사본, `--check`는 두 번 만들어 바이트 비교. 빌더 안에서 실행 | - |
@@ -193,6 +193,7 @@ nokctl --node node1 logs nokd --tail 50          # 지난 로그 (kernel, nok-in
 nokctl --node node1 logs kernel --follow         # 새 로그를 계속 보기
 nokctl --node node1 reboot                       # 노드 이름을 입력해야 실행
 nokctl --node node1 poweroff --yes               # 묻지 않고 실행 (자동화용)
+nokctl --node node1 boot-timeline                # 부팅 단계별 시각 (아래 참고)
 ```
 
 노드 주소는 `이름`, `이름:포트`, `IPv6`, `[IPv6]:포트`로 적습니다. 기본 포트는 50443입니다. 노드 인증서에 이 이름이나 주소가 들어 있어야 합니다. 항상 mTLS로 접속하며, 인증서 검증을 끄는 방법은 없습니다.
@@ -213,6 +214,38 @@ nokctl --node node1 poweroff --yes               # 묻지 않고 실행 (자동�
 | 5 | 제한 시간 초과 |
 
 재부팅이나 전원 차단 중에 연결이 끊기거나 시간이 초과되면, 노드가 요청을 실행했는지 알 수 없습니다. 오류에 그렇게 표시합니다.
+
+### 부팅 타임라인 (WBS 1.12)
+
+계획서 5.11의 부팅 타임라인입니다. 부팅 단계마다 "커널이 시작된 뒤 몇 초"에 도착했는지 기록하고, 관리 API(`GetBootTimeline`, 읽기 권한)와 `nokctl boot-timeline`으로 봅니다.
+
+```text
+STAGE            AT    +DELTA  DETAIL
+kernel       0.000 s
+init.start   0.412 s  +0.412 s
+state.done   0.880 s  +0.468 s  disk
+network.up   1.950 s  +1.070 s  eth0 10.0.2.15/24
+booted 2026-12-09 10:00:01 UTC by the node clock, boot id 3f2a…
+```
+
+| 단계 | 시점 | 기록 |
+|---|---|---|
+| `firmware` | 펌웨어가 ACPI FPDT로 알려 준 시간. 펌웨어가 알려 줄 때만 있음 | nokd |
+| `kernel` | 커널 시작 (0초, 기준점) | - |
+| `init.start` | nok-init 시작 | nok-init |
+| `init.mounts` | 기본 마운트 끝 | nok-init |
+| `state.done` | `/var` 준비 끝. 내용은 `disk`, `memory: 이유`, `reboot` | nok-init |
+| `nokd.start` | nokd가 이번 부팅에서 처음 시작 | nokd |
+| `config.loaded` | 머신 설정을 읽고 호스트 이름 적용 | nokd |
+| `network.up` | 첫 주소를 받음 | nokd |
+| `time.sync` | 첫 시간 동기화 | nokd |
+| `api.open` | 관리 API가 열림 | nokd |
+
+- **시계:** `CLOCK_BOOTTIME`을 씁니다. SNTP가 벽시계를 옮겨도 바뀌지 않습니다. 벽시계 기준 부팅 시각은 조회할 때 계산하고, 시간을 맞춘 뒤에만 보여 줍니다.
+- **전달:** nok-init과 nokd가 각자 `/run/nok/boot/init`, `/run/nok/boot/nokd`에 한 줄에 한 단계씩(`이름 나노초 내용`) 원자적으로 씁니다. 같은 단계는 처음 기록만 남아서, nokd가 다시 시작돼도 처음 시각이 유지됩니다. `/run`에 있으므로 이번 부팅 기록만 남습니다.
+- **이름은 API의 일부입니다.** 바꾸지 않고, 새 단계는 새 이름으로 더합니다. 컨테이너 런타임 준비(Phase 2), kubelet 시작과 노드 Ready(Phase 3)가 더해질 자리입니다.
+- **아직 없는 것:** Prometheus 메트릭은 Phase 5에서 더합니다. 이전 부팅의 기록(예: STATE를 늘리느라 한 번 더 재부팅한 경우)은 남지 않습니다.
+- **시험:** `cargo xtask test vm`이 VM 밖에서 `nokctl boot-timeline`으로 단계가 모두 순서대로 있는지 확인합니다. 디스크 부팅은 nokd 로그의 `boot stage` 줄을 확인하고, 시각을 CI 로그에 남깁니다. 시각 자체는 판정하지 않습니다.
 
 ### 커널 빌드 (WBS 1.1)
 

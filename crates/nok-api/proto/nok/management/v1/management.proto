@@ -13,6 +13,8 @@ service ManagementService {
   rpc Reboot(RebootRequest) returns (RebootResponse);
   // Role: operator. Returns once the request is accepted.
   rpc PowerOff(PowerOffRequest) returns (PowerOffResponse);
+  // Role: reader. The boot stages of the current boot so far.
+  rpc GetBootTimeline(GetBootTimelineRequest) returns (GetBootTimelineResponse);
 }
 
 message GetVersionRequest {}
@@ -50,3 +52,31 @@ message RebootResponse {}
 message PowerOffRequest {}
 
 message PowerOffResponse {}
+
+message GetBootTimelineRequest {}
+
+// One stage of the boot, such as "init.start" or "network.up". Names never
+// change; new stages get new names. Stages that have not happened yet, or do
+// not happen on this node, are missing.
+message BootStage {
+  string name = 1;
+  // Nanoseconds since the kernel started (CLOCK_BOOTTIME). Setting the wall
+  // clock does not change it. Stages before the kernel, such as "firmware",
+  // have 0 and say more in the detail.
+  uint64 since_boot_ns = 2;
+  // Free text for people, such as an address. May be empty.
+  string detail = 3;
+}
+
+message GetBootTimelineResponse {
+  // /proc/sys/kernel/random/boot_id: tells boots apart.
+  string boot_id = 1;
+  // In time order.
+  repeated BootStage stages = 2;
+  // Whether the node clock was synchronized in this boot; only then is
+  // boot_unix_ns right.
+  bool clock_synchronized = 3;
+  // When the kernel started, in nanoseconds since 1970-01-01 UTC by the node
+  // clock.
+  int64 boot_unix_ns = 4;
+}

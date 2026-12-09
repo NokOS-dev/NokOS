@@ -122,7 +122,14 @@ enum DiskImage {
 }
 
 /// The real nokd on the disk image, before the clock is set from the network.
-const DISK_NOKD: &[&str] = &["nokd started", "network configured"];
+/// nokd on the disk image: it logs the boot stages of nok-init, with `/var`
+/// on the disk, and then its own.
+const DISK_NOKD: &[&str] = &[
+    "nokd started",
+    "(disk), recorded by nok-init",
+    "network configured",
+    "boot stage network.up at",
+];
 
 /// One boot of the test.
 #[derive(Debug)]
@@ -217,9 +224,11 @@ const CASES: &[Case] = &[
             // As far as the test time server says; not as far as its forged
             // answers say.
             "supervised: clock moved forward 3 h",
-            // The second run takes over the address of the first one.
+            // The second run takes over the address of the first one, and the
+            // boot stages of the first.
             "nokd was killed by signal 9, restarting in 200 ms",
             "nokd started",
+            "stages kept from an earlier run of nokd",
             "network configured",
         ],
         messages: NOKD_STOPS,
@@ -696,7 +705,28 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         case.end.unwrap_or("pid 1 still running"),
         start.elapsed().as_secs_f64()
     );
+    if case.image.is_some() {
+        for line in boot_stages(&console) {
+            println!("  {line}");
+        }
+    }
     Ok(())
+}
+
+/// The boot stages nokd logged, for the CI log (WBS 1.12). Says so if the
+/// firmware gave no times.
+fn boot_stages(console: &str) -> Vec<&str> {
+    let mut stages: Vec<&str> = console
+        .lines()
+        .filter_map(|line| line.find("boot stage ").map(|at| &line[at..]))
+        .collect();
+    if !stages
+        .iter()
+        .any(|line| line.starts_with("boot stage firmware"))
+    {
+        stages.insert(0, "boot stage firmware: no ACPI FPDT times");
+    }
+    stages
 }
 
 /// `ended`: `None` if QEMU was still running, else the reason it reported.
@@ -1105,5 +1135,36 @@ mod tests {
         assert_eq!(&header[14..22], "00002180"); // mode 020600
         assert_eq!(&header[78..86], "00000005"); // rdevmajor
         assert_eq!(&header[86..94], "00000001"); // rdevminor
+    }
+
+    #[test]
+    fn boot_stages_are_taken_from_the_console() {
+        let console = "\
+[    1.0] nok-init: started as pid 1
+2026-12-09T10:00:00Z INFO nokd::boot: boot stage state.done at 0.880 s (disk), recorded by nok-init
+2026-12-09T10:00:01Z INFO nokd::boot: boot stage network.up at 1.950 s (eth0 10.0.2.15/24)
+";
+        assert_eq!(
+            boot_stages(console),
+            [
+                "boot stage firmware: no ACPI FPDT times",
+                "boot stage state.done at 0.880 s (disk), recorded by nok-init",
+                "boot stage network.up at 1.950 s (eth0 10.0.2.15/24)",
+            ]
+        );
+        let with_firmware =
+            "INFO boot stage firmware (2.250 s from reset to the kernel (ACPI FPDT))\n";
+        assert_eq!(boot_stages(with_firmware).len(), 1);
+    }
+
+    #[test]
+    fn disk_boots_check_the_boot_stages() {
+        let console = "nokd started\n\
+            boot stage state.done at 0.880 s (disk), recorded by nok-init\n\
+            network configured\n\
+            boot stage network.up at 1.950 s (eth0 10.0.2.15/24)\n";
+        assert_eq!(missing_of(&[DISK_NOKD], console), None);
+        let in_memory = console.replace("(disk)", "(memory: no STATE partition)");
+        assert!(missing_of(&[DISK_NOKD], &in_memory).is_some());
     }
 }

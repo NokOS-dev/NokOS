@@ -1,8 +1,9 @@
 //! Logging, metrics and tracing for NokOS components.
 //!
 //! Structured logging via `tracing` to the console and an in-memory ring
-//! buffer, and a Prometheus metrics registry. OTLP export and the boot timeline
-//! (WBS 1.12) are added later.
+//! buffer, and a Prometheus metrics registry. OTLP export is added later. The
+//! boot timeline (WBS 1.12) is in `nok_common::boot`, which nok-init can use
+//! without `tracing`.
 
 mod buffer;
 

@@ -14,6 +14,9 @@
     clippy::indexing_slicing
 )]
 
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod boot;
 #[cfg(target_os = "linux")]
 mod console;
 #[cfg(target_os = "linux")]
@@ -46,6 +49,7 @@ const SERVICES: &[supervisor::Spec] = &[supervisor::Spec {
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    let mut boot = boot::BootLog::new(boot::now());
     let mut log = log::Logger::default();
     // Mounting over a running system would break it.
     if std::process::id() != 1 {
@@ -78,6 +82,11 @@ fn main() -> std::process::ExitCode {
         mounts::MOUNTS.len().saturating_sub(failed.len()),
         failed.len()
     ));
+    let detail = match failed.len() {
+        0 => String::new(),
+        n => format!("{n} failed"),
+    };
+    boot.record(nok_common::boot::stage::INIT_MOUNTS, &detail, &mut log);
     // On a disk image this is the read-only erofs root (ADR-015).
     match std::fs::read("/proc/self/mountinfo").map(|info| shutdown::root_mount(&info)) {
         Ok(Some((fstype, access))) => log.info(&format!("root is {fstype} ({access})")),
@@ -85,12 +94,12 @@ fn main() -> std::process::ExitCode {
         Err(e) => log.warning(&format!("cannot read mountinfo: {e}")),
     }
 
-    supervise(&mut log)
+    supervise(&mut log, &mut boot)
 }
 
 /// Runs services until a shutdown is requested; PID 1 must not return.
 #[cfg(target_os = "linux")]
-fn supervise(log: &mut log::Logger) -> ! {
+fn supervise(log: &mut log::Logger, boot: &mut boot::BootLog) -> ! {
     use std::time::Instant;
 
     let (mut waiter, error) = events::Waiter::new();
@@ -104,6 +113,11 @@ fn supervise(log: &mut log::Logger) -> ! {
     }
     // /var must be ready before any service.
     let (state, request) = state::prepare(&mut waiter, log);
+    boot.record(
+        nok_common::boot::stage::STATE_DONE,
+        &boot::state_detail(&state),
+        log,
+    );
     let mut wait_failed = false;
     let mut supervisor = supervisor::Supervisor::new(SERVICES, Instant::now());
     if let Some(action) = request {

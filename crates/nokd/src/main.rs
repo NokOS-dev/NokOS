@@ -6,13 +6,15 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use nok_common::boot::stage;
 use nok_telemetry::LogBuffer;
 use nokd::network::NetworkArgs;
-use nokd::{machine, pki, power, server, service};
+use nokd::{boot, machine, pki, power, server, service};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -64,10 +66,16 @@ async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
     let mut term = signal(SignalKind::terminate()).context("handle SIGTERM")?;
     let mut int = signal(SignalKind::interrupt()).context("handle SIGINT")?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "nokd started");
+    let boot = Arc::new(boot::Recorder::system(power::started_by_init()));
+    boot.record(stage::NOKD_START, env!("CARGO_PKG_VERSION"));
 
     let (stop, stopping) = watch::channel(false);
-    let network = tokio::spawn(network(args.network.clone(), stopping.clone()));
-    let api = tokio::spawn(management_api(args, logs, stopping));
+    let network = tokio::spawn(network(
+        args.network.clone(),
+        boot.clone(),
+        stopping.clone(),
+    ));
+    let api = tokio::spawn(management_api(args, logs, boot, stopping));
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
@@ -86,7 +94,7 @@ async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
 
 /// Keeps the node network working. Wrong settings leave it off but never end
 /// nokd.
-async fn network(args: NetworkArgs, stopping: watch::Receiver<bool>) {
+async fn network(args: NetworkArgs, boot: Arc<boot::Recorder>, stopping: watch::Receiver<bool>) {
     if !power::started_by_init() {
         tracing::warn!("not started by nok-init: the network is left alone");
         return;
@@ -119,25 +127,63 @@ async fn network(args: NetworkArgs, stopping: watch::Receiver<bool>) {
         if let Some(hostname) = &hostname {
             machine::apply_hostname(hostname);
         }
+        let source = match config {
+            Some(_) => "machine configuration",
+            None => "defaults",
+        };
+        boot.record(stage::CONFIG_LOADED, source);
         // The clock is checked once the network is up; the management API does
         // not wait for either.
         let (online, network_state) = watch::channel(None);
         let resolv = PathBuf::from(RESOLV_CONF);
+        let (synchronized, synced) = watch::channel(false);
         tokio::join!(
             nok_net::run(settings, resolv, online, stopping.clone()),
-            nok_net::time::run(servers, network_state, stopping),
+            nok_net::time::run(servers, network_state.clone(), synchronized, stopping),
+            record_network_up(network_state, &boot),
+            record_time_sync(synced, &boot),
         );
     }
     #[cfg(not(target_os = "linux"))]
-    drop((hostname, settings, servers, stopping));
+    drop((hostname, settings, servers, stopping, boot));
+}
+
+/// Ends without a record when the network task ends first.
+#[cfg(target_os = "linux")]
+async fn record_network_up(
+    mut state: watch::Receiver<Option<nok_net::Online>>,
+    boot: &boot::Recorder,
+) {
+    let detail = match state.wait_for(Option::is_some).await {
+        Ok(online) => online
+            .as_ref()
+            .map(|online| format!("{} {}", online.interface, online.address)),
+        Err(_) => None,
+    };
+    if let Some(detail) = detail {
+        boot.record(stage::NETWORK_UP, &detail);
+    }
+}
+
+/// Ends without a record when the time task ends first.
+#[cfg(target_os = "linux")]
+async fn record_time_sync(mut synced: watch::Receiver<bool>, boot: &boot::Recorder) {
+    if synced.wait_for(|done| *done).await.is_ok() {
+        boot.record(stage::TIME_SYNC, "");
+    }
 }
 
 /// Keeps the management API open. Problems such as missing certificates keep it
 /// closed but never end nokd, which has other work to do.
-async fn management_api(args: Args, logs: LogBuffer, mut stopping: watch::Receiver<bool>) {
+async fn management_api(
+    args: Args,
+    logs: LogBuffer,
+    boot: Arc<boot::Recorder>,
+    mut stopping: watch::Receiver<bool>,
+) {
     let mut last_error = String::new();
     while !*stopping.borrow() {
-        if let Err(e) = open_api(&args, &logs, &stopping).await {
+        if let Err(e) = open_api(&args, &logs, &boot, &stopping).await {
             let error = format!("{e:#}");
             // Logged once for each new problem, not at every retry.
             if error != last_error {
@@ -152,6 +198,7 @@ async fn management_api(args: Args, logs: LogBuffer, mut stopping: watch::Receiv
 async fn open_api(
     args: &Args,
     logs: &LogBuffer,
+    boot: &Arc<boot::Recorder>,
     stopping: &watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let tls = pki::load(&pki::Paths {
@@ -162,12 +209,14 @@ async fn open_api(
     let listener = TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("listen on {}", args.listen))?;
+    boot.record(stage::API_OPEN, &args.listen.to_string());
     let service = service::Management {
         power: power::NokInit,
         logs: logs.clone(),
         kmsg: PathBuf::from("/dev/kmsg"),
         stopping: stopping.clone(),
         streams: service::StreamSlots::default(),
+        boot: boot.clone(),
     };
     server::serve(listener, tls, service, stopping.clone())
         .await

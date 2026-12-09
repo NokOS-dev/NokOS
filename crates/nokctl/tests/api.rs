@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nok_telemetry::LogBuffer;
+use nokd::boot::Recorder;
 use nokd::pki::{self, Paths};
 use nokd::power::{Action, Power};
 use nokd::server;
@@ -69,12 +70,24 @@ impl Node {
         let (stop, stopping) = watch::channel(false);
         let power = FakePower::default();
         let logs = LogBuffer::default();
+        let boot = dir.join("boot");
+        fs::create_dir_all(&boot).unwrap();
+        fs::write(
+            boot.join("init"),
+            "init.start 400000000\nstate.done 880000000 disk\n",
+        )
+        .unwrap();
+        let boot = Recorder::new(Some(boot), dir.join("fpdt"), "boot-1".into(), || {
+            1_950_000_000
+        });
+        boot.record("network.up", "eth0 10.0.2.15/24");
         let service = Management {
             power: power.clone(),
             logs: logs.clone(),
             kmsg: dir.join("no-kmsg"),
             stopping: stopping.clone(),
             streams: StreamSlots::default(),
+            boot: Arc::new(boot),
         };
         let server = tokio::spawn(async move {
             server::serve(listener, tls, service, stopping)
@@ -159,6 +172,23 @@ async fn version_shows_client_and_node() {
     assert_eq!(
         stdout(&output),
         format!("nokctl {version}\nnokd {version}\n")
+    );
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn boot_timeline_is_a_table() {
+    let node = Node::start("timeline").await;
+    let output = node.nokctl("reader", &["boot-timeline"]).await;
+    succeeds(&output);
+    assert_eq!(
+        stdout(&output),
+        "STAGE            AT    +DELTA  DETAIL\n\
+         kernel      0.000 s\n\
+         init.start  0.400 s  +0.400 s\n\
+         state.done  0.880 s  +0.480 s  disk\n\
+         network.up  1.950 s  +1.070 s  eth0 10.0.2.15/24\n\
+         boot time unknown: the node clock is not synchronized, boot id boot-1\n"
     );
     node.stop().await;
 }
