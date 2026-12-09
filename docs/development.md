@@ -270,6 +270,8 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
   - `boot-loop.md`: 단계별 p50·p95·p99·최대값. 1회차(포맷)는 따로 보이고, 디스크를 키운 회차는 통계에서 뺍니다. `host: nok-init`은 QEMU 시작부터 nok-init까지 밖에서 잰 시간이라 펌웨어 시간이 들어 있습니다.
   - 1회차와 실패한 회차의 콘솔 로그
 - **실패 처리:** 한 회차가 실패해도 끝까지 돌고, 실패 수를 보고한 뒤 실패로 끝납니다.
+- **멈춘 회차 진단:** 시간을 넘긴 회차는 끄기 전에 QMP로 QEMU 상태, CPU 레지스터(`info registers -a`), 디스크 목록을 묻고 화면을 캡처합니다(`qmp-NNN.log`, `screen-NNN.ppm`). 그 회차를 시작할 때와 끝났을 때의 펌웨어 변수(`vars-NNN-before.fd`, `vars-NNN-after.fd`)도 남깁니다.
+- **`--fresh-vars`:** 기본은 펌웨어 변수가 실제 기계처럼 회차 사이에 이어집니다. 이 옵션을 주면 회차마다 처음 상태로 시작합니다. 펌웨어 변수 때문에 생기는 문제를 가려내는 용도입니다. 서버에서는 `-f boot_loop=true -f fresh_vars=true`로 고릅니다.
 
 ### 커널 빌드 (WBS 1.1)
 
