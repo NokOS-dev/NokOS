@@ -177,6 +177,23 @@ async fn version_shows_client_and_node() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn boot_timeline_is_a_table() {
+    let node = Node::start("timeline").await;
+    let output = node.nokctl("reader", &["boot-timeline"]).await;
+    succeeds(&output);
+    assert_eq!(
+        stdout(&output),
+        "STAGE            AT    +DELTA  DETAIL\n\
+         kernel      0.000 s\n\
+         init.start  0.400 s  +0.400 s\n\
+         state.done  0.880 s  +0.480 s  disk\n\
+         network.up  1.950 s  +1.070 s  eth0 10.0.2.15/24\n\
+         boot time unknown: the node clock is not synchronized, boot id boot-1\n"
+    );
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn version_without_node_needs_no_certificates() {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_nokctl"));
     cmd.arg("version").env_remove("HOME");
