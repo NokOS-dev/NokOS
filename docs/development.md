@@ -250,7 +250,15 @@ booted 2026-12-09 10:00:01 UTC by the node clock, boot id 3f2a…
 
 ### 부팅 반복 시험 (WBS 1.13)
 
-Phase 1 완료 기준(G1) "부팅 100회 반복 무실패"를 확인합니다. KVM이 필요하므로 서버(`kvm.yml`)에서만 돌립니다.
+Phase 1 완료 기준(G1) "부팅 100회 반복 무실패"를 확인합니다. KVM이 필요하고 약 30분이 걸리므로, 서버에서 필요할 때만 수동으로 돌립니다(`boot-loop.yml`).
+
+```sh
+gh workflow run boot-loop.yml --ref <브랜치>                       # 100회 + 디스크를 키운 뒤 5회
+gh workflow run boot-loop.yml --ref <브랜치> -f fresh_vars=true    # 펌웨어 변수를 회차마다 새로
+gh workflow run boot-loop.yml --ref <브랜치> -f count=20           # 짧게
+```
+
+서버에서 실행하는 명령은 다음과 같습니다.
 
 ```sh
 cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
@@ -271,7 +279,7 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
   - 1회차와 실패한 회차의 콘솔 로그
 - **실패 처리:** 한 회차가 실패해도 끝까지 돌고, 실패 수를 보고한 뒤 실패로 끝납니다.
 - **멈춘 회차 진단:** 시간을 넘긴 회차는 끄기 전에 QMP로 QEMU 상태, CPU 레지스터(`info registers -a`), 디스크 목록을 묻고 화면을 캡처합니다(`qmp-NNN.log`, `screen-NNN.ppm`). 그 회차를 시작할 때와 끝났을 때의 펌웨어 변수(`vars-NNN-before.fd`, `vars-NNN-after.fd`)도 남깁니다.
-- **`--fresh-vars`:** 기본은 펌웨어 변수가 실제 기계처럼 회차 사이에 이어집니다. 이 옵션을 주면 회차마다 처음 상태로 시작합니다. 펌웨어 변수 때문에 생기는 문제를 가려내는 용도입니다. 서버에서는 `-f boot_loop=true -f fresh_vars=true`로 고릅니다.
+- **`--fresh-vars`:** 기본은 펌웨어 변수가 실제 기계처럼 회차 사이에 이어집니다. 이 옵션을 주면 회차마다 처음 상태로 시작합니다. 펌웨어 변수 때문에 생기는 문제를 가려내는 용도입니다.
 
 ### 커널 빌드 (WBS 1.1)
 
@@ -303,7 +311,8 @@ KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 c
 | 워크플로 | 러너 | 실행 시점 | 내용 |
 |---|---|---|---|
 | `ci.yml` | GitHub 기본 (`ubuntu-24.04`) | 모든 PR, `main` 푸시 | fmt, clippy, nextest, cargo-deny, musl 빌드 |
-| `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시, 매일 03:17(한국 시간) | x86_64 빌더 이미지, NokOS 커널 빌드와 부팅 테스트. 부팅 반복 시험은 야간 실행과 수동 실행에서 `boot_loop`를 고를 때만, 테스트 클러스터는 수동 실행에서 선택할 때만 |
+| `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, NokOS 커널 빌드와 부팅 테스트. 테스트 클러스터는 수동 실행에서 선택할 때만 |
+| `boot-loop.yml` | 자체 호스팅 `nokos-ci` | 수동 실행만 | 디스크 이미지 부팅 반복 시험(WBS 1.13). `kvm.yml`과 같은 동시 실행 그룹이라 함께 돌지 않음 |
 
 클러스터 테스트(약 10분)는 수동으로만 돌립니다. 지금은 Ubuntu 노드만 쓰므로 NokOS를 시험하지 않기 때문입니다. `tests/cluster/`나 `xtask/src/cluster.rs`를 고치면 직접 돌려 확인합니다. Phase 3에서 NokOS 워커를 추가할 때 자동 실행을 다시 정합니다.
 
@@ -312,7 +321,6 @@ KVM 작업은 서버에 접속하지 않고 워크플로로 실행합니다.
 ```sh
 gh workflow run kvm.yml --ref <브랜치>                  # 클러스터 제외
 gh workflow run kvm.yml --ref <브랜치> -f cluster=true  # 클러스터 포함
-gh workflow run kvm.yml --ref <브랜치> -f boot_loop=true  # 부팅 반복 시험 포함 (약 20분 더)
 gh run watch
 ```
 
