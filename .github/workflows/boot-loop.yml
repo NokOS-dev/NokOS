@@ -13,8 +13,8 @@ on:
         description: "Rounds on the disk as built (5 more follow after it grows)"
         type: number
         default: 100
-      fresh_vars:
-        description: "New firmware variables for every round"
+      keep_vars:
+        description: "Keep firmware variables from round to round (OVMF stalls in rounds 64-65)"
         type: boolean
         default: false
 
@@ -72,8 +72,8 @@ jobs:
       - name: Boot the disk image again and again
         env:
           COUNT: ${{ inputs.count }}
-          FRESH_VARS: ${{ inputs.fresh_vars && '--fresh-vars' || '' }}
-        run: cargo xtask test boot-loop --count "$COUNT" --grown-rounds 5 $FRESH_VARS
+          KEEP_VARS: ${{ inputs.keep_vars && '--keep-vars' || '' }}
+        run: cargo xtask test boot-loop --count "$COUNT" --grown-rounds 5 $KEEP_VARS
       - name: Upload boot loop results
         if: always()
         uses: actions/upload-artifact@v4
