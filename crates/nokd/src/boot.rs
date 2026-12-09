@@ -45,6 +45,11 @@ impl Recorder {
                 own.len()
             );
         } else if let Some(dir) = &dir {
+            // Once per boot, so that boots without the management API show the
+            // stages before nokd too.
+            if let Some(detail) = self::firmware(&firmware) {
+                tracing::info!("boot stage {} ({detail})", stage::FIRMWARE);
+            }
             for stage in load(&dir.join(boot::INIT_FILE)).stages() {
                 tracing::info!("{}, recorded by nok-init", message(stage));
             }
