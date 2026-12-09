@@ -112,7 +112,7 @@ enum StateDisk {
 
 /// The disk of a boot from the disk image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DiskImage {
+pub(crate) enum DiskImage {
     /// A new overlay on the image.
     First,
     /// The overlay as the last boot left it.
@@ -452,7 +452,7 @@ const DRIVES: &[(&str, &str)] = &[
 ];
 
 /// Never allowed on the console.
-const FORBIDDEN: &[&str] = &[
+pub(crate) const FORBIDDEN: &[&str] = &[
     "Kernel panic",
     "panicked at",
     "shutdown: still running",
@@ -754,7 +754,7 @@ fn shutdown_reason(qmp: &str) -> Option<String> {
 
 /// Makes a 1 MiB FAT disk labelled NOKCONFIG with `config.yaml`, using
 /// mkfs.fat and mtools.
-fn config_drive(work: &Path, name: &str, config: &str) -> Result<PathBuf> {
+pub(crate) fn config_drive(work: &Path, name: &str, config: &str) -> Result<PathBuf> {
     let image = work.join(format!("drive-{name}.img"));
     let text = work.join(format!("drive-{name}.yaml"));
     let _ = fs::remove_file(&image);
@@ -810,7 +810,7 @@ fn state_disk(work: &Path, step: StateDisk) -> Result<PathBuf> {
 
 /// A [`DISK_MIB`] disk with an empty STATE partition from 1 MiB to the last
 /// aligned sector. Returns where the partition is, in bytes.
-fn new_state_disk(path: &Path) -> Result<(u64, u64)> {
+pub(crate) fn new_state_disk(path: &Path) -> Result<(u64, u64)> {
     let file = fs::File::create(path)?;
     file.set_len(DISK_MIB * MIB)?;
     let sectors = DISK_MIB * MIB / SECTOR;
@@ -853,7 +853,7 @@ const OVERLAY: &str = "disk.qcow2";
 const GROW_MIB: u64 = 64;
 
 /// The qcow2 overlay on the disk image for a `disk-*` boot.
-fn disk_image(work: &Path, image: &Path, step: DiskImage) -> Result<PathBuf> {
+pub(crate) fn disk_image(work: &Path, image: &Path, step: DiskImage) -> Result<PathBuf> {
     let overlay = work.join(OVERLAY);
     let mut cmd = Command::new("qemu-img");
     match step {
@@ -895,7 +895,7 @@ fn built_kernel(target: &Path) -> Result<PathBuf> {
 }
 
 /// File contents so far; tolerates bytes that are not UTF-8.
-fn read_lossy(path: &Path) -> String {
+pub(crate) fn read_lossy(path: &Path) -> String {
     fs::read(path)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .unwrap_or_default()
@@ -918,7 +918,7 @@ impl Case {
     }
 }
 
-fn missing_of(groups: &[&[&'static str]], console: &str) -> Option<&'static str> {
+pub(crate) fn missing_of(groups: &[&[&'static str]], console: &str) -> Option<&'static str> {
     let mut rest = console;
     for message in groups.iter().copied().flatten() {
         match rest.split_once(message) {
