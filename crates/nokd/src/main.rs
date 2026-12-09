@@ -216,6 +216,7 @@ async fn open_api(
         kmsg: PathBuf::from("/dev/kmsg"),
         stopping: stopping.clone(),
         streams: service::StreamSlots::default(),
+        boot: boot.clone(),
     };
     server::serve(listener, tls, service, stopping.clone())
         .await

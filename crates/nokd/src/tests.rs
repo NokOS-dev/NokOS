@@ -9,8 +9,10 @@ use std::time::Duration;
 
 use nok_api::v1::management_service_client::ManagementServiceClient;
 use nok_api::v1::{
-    GetVersionRequest, LogSource, PowerOffRequest, RebootRequest, StreamLogsRequest,
+    GetBootTimelineRequest, GetVersionRequest, LogSource, PowerOffRequest, RebootRequest,
+    StreamLogsRequest,
 };
+use nok_common::boot::stage;
 use nok_telemetry::LogBuffer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -18,6 +20,7 @@ use tokio::sync::watch;
 use tonic::Code;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
+use crate::boot::Recorder;
 use crate::pki::{self, Paths};
 use crate::power::{Action, Power};
 use crate::server;
@@ -68,12 +71,20 @@ impl Node {
         let port = listener.local_addr().unwrap().port();
         let (stop, stopping) = watch::channel(false);
         let logs = LogBuffer::default();
+        let boot = dir.join("boot");
+        fs::create_dir_all(&boot).unwrap();
+        fs::write(boot.join("init"), "init.start 400000000\n").unwrap();
+        let boot = Recorder::new(Some(boot), dir.join("fpdt"), "boot-1".into(), || {
+            900_000_000
+        });
+        boot.record(stage::NOKD_START, "test");
         let service = Management {
             power: power.clone(),
             logs: logs.clone(),
             kmsg: dir.join("no-kmsg"),
             stopping: stopping.clone(),
             streams: StreamSlots::default(),
+            boot: Arc::new(boot),
         };
         let server = tokio::spawn(async move {
             server::serve(listener, tls, service, stopping)
@@ -207,7 +218,41 @@ async fn certificate_without_role_is_refused() {
     assert_eq!(error.code(), Code::Unauthenticated);
     let error = client.reboot(RebootRequest {}).await.unwrap_err();
     assert_eq!(error.code(), Code::Unauthenticated);
+    let error = client
+        .get_boot_timeline(GetBootTimelineRequest {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unauthenticated);
     assert!(node.power.requests.lock().unwrap().is_empty());
+    node.stop().await;
+}
+
+#[tokio::test]
+async fn readers_get_the_boot_timeline() {
+    let node = Node::start("timeline", FakePower::default()).await;
+    let reader = node.client_cert("reader");
+    let mut client = node.connect(Some(&reader)).await.unwrap();
+    let timeline = client
+        .get_boot_timeline(GetBootTimelineRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(timeline.boot_id, "boot-1");
+    let stages: Vec<_> = timeline
+        .stages
+        .iter()
+        .map(|s| (s.name.as_str(), s.since_boot_ns, s.detail.as_str()))
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            ("kernel", 0, ""),
+            ("init.start", 400_000_000, ""),
+            ("nokd.start", 900_000_000, "test"),
+        ]
+    );
+    assert!(!timeline.clock_synchronized);
+    assert!(timeline.boot_unix_ns > 0);
     node.stop().await;
 }
 

@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use nok_telemetry::LogBuffer;
+use nokd::boot::Recorder;
 use nokd::pki::{self, Paths};
 use nokd::power::{Action, Power};
 use nokd::server;
@@ -69,12 +70,24 @@ impl Node {
         let (stop, stopping) = watch::channel(false);
         let power = FakePower::default();
         let logs = LogBuffer::default();
+        let boot = dir.join("boot");
+        fs::create_dir_all(&boot).unwrap();
+        fs::write(
+            boot.join("init"),
+            "init.start 400000000\nstate.done 880000000 disk\n",
+        )
+        .unwrap();
+        let boot = Recorder::new(Some(boot), dir.join("fpdt"), "boot-1".into(), || {
+            1_950_000_000
+        });
+        boot.record("network.up", "eth0 10.0.2.15/24");
         let service = Management {
             power: power.clone(),
             logs: logs.clone(),
             kmsg: dir.join("no-kmsg"),
             stopping: stopping.clone(),
             streams: StreamSlots::default(),
+            boot: Arc::new(boot),
         };
         let server = tokio::spawn(async move {
             server::serve(listener, tls, service, stopping)
