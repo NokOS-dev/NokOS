@@ -1,6 +1,6 @@
 # 개발 가이드
 
-새 개발자가 이 문서만 보고 빌드와 테스트를 돌릴 수 있게 하는 것이 목표입니다 (Phase 0 완료 기준).
+새 개발자가 이 문서만 보고 빌드와 테스트를 돌릴 수 있게 하는 것이 목표입니다 (Phase 0 완료 기준). 코드를 고치는 사람을 위한 문서입니다. 디스크 이미지를 만들어 켜고 nokctl로 다루는 순서는 [빌드·실행 가이드](guide.md)를 보세요.
 
 ## 1. 준비물
 
@@ -66,6 +66,8 @@ cargo xtask vm --kernel bzImage --dry-run         # QEMU 명령만 출력
 cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 UEFI(OVMF)로 부팅
 ```
 
+`--config-drive drive.img`는 설정 드라이브를 두 번째 디스크로 붙이고, `--api-port 50443`은 VM의 관리 API를 이 컴퓨터의 127.0.0.1에만 엽니다. 디스크 이미지를 켜서 nokctl로 접속하는 전체 순서는 [빌드·실행 가이드](guide.md#6-qemu로-실행-linux-kvm)에 있습니다.
+
 `/dev/kvm`이 있으면 KVM 가속, 없으면 TCG(소프트웨어 에뮬레이션)로 실행합니다. `--kernel` 없이 `--disk`만 주면 `cargo xtask ovmf`로 복사한 펌웨어가 디스크를 부팅합니다. 디스크 이미지를 만드는 방법은 아래 "디스크 이미지 (WBS 1.9)"를 참고하세요. 디스크에 쓰므로 이미지를 지키려면 qcow2 overlay(`qemu-img create -f qcow2 -F raw -b nokos.img node.qcow2`)를 씁니다.
 
 ## 5. xtask 명령 현황
@@ -73,7 +75,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 | 명령 | 상태 | KVM 필요 |
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
-| `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅) | 권장 (없으면 TCG) |
+| `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅. `--config-drive`, `--api-port`) | 권장 (없으면 TCG) |
 | `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서(열여덟 번 부팅). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask test boot-loop` | 동작: 디스크 이미지를 UEFI로 100번 부팅하고(매번 전원 차단), 디스크를 키운 뒤 5번 더 부팅. STATE 유지 확인, 부팅 단계별 통계(WBS 1.13). e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 필요 (서버에서만) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
@@ -84,7 +86,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 | `cargo xtask proto` | 동작: 관리 API의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
 | `cargo xtask builder image / run` | 동작 | - |
 | `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7) | **필수** |
-| `rootfs`, `uki`, `disk`, `bench` | Phase 1 이후 | |
+| `uki`, `bench` | Phase 4, 5 | |
 
 ### 노드 네트워크 (WBS 1.6)
 
@@ -139,45 +141,7 @@ cargo xtask vm --kernel bzImage --initrd initramfs.cpio --disk drive.img
 
 ### 관리 API 인증서 (#48)
 
-디스크 이미지로 켠 노드는 설정 드라이브의 `pki/` 폴더에서 관리 API 인증서를 받습니다. 인증서와 키는 운영자가 만듭니다.
-
-| 드라이브의 파일 | 내용 | 노드에 두는 곳 |
-|---|---|---|
-| `pki/ca.crt` | **클라이언트 인증서**를 서명한 CA | `/var/lib/nok/pki/ca.crt` (0644) |
-| `pki/node.crt` | 노드 인증서. SAN에 nokctl `--node`로 쓸 이름이나 주소 | `/var/lib/nok/pki/node.crt` (0644) |
-| `pki/node.key` | 노드 개인 키 | `/var/lib/nok/pki/node.key` (0600) |
-
-OpenSSL 3으로 만드는 예입니다. CA 하나로 노드 인증서와 클라이언트 인증서를 모두 서명합니다. macOS의 `openssl`(LibreSSL)이 만든 EC 키는 약 256개에 하나꼴로 노드가 읽지 못하므로 OpenSSL 3을 권합니다.
-
-```sh
-# CA
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
-  -subj "/CN=nokos ca" -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.crt
-# 노드 인증서
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
-  -subj "/CN=node-1" -keyout node.key -out node.csr
-printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:node-1,IP:10.0.0.5\n' > node.ext
-openssl x509 -req -in node.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -sha256 \
-  -extfile node.ext -out node.crt
-# 클라이언트 인증서: 이름과 권한(reader, operator, admin)
-openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
-  -subj "/CN=alice" -keyout client.key -out client.csr
-printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:nokos:user:alice,URI:urn:nokos:role:admin\n' > client.ext
-openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -sha256 \
-  -extfile client.ext -out client.crt
-chmod 600 client.key
-
-# 설정 드라이브
-mkfs.fat -C -n NOKCONFIG drive.img 1024
-mcopy -i drive.img config.yaml ::config.yaml
-mmd -i drive.img ::pki
-mcopy -i drive.img ca.crt node.crt node.key ::pki/
-
-# nokctl: ~/.config/nokos에 ca.crt(노드 인증서를 서명한 CA), client.crt, client.key
-mkdir -p ~/.config/nokos
-cp ca.crt client.crt client.key ~/.config/nokos/
-nokctl --node 10.0.0.5 version
-```
+디스크 이미지로 켠 노드는 설정 드라이브의 `pki/` 폴더(`ca.crt`, `node.crt`, `node.key`)에서 관리 API 인증서를 받아 `/var/lib/nok/pki`에 둡니다. 인증서를 만드는 OpenSSL 명령과 드라이브 만들기는 [빌드·실행 가이드](guide.md#5-인증서-만들기)에 있습니다. 아래는 노드의 규칙입니다.
 
 - **적용:** nokd는 부팅 때 관리 API를 열기 전에 드라이브를 한 번 읽습니다. 세 파일이 모두 있고, TLS 설정을 만들어 보아 쓸 수 있을 때만 노드에 복사합니다(파일마다 원자적 쓰기). 내용이 같으면 쓰지 않습니다.
 - **잘못된 경우:** 일부만 있거나, 64KiB보다 크거나, 키와 인증서의 짝이 맞지 않으면 아무것도 바꾸지 않습니다. 오류를 로그에 남기고 있던 인증서를 씁니다. `config.yaml`은 이와 상관없이 따로 적용합니다.
@@ -239,32 +203,10 @@ cargo xtask builder run cargo xtask ovmf          # target/ovmf (시험용 펌�
 
 ### nokctl (WBS 1.11)
 
-```sh
-nokctl version                                   # nokctl 버전
-nokctl --node node1 version                      # 노드의 nokd 버전도 표시
-nokctl --node node1 logs nokd --tail 50          # 지난 로그 (kernel, nok-init, nokd)
-nokctl --node node1 logs kernel --follow         # 새 로그를 계속 보기
-nokctl --node node1 reboot                       # 노드 이름을 입력해야 실행
-nokctl --node node1 poweroff --yes               # 묻지 않고 실행 (자동화용)
-nokctl --node node1 boot-timeline                # 부팅 단계별 시각 (아래 참고)
-```
+명령, 옵션, 인증서 파일의 기본 경로, 종료 코드는 [빌드·실행 가이드](guide.md#8-nokctl)에 있습니다. 아래는 구현 규칙입니다.
 
-노드 주소는 `이름`, `이름:포트`, `IPv6`, `[IPv6]:포트`로 적습니다. 기본 포트는 50443입니다. 노드 인증서에 이 이름이나 주소가 들어 있어야 합니다. 항상 mTLS로 접속하며, 인증서 검증을 끄는 방법은 없습니다.
-
-| 파일 | 기본 경로 | 옵션 |
-|---|---|---|
-| 노드 인증서를 서명한 CA | `~/.config/nokos/ca.crt` | `--ca` |
-| 내 인증서 | `~/.config/nokos/client.crt` | `--cert` |
-| 내 개인 키 (권한 0600) | `~/.config/nokos/client.key` | `--key` |
-
-| 종료 코드 | 뜻 |
-|---|---|
-| 0 | 성공 |
-| 1 | 노드가 오류를 돌려줌, 또는 출력 실패 |
-| 2 | 잘못된 사용법, 확인하지 않음, 인증서 파일 문제 |
-| 3 | 접속 실패. 인증서가 맞지 않는 경우도 포함 |
-| 4 | 권한 부족, 또는 인증서에 이름이나 권한이 없음 |
-| 5 | 제한 시간 초과 |
+- 항상 mTLS로 접속하며, 인증서 검증을 끄는 방법은 없습니다. 노드 인증서의 SAN에 `--node`의 이름이나 주소가 있어야 합니다.
+- 메시지 크기, 접속·응답 제한 시간은 `crates/nokctl/src/client.rs`에 있습니다.
 
 재부팅이나 전원 차단 중에 연결이 끊기거나 시간이 초과되면, 노드가 요청을 실행했는지 알 수 없습니다. 오류에 그렇게 표시합니다.
 
