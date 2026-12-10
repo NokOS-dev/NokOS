@@ -6,9 +6,14 @@ NokOS는 Rust로 작성한 **쿠버네티스 워커 노드 전용 불변 OS**입
 
 ## 현재 상태
 
-**Phase 1 (부팅 가능한 최소 OS)** 개발 중입니다. `nok-init`이 가상 머신에서 PID 1로 부팅해 초기 마운트와 로그까지 처리합니다(NokOS 커널 사용). 아직 설치할 수 있는 디스크 이미지는 없습니다.
+**Phase 1 (부팅 가능한 최소 OS)** 의 작업(WBS 1.1~1.14)을 마쳤습니다. QEMU(UEFI)에서 부팅되는 디스크 이미지가 있습니다.
 
-Phase 0의 작업(WBS 0.1~0.7)은 끝났습니다. 남은 것은 완료 기준 확인(새 개발자가 문서만 보고 1시간 안에 빌드와 테스트 실행)입니다.
+- 읽기 전용 erofs 루트, Rust PID 1(`nok-init`), STATE 파티션(`/var`) 자동 포맷·확장
+- `nokd`: 설정 드라이브, DHCP·정적 IP, SNTP, mTLS 관리 API, 부팅 타임라인
+- `nokctl`: 버전, 로그, 부팅 타임라인, 재부팅, 전원 끄기
+- 쿠버네티스(컨테이너 런타임, CRI)는 아직 없습니다(Phase 2·3). 커널에 virtio 드라이버만 있어 실제 장비에서는 아직 부팅되지 않습니다.
+
+Phase 1 완료 기준(G1)의 점검표는 [빌드·실행 가이드 11절](docs/guide.md#11-phase-1-완료-기준-g1-점검표)에 있습니다.
 
 ## 빠른 시작
 
@@ -17,14 +22,15 @@ cargo test --workspace
 cargo xtask build        # nok-init, nokd, nokctl을 musl 정적 바이너리로 빌드
 ```
 
-자세한 내용은 [개발 가이드](docs/development.md)를 보세요.
+디스크 이미지를 만들어 켜려면 [빌드·실행 가이드](docs/guide.md)를, 코드를 고치려면 [개발 가이드](docs/development.md)를 보세요.
 
 > **macOS의 `openssl`(LibreSSL)로 만든 EC 키:** 약 256개에 1개꼴로 nokd와 nokctl이 읽지 못합니다. 그런 키는 다시 만들거나, OpenSSL 3으로 만드세요. 시험은 이런 키를 알아서 다시 만듭니다.
 
 ## 문서
 
+- [빌드·실행 가이드](docs/guide.md) — 디스크 이미지 빌드, 설정 드라이브, 인증서, QEMU 실행, nokctl, 문제 해결
 - [개발 계획서](docs/plan.md) — 목표, 아키텍처, 로드맵, WBS
-- [개발 가이드](docs/development.md) — 빌드, 테스트, 빌더 컨테이너, VM 실행, 테스트 클러스터, CI
+- [개발 가이드](docs/development.md) — 개발 환경, 테스트, 빌더 컨테이너, 내부 동작, 테스트 클러스터, CI
 - [자체 호스팅 러너 보안](docs/ci-runner-security.md)
 - [아키텍처 결정 기록(ADR)](docs/adr/) — 초기 13건 중 12건 승인(004는 Phase 2 초 결정), 새 결정은 [템플릿](docs/adr/000-template.md)을 복사해 작성
 
