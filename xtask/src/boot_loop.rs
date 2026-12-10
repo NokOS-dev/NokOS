@@ -159,7 +159,7 @@ pub fn run(options: Options) -> Result<()> {
     let e2fsck = e2fsck(&work)?;
     let ntp_port = test_ntp::start()?;
     let config = CONFIG.replace("@NTP@", &ntp_port.to_string());
-    let drive = test_vm::config_drive(&work, "boot-loop", &config)?;
+    let drive = test_vm::config_drive(&work, "boot-loop", &config, None)?;
     // Each round starts from the template, unless `keep_vars` carries the
     // firmware variables over like on one real machine.
     let vars = work.join("vars.fd");
