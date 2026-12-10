@@ -99,14 +99,14 @@ mod linux {
                 tracing::info!("no configuration drive labelled {label}: using defaults");
                 return None;
             }
-            Ok((_, Some((device, data)))) => match schema::parse(&data) {
+            Ok((_, Some(drive))) => match schema::parse(&drive.config) {
                 Ok(config) => {
                     tracing::info!(
-                        source = format!("/dev/{device}"),
+                        source = format!("/dev/{}", drive.device),
                         "machine configuration loaded: {}",
                         describe(&config)
                     );
-                    save(&data);
+                    save(&drive.config);
                     return Some(config);
                 }
                 Err(e) => e.to_string(),
