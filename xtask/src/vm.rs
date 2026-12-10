@@ -300,4 +300,26 @@ mod tests {
         assert!(line.contains("-drive if=virtio,format=raw,file=drive.img"));
         assert_eq!(line.matches("bootindex").count(), 1);
     }
+
+    #[test]
+    fn the_api_is_opened_on_this_machine_only() {
+        let opts = DirectBoot {
+            arch: Arch::X86_64,
+            kernel: Some(Path::new("k")),
+            firmware: None,
+            initrd: None,
+            disk: None,
+            config_drive: None,
+            append: "",
+            memory_mb: 512,
+            serial_log: None,
+            forward: Some(Forward::api(50999)),
+            reboot: false,
+        };
+        let line = render(&direct_boot_command(&opts));
+        assert!(
+            line.contains("-netdev user,id=n0,hostfwd=tcp:127.0.0.1:50999-:50443 "),
+            "{line}"
+        );
+    }
 }
