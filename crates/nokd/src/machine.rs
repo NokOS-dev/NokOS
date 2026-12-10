@@ -290,6 +290,17 @@ mod tests {
     }
 
     #[test]
+    fn certificates_of_the_drive_win_over_the_options() {
+        let given = pki::Paths::in_dir(std::path::Path::new("/etc/test"));
+        assert_eq!(pki_paths(false, given.clone()), (given.clone(), false));
+        assert_eq!(pki_paths(true, given), (pki::Paths::system(), true));
+        assert_eq!(
+            pki_paths(true, pki::Paths::system()),
+            (pki::Paths::system(), false)
+        );
+    }
+
+    #[test]
     fn description_names_the_parts() {
         let config = config("version: 1\nnetwork: {ipv4: {address: 10.0.2.88/24}}\n");
         assert_eq!(

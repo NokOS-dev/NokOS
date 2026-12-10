@@ -101,3 +101,79 @@ fn read_one(dir: &Path, file: &'static str) -> Result<Option<Vec<u8>>, PkiFilesE
     }
     Ok(Some(data))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("nok-config-pki-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_all(dir: &Path) {
+        fs::write(dir.join(CA), b"ca").unwrap();
+        fs::write(dir.join(CERT), b"cert").unwrap();
+        fs::write(dir.join(KEY), b"k3y").unwrap();
+    }
+
+    #[test]
+    fn all_three_files_are_read() {
+        let dir = dir("all");
+        write_all(&dir);
+        let files = read(&dir).unwrap().unwrap();
+        assert_eq!(files.ca, b"ca");
+        assert_eq!(files.cert, b"cert");
+        assert_eq!(files.key.expose(), "k3y");
+        let shown = format!("{files:?}");
+        assert!(
+            shown.contains("ca: 2 bytes") && !shown.contains("k3y"),
+            "{shown}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_files_and_no_folder_are_nothing() {
+        let dir = dir("none");
+        assert!(read(&dir).unwrap().is_none());
+        assert!(read(&dir.join("missing")).unwrap().is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn some_of_the_files_are_refused() {
+        let dir = dir("some");
+        for (gone, expected) in [(CA, CA), (CERT, CERT), (KEY, KEY)] {
+            write_all(&dir);
+            fs::remove_file(dir.join(gone)).unwrap();
+            match read(&dir) {
+                Err(PkiFilesError::Missing { file }) => assert_eq!(file, expected),
+                other => panic!("{gone}: {other:?}"),
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn large_files_and_binary_keys_are_refused() {
+        let dir = dir("bad");
+        write_all(&dir);
+        fs::write(dir.join(CERT), vec![b'a'; MAX_FILE as usize + 1]).unwrap();
+        assert!(matches!(
+            read(&dir),
+            Err(PkiFilesError::TooLarge { file: CERT })
+        ));
+        write_all(&dir);
+        fs::write(dir.join(KEY), [0xff, 0xfe]).unwrap();
+        let error = read(&dir).unwrap_err();
+        assert!(matches!(error, PkiFilesError::NotText { file: KEY }));
+        assert_eq!(error.to_string(), "pki/node.key is not a PEM text file");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

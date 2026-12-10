@@ -201,6 +201,72 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn files_of(dir: &Path, ca: &str, node: &str) -> PkiFiles {
+        PkiFiles {
+            ca: fs::read(dir.join(format!("{ca}.crt"))).unwrap(),
+            cert: fs::read(dir.join(format!("{node}.crt"))).unwrap(),
+            key: nok_config::Secret::new(
+                fs::read_to_string(dir.join(format!("{node}.key"))).unwrap(),
+            ),
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().mode() & 0o777
+    }
+
+    #[test]
+    fn good_certificates_are_kept_once() {
+        use crate::test_pki::{make_ca, make_cert};
+        let made = std::env::temp_dir().join(format!("nokd-install-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&made);
+        fs::create_dir_all(&made).unwrap();
+        make_ca(&made, "ca");
+        make_cert(&made, "ca", "node", "serverAuth", "IP:127.0.0.1");
+        make_cert(&made, "ca", "other", "serverAuth", "IP:127.0.0.1");
+        let dir = made.join("var-lib-nok").join("pki");
+        let files = files_of(&made, "ca", "node");
+
+        // Wrong ones change nothing, not even the folder.
+        let mut mixed = files.clone();
+        mixed.key = files_of(&made, "ca", "other").key;
+        assert!(matches!(install(&dir, &mixed), Err(PkiError::Unusable(_))));
+        let mut broken = files.clone();
+        broken.cert = b"not a certificate".to_vec();
+        assert!(install(&dir, &broken).is_err());
+        assert!(!dir.exists());
+
+        assert_eq!(install(&dir, &files).unwrap(), Installed::Written);
+        let paths = Paths::in_dir(&dir);
+        assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(&paths.key), 0o600);
+        assert_eq!(fs::read(&paths.cert).unwrap(), files.cert);
+        assert!(load(&paths).is_ok());
+        assert_eq!(install(&dir, &files).unwrap(), Installed::Unchanged);
+
+        // A key with a wrong mode is written again.
+        fs::set_permissions(&paths.key, Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(install(&dir, &files).unwrap(), Installed::Written);
+        assert_eq!(mode(&paths.key), 0o600);
+
+        // A wrong replacement keeps the ones that work.
+        assert!(install(&dir, &mixed).is_err());
+        assert_eq!(fs::read(&paths.key).unwrap(), files.key.expose().as_bytes());
+
+        let replaced = files_of(&made, "ca", "other");
+        assert_eq!(install(&dir, &replaced).unwrap(), Installed::Written);
+        assert_eq!(fs::read(&paths.cert).unwrap(), replaced.cert);
+        fs::remove_dir_all(&made).unwrap();
+    }
+
+    #[test]
+    fn system_paths_are_the_defaults_of_nokd() {
+        let system = Paths::system();
+        assert_eq!(system.ca, Path::new(DEFAULT_CA));
+        assert_eq!(system.cert, Path::new(DEFAULT_CERT));
+        assert_eq!(system.key, Path::new(DEFAULT_KEY));
+    }
+
     #[test]
     fn hint_is_added_only_for_key_errors() {
         let key = "failed to parse private key as RSA, ECDSA, or EdDSA";
