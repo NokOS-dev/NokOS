@@ -67,6 +67,17 @@ pub struct Forward<'a> {
     pub guest: &'a str,
 }
 
+impl Forward<'static> {
+    /// The management API of nokd (port 50443) at the address the VM gets by
+    /// DHCP from QEMU.
+    pub fn api(host_port: u16) -> Self {
+        Self {
+            host_port,
+            guest: ":50443",
+        }
+    }
+}
+
 pub fn kvm_available() -> bool {
     std::fs::OpenOptions::new()
         .read(true)

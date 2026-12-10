@@ -106,6 +106,14 @@ enum Cmd {
         /// Raw or qcow2 disk image attached as virtio-blk.
         #[arg(long)]
         disk: Option<PathBuf>,
+        /// Configuration drive: a raw FAT image labelled NOKCONFIG with
+        /// config.yaml and pki/, attached as a second disk.
+        #[arg(long)]
+        config_drive: Option<PathBuf>,
+        /// Make the management API of the VM reachable on 127.0.0.1:<PORT>
+        /// of this machine, for nokctl --node 127.0.0.1:<PORT>.
+        #[arg(long)]
+        api_port: Option<u16>,
         /// Extra kernel command line arguments.
         #[arg(long, default_value = "")]
         append: String,
@@ -190,6 +198,8 @@ fn main() -> Result<()> {
             kernel,
             initrd,
             disk,
+            config_drive,
+            api_port,
             append,
             memory_mb,
             dry_run,
@@ -216,11 +226,11 @@ fn main() -> Result<()> {
                     .map(|code| vm::Firmware { code, vars: &vars }),
                 initrd: initrd.as_deref(),
                 disk: disk.as_deref(),
-                config_drive: None,
+                config_drive: config_drive.as_deref(),
                 append: &append,
                 memory_mb,
                 serial_log: None,
-                forward: None,
+                forward: api_port.map(vm::Forward::api),
                 reboot: false,
             });
             if dry_run {
