@@ -437,18 +437,104 @@ const CASES: &[Case] = &[
         image: Some(DiskImage::Grown),
         absent: &["formatting"],
     },
+    // The certificates of the configuration drive open the management API of
+    // the disk image (#48), and nokctl reaches it from outside.
+    Case {
+        name: "disk-pki",
+        var: DISK_GROWN_KEPT,
+        service: &[
+            "nokd started",
+            "management API certificates installed",
+            "management API listening",
+        ],
+        messages: DISK_NOKD_STOPS,
+        end: Some("guest-reset"),
+        outside: Some("10.0.2.15/24"),
+        state: None,
+        image: Some(DiskImage::Again),
+        absent: &[
+            "formatting",
+            "management API certificates not used",
+            "management API closed",
+        ],
+    },
+    // Without certificates on the drive, the ones kept on STATE are used.
+    Case {
+        name: "disk-pki-kept",
+        var: DISK_GROWN_KEPT,
+        service: &["nokd started", "management API listening"],
+        messages: DISK_NOKD_STOPS,
+        end: Some("guest-reset"),
+        outside: Some("10.0.2.15/24"),
+        state: None,
+        image: Some(DiskImage::Again),
+        absent: &[
+            "formatting",
+            "management API certificates",
+            "management API closed",
+        ],
+    },
 ];
 
-/// Configuration drives for some boots; `@NTP@` is the port of [`test_ntp`].
-const DRIVES: &[(&str, &str)] = &[
-    (
-        "config",
-        "version: 1\n\
+/// `/var` on the disk image after `disk-grow`.
+const DISK_GROWN_KEPT: &[&str] = &[
+    "STATE partition /dev/vda6 (128 MiB)",
+    "checked /dev/vda6",
+    "/dev/vda6 mounted on /var",
+    "/var is on the STATE partition",
+];
+
+/// nokd on the disk image stops for a reboot asked through the management API.
+/// The number of mounts differs from the initramfs boots.
+const DISK_NOKD_STOPS: &[&str] = &[
+    "shutdown: Reboot requested",
+    "shutdown: stopping nokd",
+    "nokd stopping",
+    "nokd stopped",
+    "shutdown: nokd exited with code 0",
+    "shutdown: all processes ended",
+    "shutdown: unmounted ",
+    ", 0 failed",
+    "shutdown: reboot now",
+];
+
+/// A configuration drive for a boot.
+struct Drive {
+    /// The name of the boot.
+    name: &'static str,
+    /// `@NTP@` is the port of [`test_ntp`].
+    config: &'static str,
+    /// Whether the drive has the certificates of the test in `pki/`.
+    pki: bool,
+}
+
+/// The time server of the test, for boots that check the clock from outside.
+const TEST_TIME: &str = "version: 1\ntime:\n  servers: [\"10.0.2.2:@NTP@\"]\n";
+
+const DRIVES: &[Drive] = &[
+    Drive {
+        name: "config",
+        config: "version: 1\n\
          hostname: nokos-test-1\n\
          network:\n  ipv4:\n    address: 10.0.2.88/24\n    gateway: 10.0.2.2\n    dns: [10.0.2.3]\n\
          time:\n  servers: [\"10.0.2.2:@NTP@\"]\n",
-    ),
-    ("config-bad", "version: 1\nhostname: Not_A_Host_Name\n"),
+        pki: false,
+    },
+    Drive {
+        name: "config-bad",
+        config: "version: 1\nhostname: Not_A_Host_Name\n",
+        pki: false,
+    },
+    Drive {
+        name: "disk-pki",
+        config: TEST_TIME,
+        pki: true,
+    },
+    Drive {
+        name: "disk-pki-kept",
+        config: TEST_TIME,
+        pki: false,
+    },
 ];
 
 /// Never allowed on the console.
@@ -608,21 +694,33 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         case.name, files.ntp_port
     );
     let vars = files.work.join(format!("vars-{}.fd", case.name));
-    let drive = match DRIVES.iter().find(|(name, _)| *name == case.name) {
-        _ if case.image.is_some() => {
+    let config = DRIVES
+        .iter()
+        .find(|drive| drive.name == case.name)
+        .map(|drive| {
+            let config = drive.config.replace("@NTP@", &files.ntp_port.to_string());
+            config_drive(
+                files.work,
+                case.name,
+                &config,
+                drive.pki.then_some(files.pki),
+            )
+        })
+        .transpose()?;
+    // The disk image boots from the first disk and has the configuration drive
+    // as the second; the initramfs boots have only one disk.
+    let (drive, config) = match case.image {
+        Some(step) => {
             fs::copy(files.firmware.1, &vars)?;
-            case.image
-                .map(|step| disk_image(files.work, files.image, step))
-                .transpose()?
+            (Some(disk_image(files.work, files.image, step)?), config)
         }
-        Some((_, config)) => {
-            let config = config.replace("@NTP@", &files.ntp_port.to_string());
-            Some(config_drive(files.work, case.name, &config)?)
-        }
-        None => case
-            .state
-            .map(|step| state_disk(files.work, step))
-            .transpose()?,
+        None if config.is_some() => (config, None),
+        None => (
+            case.state
+                .map(|step| state_disk(files.work, step))
+                .transpose()?,
+            None,
+        ),
     };
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
@@ -633,7 +731,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         }),
         initrd: Some(files.initrd),
         disk: drive.as_deref(),
-        config_drive: None,
+        config_drive: config.as_deref(),
         append: &append,
         memory_mb: 512,
         serial_log: Some(log.clone()),
@@ -752,9 +850,18 @@ fn shutdown_reason(qmp: &str) -> Option<String> {
     Some(value.split('"').nth(1)?.to_owned())
 }
 
+/// The certificates a node takes from `pki/` on the drive (nok-config `pki`).
+const DRIVE_PKI: [&str; 3] = ["ca.crt", "node.crt", "node.key"];
+
 /// Makes a 1 MiB FAT disk labelled NOKCONFIG with `config.yaml`, using
-/// mkfs.fat and mtools.
-pub(crate) fn config_drive(work: &Path, name: &str, config: &str) -> Result<PathBuf> {
+/// mkfs.fat and mtools. With `pki`, the node's certificates in that folder go
+/// to `pki/` on the drive.
+pub(crate) fn config_drive(
+    work: &Path,
+    name: &str,
+    config: &str,
+    pki: Option<&Path>,
+) -> Result<PathBuf> {
     let image = work.join(format!("drive-{name}.img"));
     let text = work.join(format!("drive-{name}.yaml"));
     let _ = fs::remove_file(&image);
@@ -765,6 +872,18 @@ pub(crate) fn config_drive(work: &Path, name: &str, config: &str) -> Result<Path
     let mut copy = Command::new("mcopy");
     copy.arg("-i").arg(&image).arg(&text).arg("::config.yaml");
     util::run(copy)?;
+    if let Some(dir) = pki {
+        let mut mkdir = Command::new("mmd");
+        mkdir.arg("-i").arg(&image).arg("::pki");
+        util::run(mkdir)?;
+        let mut copy = Command::new("mcopy");
+        copy.arg("-i").arg(&image);
+        for file in DRIVE_PKI {
+            copy.arg(dir.join(file));
+        }
+        copy.arg("::pki/");
+        util::run(copy)?;
+    }
     Ok(image)
 }
 
@@ -1057,7 +1176,13 @@ mod tests {
         let images: Vec<_> = CASES.iter().filter_map(|c| c.image).collect();
         assert_eq!(
             images,
-            [DiskImage::First, DiskImage::Again, DiskImage::Grown]
+            [
+                DiskImage::First,
+                DiskImage::Again,
+                DiskImage::Grown,
+                DiskImage::Again,
+                DiskImage::Again
+            ]
         );
         let first = CASES.iter().position(|c| c.image.is_some()).unwrap();
         assert!(CASES[first..].iter().all(|c| c.image.is_some()));
@@ -1068,8 +1193,12 @@ mod tests {
 
     #[test]
     fn every_drive_belongs_to_a_boot() {
-        for (name, _) in DRIVES {
-            assert!(CASES.iter().any(|c| c.name == *name), "{name}");
+        for drive in DRIVES {
+            assert!(CASES.iter().any(|c| c.name == drive.name), "{}", drive.name);
+        }
+        // Only the disk image is booted with a drive that has certificates.
+        for drive in DRIVES.iter().filter(|d| d.pki) {
+            assert!(case(drive.name).image.is_some(), "{}", drive.name);
         }
     }
 

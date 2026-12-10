@@ -1,13 +1,15 @@
 //! The machine configuration: where nokd takes its settings from.
 //!
 //! The configuration drive wins over the command line options of nokd, which
-//! stay for tests and machines without a drive.
+//! stay for tests and machines without a drive. The drive may also hold the
+//! certificates of the management API (#48).
 
 use nok_config::{Hostname, MachineConfig};
 use nok_net::NodeNetwork;
 use nok_net::sntp::Server;
 
 use crate::network::{DEFAULT_NTP_SERVER, NetworkArgs};
+use crate::pki;
 
 /// The settings in use.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,24 +71,84 @@ pub fn describe(config: &MachineConfig) -> String {
     format!("hostname {hostname}, network {network}, {servers} time servers")
 }
 
+/// The certificates for the management API. Those of the configuration drive,
+/// kept in [`pki::DIR`], win over the options of nokd; the second value says
+/// whether the options were overridden.
+pub fn pki_paths(from_drive: bool, given: pki::Paths) -> (pki::Paths, bool) {
+    if !from_drive {
+        return (given, false);
+    }
+    let system = pki::Paths::system();
+    let overridden = given != system;
+    (system, overridden)
+}
+
 #[cfg(target_os = "linux")]
-pub use linux::{apply_hostname, load};
+pub use linux::{apply_hostname, prepare};
 
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io::Read;
     use std::path::Path;
 
+    use nok_config::pki::PkiFiles;
     use nok_config::{Hostname, MachineConfig, drive, schema};
 
-    use super::describe;
+    use super::{describe, pki_paths};
+    use crate::pki;
 
     /// The last configuration that was used; read when a new one is wrong.
     const LAST_GOOD: &str = "/var/lib/nok/config.yaml";
+    /// Written by nok-init when `/var` is a tmpfs (crates/nok-init/src/state.rs).
+    const VAR_IN_MEMORY: &str = "/run/nok/var-in-memory";
 
-    /// The configuration from the drive. A wrong one is never used, not even in
-    /// part: the last good one is used instead, or else the defaults.
-    pub fn load() -> Option<MachineConfig> {
+    /// Reads the configuration drive once, keeps its certificates, and returns
+    /// the configuration and the certificates for the management API.
+    pub fn prepare(given: pki::Paths) -> (Option<MachineConfig>, pki::Paths) {
+        let (config, found) = load();
+        let from_drive = found.is_some_and(|(device, files)| install_pki(&device, &files));
+        let (paths, overridden) = pki_paths(from_drive, given);
+        if overridden {
+            tracing::warn!(
+                "--ca, --cert and --key ignored: the configuration drive has certificates"
+            );
+        }
+        (config, paths)
+    }
+
+    /// Whether the certificates of the drive are in [`pki::DIR`] now. Wrong ones
+    /// change nothing.
+    fn install_pki(device: &str, files: &PkiFiles) -> bool {
+        let source = format!("/dev/{device}");
+        match pki::install(Path::new(pki::DIR), files) {
+            Ok(installed) => {
+                match installed {
+                    pki::Installed::Written => {
+                        tracing::info!(source, "management API certificates installed");
+                    }
+                    pki::Installed::Unchanged => {
+                        tracing::info!(source, "management API certificates unchanged");
+                    }
+                }
+                if Path::new(VAR_IN_MEMORY).exists() {
+                    tracing::warn!(
+                        "/var is in memory: the management API certificates are not kept \
+                         after a reboot"
+                    );
+                }
+                true
+            }
+            Err(e) => {
+                tracing::error!(source, "management API certificates not used: {e}");
+                false
+            }
+        }
+    }
+
+    /// The configuration from the drive, and its certificates if it has good
+    /// ones. A wrong configuration is never used, not even in part: the last
+    /// good one is used instead, or else the defaults.
+    fn load() -> (Option<MachineConfig>, Option<(String, PkiFiles)>) {
         let label = std::fs::read_to_string("/proc/cmdline")
             .map_err(|e| e.to_string())
             .and_then(|cmdline| drive::label_from_cmdline(&cmdline));
@@ -94,24 +156,41 @@ mod linux {
             let found = drive::read(&label).map_err(|e| e.to_string())?;
             Ok((label, found))
         });
+        let config = config(&found);
+        let mut certificates = None;
+        if let Ok((_, Some(drive))) = &found {
+            match &drive.pki {
+                Ok(files) => {
+                    certificates = files.clone().map(|files| (drive.device.clone(), files));
+                }
+                Err(e) => tracing::error!(
+                    source = format!("/dev/{}", drive.device),
+                    "management API certificates not used: {e}"
+                ),
+            }
+        }
+        (config, certificates)
+    }
+
+    fn config(found: &Result<(String, Option<drive::Drive>), String>) -> Option<MachineConfig> {
         let problem = match found {
             Ok((label, None)) => {
                 tracing::info!("no configuration drive labelled {label}: using defaults");
                 return None;
             }
-            Ok((_, Some((device, data)))) => match schema::parse(&data) {
+            Ok((_, Some(drive))) => match schema::parse(&drive.config) {
                 Ok(config) => {
                     tracing::info!(
-                        source = format!("/dev/{device}"),
+                        source = format!("/dev/{}", drive.device),
                         "machine configuration loaded: {}",
                         describe(&config)
                     );
-                    save(&data);
+                    save(&drive.config);
                     return Some(config);
                 }
                 Err(e) => e.to_string(),
             },
-            Err(e) => e,
+            Err(e) => e.clone(),
         };
         tracing::error!("machine configuration not used: {problem}");
         let last = last_good()?;
@@ -208,6 +287,17 @@ mod tests {
             "time.cloudflare.com:123"
         );
         assert!(ignored.is_empty());
+    }
+
+    #[test]
+    fn certificates_of_the_drive_win_over_the_options() {
+        let given = pki::Paths::in_dir(std::path::Path::new("/etc/test"));
+        assert_eq!(pki_paths(false, given.clone()), (given.clone(), false));
+        assert_eq!(pki_paths(true, given), (pki::Paths::system(), true));
+        assert_eq!(
+            pki_paths(true, pki::Paths::system()),
+            (pki::Paths::system(), false)
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::Context;
 use clap::Parser;
 use nok_common::boot::stage;
+use nok_config::MachineConfig;
 use nok_telemetry::LogBuffer;
 use nokd::network::NetworkArgs;
 use nokd::{boot, machine, pki, power, server, service};
@@ -33,14 +34,15 @@ struct Args {
     /// Address of the management API.
     #[arg(long, default_value = "[::]:50443")]
     listen: SocketAddr,
-    /// CA that signs client certificates (PEM).
-    #[arg(long, default_value = "/var/lib/nok/pki/ca.crt")]
+    /// CA that signs client certificates (PEM). Certificates on the
+    /// configuration drive win over these three options.
+    #[arg(long, default_value = pki::DEFAULT_CA)]
     ca: PathBuf,
     /// Certificate of this node (PEM).
-    #[arg(long, default_value = "/var/lib/nok/pki/node.crt")]
+    #[arg(long, default_value = pki::DEFAULT_CERT)]
     cert: PathBuf,
     /// Private key of this node (PEM, mode 0600).
-    #[arg(long, default_value = "/var/lib/nok/pki/node.key")]
+    #[arg(long, default_value = pki::DEFAULT_KEY)]
     key: PathBuf,
     #[command(flatten)]
     network: NetworkArgs,
@@ -69,13 +71,23 @@ async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
     let boot = Arc::new(boot::Recorder::system(power::started_by_init()));
     boot.record(stage::NOKD_START, env!("CARGO_PKG_VERSION"));
 
+    let given = pki::Paths {
+        ca: args.ca.clone(),
+        cert: args.cert.clone(),
+        key: args.key.clone(),
+    };
+    // The configuration drive is read once, before the management API opens,
+    // so that its certificates are used from the start.
+    let (config, pki_paths) = prepare(given).await;
+
     let (stop, stopping) = watch::channel(false);
     let network = tokio::spawn(network(
         args.network.clone(),
+        config,
         boot.clone(),
         stopping.clone(),
     ));
-    let api = tokio::spawn(management_api(args, logs, boot, stopping));
+    let api = tokio::spawn(management_api(args.listen, pki_paths, logs, boot, stopping));
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
@@ -92,22 +104,38 @@ async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The machine configuration and the certificates of the management API. Only
+/// nokd started by nok-init reads the configuration drive.
+async fn prepare(given: pki::Paths) -> (Option<MachineConfig>, pki::Paths) {
+    if !power::started_by_init() {
+        return (None, given);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let fallback = given.clone();
+        tokio::task::spawn_blocking(move || machine::prepare(given))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!("reading the machine configuration failed: {e}");
+                (None, fallback)
+            })
+    }
+    #[cfg(not(target_os = "linux"))]
+    (None, given)
+}
+
 /// Keeps the node network working. Wrong settings leave it off but never end
 /// nokd.
-async fn network(args: NetworkArgs, boot: Arc<boot::Recorder>, stopping: watch::Receiver<bool>) {
+async fn network(
+    args: NetworkArgs,
+    config: Option<MachineConfig>,
+    boot: Arc<boot::Recorder>,
+    stopping: watch::Receiver<bool>,
+) {
     if !power::started_by_init() {
         tracing::warn!("not started by nok-init: the network is left alone");
         return;
     }
-    #[cfg(target_os = "linux")]
-    let config = tokio::task::spawn_blocking(machine::load)
-        .await
-        .unwrap_or_else(|e| {
-            tracing::error!("reading the machine configuration failed: {e}");
-            None
-        });
-    #[cfg(not(target_os = "linux"))]
-    let config = None;
     let (
         machine::Settings {
             hostname,
@@ -176,14 +204,15 @@ async fn record_time_sync(mut synced: watch::Receiver<bool>, boot: &boot::Record
 /// Keeps the management API open. Problems such as missing certificates keep it
 /// closed but never end nokd, which has other work to do.
 async fn management_api(
-    args: Args,
+    listen: SocketAddr,
+    paths: pki::Paths,
     logs: LogBuffer,
     boot: Arc<boot::Recorder>,
     mut stopping: watch::Receiver<bool>,
 ) {
     let mut last_error = String::new();
     while !*stopping.borrow() {
-        if let Err(e) = open_api(&args, &logs, &boot, &stopping).await {
+        if let Err(e) = open_api(listen, &paths, &logs, &boot, &stopping).await {
             let error = format!("{e:#}");
             // Logged once for each new problem, not at every retry.
             if error != last_error {
@@ -196,20 +225,17 @@ async fn management_api(
 }
 
 async fn open_api(
-    args: &Args,
+    listen: SocketAddr,
+    paths: &pki::Paths,
     logs: &LogBuffer,
     boot: &Arc<boot::Recorder>,
     stopping: &watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
-    let tls = pki::load(&pki::Paths {
-        ca: args.ca.clone(),
-        cert: args.cert.clone(),
-        key: args.key.clone(),
-    })?;
-    let listener = TcpListener::bind(args.listen)
+    let tls = pki::load(paths)?;
+    let listener = TcpListener::bind(listen)
         .await
-        .with_context(|| format!("listen on {}", args.listen))?;
-    boot.record(stage::API_OPEN, &args.listen.to_string());
+        .with_context(|| format!("listen on {listen}"))?;
+    boot.record(stage::API_OPEN, &listen.to_string());
     let service = service::Management {
         power: power::NokInit,
         logs: logs.clone(),

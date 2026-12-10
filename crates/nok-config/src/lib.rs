@@ -2,6 +2,7 @@
 //! configuration drive.
 
 pub mod drive;
+pub mod pki;
 pub mod schema;
 pub mod secret;
 

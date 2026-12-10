@@ -1,5 +1,6 @@
 //! The configuration drive: a disk with a FAT file system, found by its label,
-//! holding `config.yaml`.
+//! holding `config.yaml` and, if given, the certificates of the management API
+//! in `pki/` (see [`crate::pki`]).
 
 /// Default label; `nok.config.label=` on the kernel command line changes it.
 pub const DEFAULT_LABEL: &str = "NOKCONFIG";
@@ -52,7 +53,7 @@ pub fn label_from_cmdline(cmdline: &str) -> Result<String, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::read;
+pub use linux::{Drive, DriveError, read};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -63,9 +64,21 @@ mod linux {
     use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 
     use super::{FILE, SECTOR, fat_label};
+    use crate::pki::{self, PkiFiles, PkiFilesError};
     use crate::schema::MAX_SIZE;
 
     const MOUNT_POINT: &str = "/run/nok/config-drive";
+
+    /// What a configuration drive holds.
+    #[derive(Debug)]
+    pub struct Drive {
+        /// Name under /dev, such as `vdb`.
+        pub device: String,
+        pub config: Vec<u8>,
+        /// The certificates in `pki/`, read on their own: a problem with them
+        /// does not stop the configuration.
+        pub pki: Result<Option<PkiFiles>, PkiFilesError>,
+    }
 
     #[derive(Debug, thiserror::Error)]
     pub enum DriveError {
@@ -81,9 +94,9 @@ mod linux {
         TooLarge { device: String },
     }
 
-    /// The configuration file on the disk labelled `label`, or `None` if no disk
-    /// has that label.
-    pub fn read(label: &str) -> Result<Option<(String, Vec<u8>)>, DriveError> {
+    /// The contents of the disk labelled `label`, or `None` if no disk has that
+    /// label.
+    pub fn read(label: &str) -> Result<Option<Drive>, DriveError> {
         let mut found = Vec::new();
         let entries = fs::read_dir("/sys/class/block").map_err(DriveError::List)?;
         for entry in entries.flatten() {
@@ -97,12 +110,21 @@ mod linux {
         }
         match found.as_slice() {
             [] => Ok(None),
-            [device] => Ok(Some((device.clone(), read_file(device)?))),
+            [device] => {
+                let (config, pki) = read_files(device)?;
+                Ok(Some(Drive {
+                    device: device.clone(),
+                    config,
+                    pki,
+                }))
+            }
             _ => Err(DriveError::Ambiguous(label.to_owned())),
         }
     }
 
-    fn read_file(device: &str) -> Result<Vec<u8>, DriveError> {
+    type Files = (Vec<u8>, Result<Option<PkiFiles>, PkiFilesError>);
+
+    fn read_files(device: &str) -> Result<Files, DriveError> {
         let mount_error = |source: io::Error| DriveError::Mount {
             device: device.to_owned(),
             source,
@@ -133,8 +155,10 @@ mod linux {
                     },
                 }
             });
+        let files =
+            content.map(|config| (config, pki::read(&Path::new(MOUNT_POINT).join(pki::DIR))));
         let _ = unmount(MOUNT_POINT, UnmountFlags::DETACH);
-        content
+        files
     }
 
     fn read_limited(path: &Path) -> io::Result<Vec<u8>> {
