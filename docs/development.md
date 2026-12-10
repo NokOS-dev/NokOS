@@ -74,7 +74,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅(열여섯 번 부팅). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서(열여덟 번 부팅). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask test boot-loop` | 동작: 디스크 이미지를 UEFI로 100번 부팅하고(매번 전원 차단), 디스크를 키운 뒤 5번 더 부팅. STATE 유지 확인, 부팅 단계별 통계(WBS 1.13). e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 필요 (서버에서만) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask rootfs` | 동작 (WBS 1.9): 읽기 전용 루트 파일시스템(erofs)을 `target/image/x86_64`에 만듦. 빌더 안에서 실행 | - |
@@ -137,7 +137,57 @@ cargo xtask vm --kernel bzImage --initrd initramfs.cpio --disk drive.img
 - 마지막 성공 설정은 STATE 파티션이 있을 때만 재부팅해도 남습니다.
 - 설정을 바꾸려면 nokd를 다시 시작해야 합니다.
 
-`cargo xtask test vm`은 VM의 관리 API를 이 컴퓨터의 127.0.0.1에만 엽니다. 설정 드라이브 시험에는 `mkfs.fat`와 `mcopy`(dosfstools, mtools)가 필요합니다. 시험용 시간 서버도 127.0.0.1에 띄웁니다. 이 서버는 3시간 뒤의 시각을 알려 주고, 요청마다 가짜 응답도 하나 보냅니다. `openssl`과 `curl` 명령이 필요합니다.
+### 관리 API 인증서 (#48)
+
+디스크 이미지로 켠 노드는 설정 드라이브의 `pki/` 폴더에서 관리 API 인증서를 받습니다. 인증서와 키는 운영자가 만듭니다.
+
+| 드라이브의 파일 | 내용 | 노드에 두는 곳 |
+|---|---|---|
+| `pki/ca.crt` | **클라이언트 인증서**를 서명한 CA | `/var/lib/nok/pki/ca.crt` (0644) |
+| `pki/node.crt` | 노드 인증서. SAN에 nokctl `--node`로 쓸 이름이나 주소 | `/var/lib/nok/pki/node.crt` (0644) |
+| `pki/node.key` | 노드 개인 키 | `/var/lib/nok/pki/node.key` (0600) |
+
+OpenSSL 3으로 만드는 예입니다. CA 하나로 노드 인증서와 클라이언트 인증서를 모두 서명합니다. macOS의 `openssl`(LibreSSL)이 만든 EC 키는 약 256개에 하나꼴로 노드가 읽지 못하므로 OpenSSL 3을 권합니다.
+
+```sh
+# CA
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 3650 \
+  -subj "/CN=nokos ca" -addext basicConstraints=critical,CA:TRUE -keyout ca.key -out ca.crt
+# 노드 인증서
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+  -subj "/CN=node-1" -keyout node.key -out node.csr
+printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:node-1,IP:10.0.0.5\n' > node.ext
+openssl x509 -req -in node.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -sha256 \
+  -extfile node.ext -out node.crt
+# 클라이언트 인증서: 이름과 권한(reader, operator, admin)
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+  -subj "/CN=alice" -keyout client.key -out client.csr
+printf 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:nokos:user:alice,URI:urn:nokos:role:admin\n' > client.ext
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 365 -sha256 \
+  -extfile client.ext -out client.crt
+chmod 600 client.key
+
+# 설정 드라이브
+mkfs.fat -C -n NOKCONFIG drive.img 1024
+mcopy -i drive.img config.yaml ::config.yaml
+mmd -i drive.img ::pki
+mcopy -i drive.img ca.crt node.crt node.key ::pki/
+
+# nokctl: ~/.config/nokos에 ca.crt(노드 인증서를 서명한 CA), client.crt, client.key
+mkdir -p ~/.config/nokos
+cp ca.crt client.crt client.key ~/.config/nokos/
+nokctl --node 10.0.0.5 version
+```
+
+- **적용:** nokd는 부팅 때 관리 API를 열기 전에 드라이브를 한 번 읽습니다. 세 파일이 모두 있고, TLS 설정을 만들어 보아 쓸 수 있을 때만 노드에 복사합니다(파일마다 원자적 쓰기). 내용이 같으면 쓰지 않습니다.
+- **잘못된 경우:** 일부만 있거나, 64KiB보다 크거나, 키와 인증서의 짝이 맞지 않으면 아무것도 바꾸지 않습니다. 오류를 로그에 남기고 있던 인증서를 씁니다. `config.yaml`은 이와 상관없이 따로 적용합니다.
+- **드라이브가 없거나 `pki/`가 없을 때:** 노드에 있던 인증서를 그대로 씁니다. 첫 부팅 뒤 드라이브를 떼어도 됩니다. 노드의 인증서를 지우는 방법은 없습니다.
+- **교체:** 드라이브의 파일을 바꾸고 재부팅합니다.
+- **`/var`가 메모리에 있을 때:** 이번 부팅에는 쓰지만 다음 부팅에는 남지 않는다고 경고합니다.
+- **nokd 옵션:** 드라이브의 인증서를 쓰면 `--ca`, `--cert`, `--key`를 무시하고 경고합니다.
+- **비밀:** 키 내용은 로그와 오류 메시지에 나오지 않습니다. 드라이브는 읽기 전용으로 잠깐 마운트했다가 내리고, 드라이브의 파일은 건드리지 않습니다. 드라이브 이미지를 볼 수 있는 사람(예: 하이퍼바이저 관리자)은 키도 볼 수 있습니다.
+
+`cargo xtask test vm`은 VM의 관리 API를 이 컴퓨터의 127.0.0.1에만 엽니다. 설정 드라이브 시험에는 `mkfs.fat`, `mcopy`, `mmd`(dosfstools, mtools)가 필요합니다. 시험용 시간 서버도 127.0.0.1에 띄웁니다. 이 서버는 3시간 뒤의 시각을 알려 주고, 요청마다 가짜 응답도 하나 보냅니다. `openssl`과 `curl` 명령이 필요합니다.
 
 ### STATE 파티션 (WBS 1.8)
 
@@ -183,7 +233,9 @@ cargo xtask builder run cargo xtask ovmf          # target/ovmf (시험용 펌�
 - **루트:** `/usr/bin`에 nok-init, nok-state, nokd, `/usr/sbin`에 e2fsprogs 세 프로그램, `/etc/os-release`, `/etc/resolv.conf`(`/run/nok/resolv.conf`로 가는 링크), `/usr/share/licenses`의 라이선스 고지가 있습니다. 모두 root 소유이고 읽기 전용입니다. 파일 목록과 sha256은 `rootfs.manifest`에 있습니다.
 - **같은 입력, 같은 이미지:** 시각, UUID, GUID, FAT 볼륨 ID를 고정합니다. `--check`가 두 번 만들어 비교합니다.
 - **GPL 소스:** 이미지에 들어가는 커널과 e2fsprogs의 소스, 커널 설정 조각을 `sources/`에 함께 둡니다. 이미지를 밖에 줄 때는 `sources/`도 함께 줍니다.
-- **시험:** `cargo xtask test vm`의 `disk-*` 세 부팅이 이 이미지를 OVMF로 부팅합니다. qcow2 overlay를 쓰므로 이미지는 바뀌지 않습니다. 첫 부팅은 STATE를 포맷한 뒤 전원을 끊듯이 끝나고, 두 번째는 포맷하지 않고 검사만 하며, 세 번째는 디스크를 64MiB 키워 STATE가 늘어나는지 봅니다.
+- **시험:** `cargo xtask test vm`의 `disk-*` 다섯 부팅이 이 이미지를 OVMF로 부팅합니다. qcow2 overlay를 쓰므로 이미지는 바뀌지 않습니다.
+  - 첫 부팅은 STATE를 포맷한 뒤 전원을 끊듯이 끝나고, 두 번째는 포맷하지 않고 검사만 하며, 세 번째는 디스크를 64MiB 키워 STATE가 늘어나는지 봅니다.
+  - `disk-pki`는 `pki/`가 든 설정 드라이브를 붙여, 밖에서 nokctl로 버전, 로그, 부팅 타임라인, 권한을 확인하고 재부팅시킵니다. `disk-pki-kept`는 `pki/`가 없는 드라이브로 STATE에 남은 인증서가 쓰이는지 봅니다.
 
 ### nokctl (WBS 1.11)
 
@@ -271,7 +323,7 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
   - `/var`가 디스크에 있음 (1회차만 포맷하고, 그 뒤로는 포맷하면 실패)
   - nokd의 `boot stage network.up`, `boot stage time.sync`
   - 패닉, `/var is in memory` 같은 문구가 없어야 합니다.
-- **끝내는 방법:** 매 회차 QEMU를 강제로 끕니다(전원 차단). 회차마다 0~2초 사이로 끄는 때를 바꿉니다. 노드를 밖에서 정상 종료시킬 방법(인증서, 전원 버튼)이 아직 디스크 이미지에 없습니다. 정상 종료 경로는 `test vm`이 확인합니다.
+- **끝내는 방법:** 매 회차 QEMU를 강제로 끕니다(전원 차단). 회차마다 0~2초 사이로 끄는 때를 바꿉니다. 설정 드라이브로 인증서를 넣으면 nokctl로 정상 종료시킬 수 있지만(#48), 반복 시험은 아직 그렇게 하지 않습니다. 정상 종료 경로는 `test vm`이 확인합니다.
 - **STATE 확인:** 끝난 뒤 STATE 파티션을 overlay에서 꺼냅니다. UUID가 1회차와 같은지(다시 포맷되지 않음) 보고, 저널을 재생한 뒤 `e2fsck -fn`이 깨끗한지 봅니다.
 - **결과:** `target/xtask/boot-loop/`에 남고, Actions 아티팩트 `boot-loop`로 올라갑니다. 요약 표는 실행 요약에도 붙습니다.
   - `boot-loop.csv`: 회차별 결과와 단계 시각
