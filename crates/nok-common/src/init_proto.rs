@@ -417,3 +417,201 @@ pub fn decode_reply(message: &[u8]) -> Result<(u32, Reply), DecodeError> {
     r.end()?;
     Ok((id, reply))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requests() -> Vec<Request> {
+        vec![
+            Request::Hello { version: VERSION },
+            Request::Put {
+                key: b"ctr/a/stdout".to_vec(),
+            },
+            Request::Remove {
+                key: vec![b'k'; MAX_KEY],
+            },
+            Request::List,
+            Request::Exits,
+            Request::AckExits(vec![]),
+            Request::AckExits(
+                (0..MAX_ACK as u32)
+                    .map(|pid| ProcessId {
+                        pid,
+                        start_time: u64::from(pid) << 33,
+                    })
+                    .collect(),
+            ),
+        ]
+    }
+
+    fn replies() -> Vec<Reply> {
+        let record = |pid, ended| ExitRecord {
+            process: ProcessId {
+                pid,
+                start_time: 12_345,
+            },
+            ended,
+            reaped_ns: u64::MAX,
+        };
+        vec![
+            Reply::HelloOk {
+                version: VERSION,
+                keys: 4096,
+                exits: 7,
+                dropped: 3,
+            },
+            Reply::Ok,
+            Reply::Err(ErrorCode::Full),
+            Reply::Err(ErrorCode::Other(999)),
+            Reply::Entry { key: b"k".to_vec() },
+            Reply::ExitBatch(vec![
+                record(1, Ended::Code(7)),
+                record(2, Ended::Signal(9)),
+                record(3, Ended::Code(-1)),
+            ]),
+            Reply::ExitBatch(
+                (0..MAX_EXIT_BATCH as u32)
+                    .map(|p| record(p, Ended::Code(0)))
+                    .collect(),
+            ),
+            Reply::End,
+        ]
+    }
+
+    #[test]
+    fn every_message_round_trips_and_fits() {
+        for (i, request) in requests().into_iter().enumerate() {
+            let bytes = encode_request(i as u32, &request);
+            assert!(bytes.len() <= MAX_MESSAGE, "{request:?}");
+            assert_eq!(decode_request(&bytes), Ok((i as u32, request)));
+            assert_eq!(request_id(&bytes), Some(i as u32));
+        }
+        for (i, reply) in replies().into_iter().enumerate() {
+            let bytes = encode_reply(u32::MAX - i as u32, &reply);
+            assert!(bytes.len() <= MAX_MESSAGE, "{reply:?}");
+            assert_eq!(decode_reply(&bytes), Ok((u32::MAX - i as u32, reply)));
+        }
+    }
+
+    #[test]
+    fn every_cut_message_is_refused() {
+        for request in requests() {
+            let bytes = encode_request(1, &request);
+            for len in 0..bytes.len() {
+                assert!(
+                    decode_request(&bytes[..len]).is_err(),
+                    "{request:?} cut at {len}"
+                );
+            }
+        }
+        for reply in replies() {
+            let bytes = encode_reply(1, &reply);
+            for len in 0..bytes.len() {
+                assert!(
+                    decode_reply(&bytes[..len]).is_err(),
+                    "{reply:?} cut at {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn trailing_bytes_are_refused() {
+        let mut bytes = encode_request(1, &Request::List);
+        bytes.push(0);
+        assert_eq!(decode_request(&bytes), Err(DecodeError::Trailing));
+        let mut bytes = encode_reply(1, &Reply::End);
+        bytes.push(0);
+        assert_eq!(decode_reply(&bytes), Err(DecodeError::Trailing));
+    }
+
+    #[test]
+    fn bad_headers_are_refused() {
+        let good = encode_request(5, &Request::List);
+        let mut bad = good.clone();
+        bad[0] = b'X';
+        assert_eq!(decode_request(&bad), Err(DecodeError::Magic));
+        assert_eq!(request_id(&bad), None);
+        let mut bad = good.clone();
+        bad[2] = 2;
+        assert_eq!(decode_request(&bad), Err(DecodeError::Version(2)));
+        let mut bad = good.clone();
+        bad[3] = 0x7f;
+        assert_eq!(decode_request(&bad), Err(DecodeError::Kind(0x7f)));
+        assert_eq!(request_id(&bad), Some(5), "answerable");
+        let mut long = good;
+        long.resize(MAX_MESSAGE + 1, 0);
+        assert_eq!(decode_request(&long), Err(DecodeError::TooLong));
+        // A reply kind is not a request, and the other way around.
+        let reply = encode_reply(1, &Reply::Ok);
+        assert!(matches!(decode_request(&reply), Err(DecodeError::Kind(_))));
+        let request = encode_request(1, &Request::List);
+        assert!(matches!(decode_reply(&request), Err(DecodeError::Kind(_))));
+    }
+
+    #[test]
+    fn keys_must_be_1_to_128_bytes() {
+        let mut empty = header(kind::PUT, 1);
+        empty.push(0);
+        assert_eq!(decode_request(&empty), Err(DecodeError::Key(0)));
+        let mut long = header(kind::PUT, 1);
+        long.push(129);
+        long.extend_from_slice(&[b'k'; 129]);
+        assert_eq!(decode_request(&long), Err(DecodeError::Key(129)));
+        // A length that promises more than is there.
+        let mut lying = header(kind::REMOVE, 1);
+        lying.push(10);
+        lying.extend_from_slice(b"abc");
+        assert_eq!(decode_request(&lying), Err(DecodeError::Short));
+    }
+
+    #[test]
+    fn counts_are_limited() {
+        let mut ack = header(kind::ACK_EXITS, 1);
+        ack.extend_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(
+            decode_request(&ack),
+            Err(DecodeError::Count(usize::from(u16::MAX)))
+        );
+        let mut batch = header(kind::EXIT_BATCH, 1);
+        batch.extend_from_slice(&65u16.to_le_bytes());
+        assert_eq!(decode_reply(&batch), Err(DecodeError::Count(65)));
+        let mut odd = encode_reply(
+            1,
+            &Reply::ExitBatch(vec![ExitRecord {
+                process: ProcessId {
+                    pid: 1,
+                    start_time: 1,
+                },
+                ended: Ended::Code(0),
+                reaped_ns: 0,
+            }]),
+        );
+        // The exit kind byte comes after the header, count and process.
+        odd[HEADER + 2 + PROCESS_ID] = 9;
+        assert_eq!(decode_reply(&odd), Err(DecodeError::ExitKind(9)));
+    }
+
+    /// A cheap stand-in for the fuzzer (WBS 2.7): no input may panic.
+    #[test]
+    fn noise_never_panics() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..20_000 {
+            let len = (next() % 64) as usize;
+            let mut bytes: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            if next() % 2 == 0 && bytes.len() >= 4 {
+                bytes[..3].copy_from_slice(&[b'N', b'I', VERSION]);
+                bytes[3] = [1, 2, 3, 6, 0x81, 0x84, 0x85][(next() % 7) as usize];
+            }
+            let _ = decode_request(&bytes);
+            let _ = decode_reply(&bytes);
+        }
+    }
+}
