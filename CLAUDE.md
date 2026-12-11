@@ -37,7 +37,7 @@ NokOS(가칭): Rust로 작성한 쿠버네티스 워커 노드 전용 불변 OS.
 - 툴체인은 `rust-toolchain.toml`로 고정, edition 2024. 임의로 버전을 바꾸지 않는다.
 - 빌드 타깃: `x86_64-unknown-linux-musl` (2차 `aarch64-unknown-linux-musl`), 정적 링크.
 - 커밋 전 반드시 통과: 위 검사 명령 세 가지. 의존성을 바꿨으면 `cargo deny check`도.
-- `unsafe`는 꼭 필요한 곳에만, 바로 위에 `// SAFETY:` 주석으로 근거를 적는다 (리뷰어 2명 승인 대상).
+- `unsafe`는 꼭 필요한 곳에만, 바로 위에 `// SAFETY:` 주석으로 근거를 적는다. unsafe가 들어간 PR은 머지 전에 두 번 검토한다: ① 사람 리뷰어 1명(저장소 관리자)의 승인 ② 코드를 쓴 에이전트와 다른 AI의 리뷰 1회(오케스트레이터 검토, `/security-review` 등). AI 리뷰 결과는 unsafe 위치마다 판단을 PR 댓글로 남긴다. 함께할 사람 리뷰어가 생기면 사람 2명 승인으로 되돌린다.
 - 오류: 라이브러리 크레이트는 `thiserror`, `anyhow`는 바이너리 경계에서만.
 - **nok-init(PID 1)**: 죽으면 커널 패닉. `unwrap`·`expect`·`panic!` 계열 금지, 비동기 런타임(tokio) 금지, 단일 스레드 이벤트 루프(epoll/signalfd/pidfd), 외부 크레이트 최소화(rustix 중심).
 - **nokd**: 언제든 재시작될 수 있다고 가정. 상태는 원자적 쓰기(임시 파일 + rename)로 `/run/nok`(휘발), `/var/lib/nok`(영속)에 저장.
