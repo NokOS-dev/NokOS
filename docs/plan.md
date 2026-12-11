@@ -452,6 +452,8 @@ Phase 4와 Phase 5는 일부 겹쳐 진행하고, Phase 6 후반부터 Phase 7�
 - **작업**: ADR-004 결정, 컨테이너 생성·시작·정지·삭제, cgroup v2, seccomp·capability, 이미지 풀·저장·overlayfs 스냅샷, CRI 로그 형식, 감독 모델(subreaper, 종료 코드 보관, fd 보관소), 상태 영속화, 디버그용 `nokctl run`
 - **산출물**: 컨테이너를 실행하는 이미지
 - **완료 기준**: nginx·redis·postgres 같은 대표 이미지 실행, nokd를 강제 종료·재시작해도 컨테이너와 로그 유지, 메모리·CPU 제한 동작, 이미지 파서 퍼징 24시간 무충돌
+- **OCI 런타임**: youki libcontainer 대신 필요한 부분만 직접 구현합니다. nokd가 스레드 하나짜리 도우미를 새로 실행하고, 도우미가 namespace를 나눈 뒤 fork합니다([ADR-004](adr/004-OCI-런타임-구현.md), 비교: [OCI 런타임 후보 비교](oci-runtime-comparison.md)).
+- **감독 모델**: nok-init이 nokd마다 새 소켓 한 쌍으로 컨테이너 파이프 fd와 고아 프로세스의 종료 코드를 맡아 둡니다([ADR-016](adr/016-nok-init-보관소-프로토콜.md)).
 
 ### Phase 3 · CRI 서버와 kubelet 연동 (v0.3, MVP)
 
