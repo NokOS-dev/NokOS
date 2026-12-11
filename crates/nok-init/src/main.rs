@@ -150,32 +150,26 @@ fn supervise(log: &mut log::Logger, boot: &mut boot::BootLog) -> ! {
                 vault.record(exit_record(&reaped));
             }
             if channel.as_ref().is_some_and(|c| c.owner() == reaped.pid) {
-                channel = None;
-                waiter.unwatch();
-                log.info(&format!(
-                    "vault: holding {} keys ({} descriptors) and {} exit records",
-                    vault.keys(),
-                    vault.fds(),
-                    vault.exit_count()
-                ));
+                close_channel(&mut channel, &mut waiter, &vault, log);
             }
             supervisor.on_exit(reaped.pid, reaped.exit, Instant::now(), log);
         }
         supervisor.start_due(Instant::now(), log, |spec| {
             start(spec, &mut channel, &mut waiter)
         });
-        if let Some(open) = channel.as_mut() {
-            match open.serve(&mut vault, log) {
-                channel::Status::Closed => {
-                    channel = None;
-                    waiter.unwatch();
-                }
-                channel::Status::Open { write } => {
-                    if let Err(e) = waiter.watch(open.fd(), write) {
-                        log.error(&format!("vault: cannot watch the socket: {e}"));
-                    }
+        let served = channel
+            .as_mut()
+            .map(|open| (open.serve(&mut vault, log), open));
+        match served {
+            Some((channel::Status::Open { write }, open)) => {
+                if let Err(e) = waiter.watch(open.fd(), write) {
+                    log.error(&format!("vault: cannot watch the socket: {e}"));
                 }
             }
+            Some((channel::Status::Closed, _)) => {
+                close_channel(&mut channel, &mut waiter, &vault, log);
+            }
+            None => {}
         }
 
         let (request, waited) = waiter.wait(supervisor.next_start(Instant::now()));
@@ -193,6 +187,29 @@ fn supervise(log: &mut log::Logger, boot: &mut boot::BootLog) -> ! {
             shut_down(action, &supervisor, &mut waiter, log);
         }
     }
+}
+
+/// Closes the vault socket and says what the vault holds. When nokd dies, its
+/// end of the socket closes and it becomes a zombie at about the same time;
+/// whichever nok-init sees first closes the socket, so both paths come here
+/// and the message comes once.
+#[cfg(target_os = "linux")]
+fn close_channel(
+    channel: &mut Option<channel::Channel>,
+    waiter: &mut events::Waiter,
+    vault: &vault::Vault,
+    log: &mut log::Logger,
+) {
+    if channel.take().is_none() {
+        return;
+    }
+    waiter.unwatch();
+    log.info(&format!(
+        "vault: holding {} keys ({} descriptors) and {} exit records",
+        vault.keys(),
+        vault.fds(),
+        vault.exit_count()
+    ));
 }
 
 /// Starts a service; one that uses the vault gets a new socket pair.
