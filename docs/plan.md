@@ -198,7 +198,7 @@ nokd는 CRI 서버, 런타임, 이미지, 네트워크, 관리 API, 업데이트
 
 ### 5.4 컨테이너 런타임
 
-- **표준**: OCI 런타임 스펙을 따릅니다. youki의 libcontainer 크레이트를 라이브러리로 쓰는 안과 필요한 부분만 직접 구현하는 안을 Phase 2 초에 비교해 정합니다(ADR-004).
+- **표준**: OCI 런타임 스펙을 따릅니다. youki의 libcontainer 크레이트를 쓰는 안과 직접 구현하는 안을 Phase 2 초에 비교해, 필요한 부분만 직접 구현하기로 정했습니다(ADR-004).
 - **cgroup**: v2 전용, cgroupfs 드라이버(systemd 없음)입니다. 컨테이너 cgroup은 kubelet이 넘겨주는 cgroup_parent 아래에 만듭니다.
 - **보안 기본값**: RuntimeDefault seccomp 프로파일, 최소 capability, no_new_privs, /proc·/sys 마스킹 경로를 적용합니다. user namespace(`hostUsers: false`)는 Phase 6 이후 지원합니다.
 - **pause 컨테이너 제거**: 네트워크·IPC·UTS namespace는 nsfs 파일을 bind mount해 고정(pinning)합니다. PID namespace를 공유하는 Pod(shareProcessNamespace)에만 초소형 pod-init 프로세스를 둡니다.
@@ -325,7 +325,7 @@ OS 유저스페이스 전체를 Rust stable, musl 정적 링크, Cargo 워크스
 | gRPC·Protobuf | tonic, prost, tonic-build | CRI, 관리 API |
 | TLS | rustls | mTLS |
 | OCI | oci-spec, oci-client | 스펙 타입, 레지스트리 클라이언트 |
-| 런타임 | youki libcontainer (검토) | ADR-004 |
+| 런타임 | 직접 구현 (rustix, seccompiler) | ADR-004 |
 | 쿠버네티스 | kube-rs, k8s-openapi | 네이티브 에이전트, 업그레이드 컨트롤러 |
 | 네트워크 | rtnetlink, netlink-packet-route | netlink 직접 호출 |
 | eBPF | aya (대안 libbpf-rs), sched_ext용 scx 계열 크레이트 | 관측, 네트워크, 스케줄러 |
@@ -602,14 +602,14 @@ Phase 0은 약 15인일, Phase 1은 약 44인일입니다. 2명이면 순수 작
 
 ## 14. 주요 설계 결정 (ADR)
 
-아래 13건 중 12건은 Phase 0에서 승인했습니다(2026-12-03). ADR-004만 실제 비교가 필요해 Phase 2 초에 결정합니다.
+아래 13건 중 12건은 Phase 0에서 승인했습니다(2026-12-03). ADR-004는 Phase 2 초에 프로토타입으로 비교한 뒤 승인했습니다(2026-12-11).
 
 | ADR | 주제 | 제안 | 검토한 대안 |
 |---|---|---|---|
 | 001 | 언어·빌드 | Rust stable, musl 정적 링크, mimalloc 또는 jemalloc | glibc 동적 링크 |
 | 002 | 프로세스 모델 | 최소 PID 1(nok-init)과 재시작 가능한 nokd를 분리, 별도 바이너리 | 모든 기능을 PID 1 하나에 |
 | 003 | cgroup | v2 전용, cgroupfs 드라이버, systemd 미사용 | systemd cgroup 드라이버 |
-| 004 | OCI 런타임 | youki libcontainer 활용 | 자체 구현 |
+| 004 | OCI 런타임 | 필요한 부분만 직접 구현 | youki libcontainer 활용 |
 | 005 | 이미지 스냅샷 | 1단계 overlayfs, 2단계 erofs 직접 마운트와 지연 로딩 | 처음부터 erofs |
 | 006 | Pod 샌드박스 | pause 컨테이너 제거(namespace 고정), PID 공유 Pod만 초소형 pod-init | pause 컨테이너 유지 |
 | 007 | 컨테이너 감독 | Pod별 shim 제거: subreaper, PID 1 종료 코드 보관, fd 보관소 | Pod별 경량 감시 프로세스 |
