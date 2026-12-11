@@ -205,41 +205,52 @@ fn scenario() -> anyhow::Result<()> {
     prepare().context("prepare")?;
 
     // 1. What the container sees.
-    let out = run_to_end("inspect", "inspect")?;
-    tracing::info!("proto: inspect exit={} {}", out.status, out.stdout.trim());
+    match guarded("inspect", || run_to_end("inspect", "inspect")) {
+        Ok(out) => tracing::info!("proto: inspect exit={} {}", out.status, out.stdout.trim()),
+        Err(e) => tracing::info!("proto: inspect: {e:#}"),
+    }
 
     // 2. Exit code.
-    let out = run_to_end("exit7", "exit7")?;
-    tracing::info!("proto: exit code {}", out.status);
+    match guarded("exit7", || run_to_end("exit7", "exit7")) {
+        Ok(out) => tracing::info!("proto: exit code {}", out.status),
+        Err(e) => tracing::info!("proto: exit7: {e:#}"),
+    }
 
     // 3. Memory limit.
-    let out = run_to_end("oom", "oom")?;
-    let events = fs::read_to_string(format!("{CGROUP}/oom/memory.events")).unwrap_or_default();
-    let kills = events
-        .lines()
-        .find_map(|l| l.strip_prefix("oom_kill "))
-        .unwrap_or("?");
-    tracing::info!(
-        "proto: oom {} oom_kill={kills} out={:?}",
-        out.status,
-        out.stdout.trim()
-    );
-    cleanup_cgroup("oom");
+    match guarded("oom", || run_to_end("oom", "oom")) {
+        Ok(out) => tracing::info!(
+            "proto: oom {} oom_kill={} out={:?}",
+            out.status,
+            out.oom_kills,
+            out.stdout.trim()
+        ),
+        Err(e) => tracing::info!("proto: oom: {e:#}"),
+    }
 
     // 4. Latency: create, start, first byte of output.
     let mut create = Vec::new();
     let mut total = Vec::new();
     for i in 0..30 {
-        let t = timed(&format!("lat{i}"))?;
-        create.push(t.0);
-        total.push(t.1);
+        match guarded("latency", move || timed(&format!("lat{i}"))) {
+            Ok(t) => {
+                create.push(t.0);
+                total.push(t.1);
+            }
+            Err(e) => {
+                tracing::info!("proto: lat{i}: {e:#}");
+                if total.is_empty() && i >= 2 {
+                    break;
+                }
+            }
+        }
     }
     tracing::info!(
-        "proto: latency create p50={:.1}ms p99={:.1}ms; create→start→first byte p50={:.1}ms p99={:.1}ms (n=30)",
+        "proto: latency create p50={:.1}ms p99={:.1}ms; create→start→first byte p50={:.1}ms p99={:.1}ms (n={})",
         pct(&mut create, 50),
         pct(&mut create, 99),
         pct(&mut total, 50),
-        pct(&mut total, 99)
+        pct(&mut total, 99),
+        total.len()
     );
 
     // 5. Fork safety: 200 containers while four threads allocate.
@@ -249,8 +260,11 @@ fn scenario() -> anyhow::Result<()> {
     let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
     let (eread, ewrite) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
     let request = request("long", "sleep", write, ewrite);
-    let mut created = runtime::create(request)?;
-    let pid = runtime::start(&mut created)?;
+    let (created, pid) = guarded("long", move || {
+        let mut created = runtime::create(request)?;
+        let pid = runtime::start(&mut created)?;
+        Ok((created, pid))
+    })?;
     let ppid = parent(pid);
     let procs = fs::read_to_string(format!("{CGROUP}/long/cgroup.procs")).unwrap_or_default();
     tracing::info!(
@@ -340,6 +354,7 @@ fn request(id: &str, mode: &'static str, stdout: OwnedFd, stderr: OwnedFd) -> Re
 struct Output {
     status: String,
     stdout: String,
+    oom_kills: String,
 }
 
 /// Creates, starts and waits for one container; removes it after.
@@ -347,8 +362,17 @@ fn run_to_end(id: &str, mode: &'static str) -> anyhow::Result<Output> {
     let (read, write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
     let (eread, ewrite) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)?;
     let mut created = runtime::create(request(id, mode, write, ewrite))?;
+    tracing::info!("proto: {id} created");
     let pid = runtime::start(&mut created)?;
+    tracing::info!("proto: {id} started as {pid}");
     let status = wait(pid);
+    tracing::info!("proto: {id} {status}");
+    let events = fs::read_to_string(format!("{CGROUP}/{id}/memory.events")).unwrap_or_default();
+    let oom_kills = events
+        .lines()
+        .find_map(|l| l.strip_prefix("oom_kill "))
+        .unwrap_or("?")
+        .to_owned();
     runtime::remove(created);
     let mut stdout = String::new();
     fs::File::from(read).read_to_string(&mut stdout)?;
@@ -358,7 +382,11 @@ fn run_to_end(id: &str, mode: &'static str) -> anyhow::Result<Output> {
         tracing::info!("proto: {id} stderr: {}", stderr.trim());
     }
     cleanup_cgroup(id);
-    Ok(Output { status, stdout })
+    Ok(Output {
+        status,
+        stdout,
+        oom_kills,
+    })
 }
 
 /// (create, create→first byte) in milliseconds.
@@ -418,6 +446,9 @@ fn stress() -> anyhow::Result<()> {
                 tracing::info!("proto: stress {id} hung; children: {}", children());
             }
         }
+        if hung + failed.len() >= 5 && ok == 0 {
+            break;
+        }
     }
     stop.store(true, Ordering::Relaxed);
     for t in threads {
@@ -432,6 +463,58 @@ fn stress() -> anyhow::Result<()> {
         tracing::info!("proto: stress failure: {f}");
     }
     Ok(())
+}
+
+/// Runs `f` in a thread; after 20 s logs every process and gives up on it.
+fn guarded<T: Send + 'static>(
+    name: &str,
+    f: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    match rx.recv_timeout(Duration::from_secs(20)) {
+        Ok(result) => result,
+        Err(_) => {
+            tracing::info!("proto: {name} hung; processes: {}", processes());
+            anyhow::bail!("{name} hung")
+        }
+    }
+}
+
+/// Every user process: pid(name,state,ppid,wchan).
+fn processes() -> String {
+    let mut found = Vec::new();
+    if let Ok(dir) = fs::read_dir("/proc") {
+        for entry in dir.flatten() {
+            let path = entry.path();
+            let Ok(status) = fs::read_to_string(path.join("status")) else {
+                continue;
+            };
+            if fs::read(path.join("cmdline")).map_or(true, |c| c.is_empty()) {
+                continue;
+            }
+            let get = |k: &str| {
+                status
+                    .lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let wchan = fs::read_to_string(path.join("wchan")).unwrap_or_default();
+            found.push(format!(
+                "{}({},{},{},{})",
+                entry.file_name().to_string_lossy(),
+                get("Name:"),
+                get("State:").split_whitespace().next().unwrap_or(""),
+                get("PPid:"),
+                wchan
+            ));
+        }
+    }
+    found.join(" ")
 }
 
 /// Child processes of nokd, with their state.
