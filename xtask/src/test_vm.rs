@@ -333,6 +333,13 @@ const CASES: &[Case] = &[
             "runtime-check: kill before start ok",
             "runtime-check: setup error ok",
             "runtime-check: exists ok",
+            // The vault of nok-init (WBS 2.3): the checker kills itself and
+            // gets the container's pipe and exit code back after the restart.
+            "runtime-check: vault misuse ok",
+            "runtime-check: vault before kill ok",
+            "vault: holding 1 keys (1 descriptors) and ",
+            "nokd was killed by signal 9, restarting in 200 ms",
+            "runtime-check: vault after restart ok",
             "runtime-check: all passed",
         ],
         end: None,
