@@ -1,0 +1,381 @@
+//! VM test of nok-runtime: the `runtime` boot of `cargo xtask test vm`
+//! (WBS 2.8). Never part of a disk image.
+//!
+//! nok-init runs it in place of nokd. It is its own container helper
+//! (`runtime-init`) and the program inside the containers (`payload <mode>`):
+//! a copy of it is the only file in the containers' root. Each check prints
+//! `runtime-check: <name> ok` or `runtime-check: FAILED <name>: <why>`, then
+//! `runtime-check: all passed` if none failed.
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("runtime-check runs only on Linux");
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    linux::main();
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::fs;
+    use std::io::{self, BufRead, Read, Write};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use nok_runtime::config::{
+        Config, Linux, Mount, Namespace, NamespaceType, OCI_VERSION, Process, Root, User,
+    };
+    use nok_runtime::{Container, Error, Exit, Helper, Runtime, Status, Stdio};
+    use rustix::process::Signal;
+
+    const ROOTFS: &str = "/run/runtime-check/rootfs";
+    const STATE: &str = "/run/nok/containers";
+    const CGROUPS: &str = "/sys/fs/cgroup";
+    const EXPECTED: &str = "pid=1 host=inspect uid=1000 gid=1000 groups=2000 net=lo \
+                            root=ro proc=ok dev=ok cwd=/home";
+
+    pub fn main() {
+        let args: Vec<String> = std::env::args().collect();
+        match args.get(1).map(String::as_str) {
+            Some("runtime-init") => std::process::exit(nok_runtime::helper_main(&args[2..])),
+            Some("payload") => std::process::exit(payload(args.get(2).map_or("", String::as_str))),
+            _ => {}
+        }
+        let failed = scenario();
+        if failed == 0 {
+            println!("runtime-check: all passed");
+        } else {
+            println!("runtime-check: FAILED {failed} checks");
+        }
+        // Stays up like nokd: nok-init would restart it.
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+
+    fn scenario() -> usize {
+        let mut failed = 0;
+        let mut report = |name: &str, result: Result<(), String>| match result {
+            Ok(()) => println!("runtime-check: {name} ok"),
+            Err(why) => {
+                println!("runtime-check: FAILED {name}: {why}");
+                failed += 1;
+            }
+        };
+        if let Err(e) = prepare() {
+            report("prepare", Err(e));
+            return failed;
+        }
+        let runtime = Runtime::new(
+            STATE,
+            CGROUPS,
+            Helper {
+                program: std::env::current_exe()
+                    .unwrap_or_else(|_| "/usr/bin/runtime-check".into()),
+                args: vec!["runtime-init".to_owned()],
+            },
+        );
+        report("inspect", inspect(&runtime));
+        report("exit code", exit_code(&runtime));
+        report("stdin", stdin(&runtime));
+        report("stop", stop(&runtime));
+        report("kill before start", kill_before_start(&runtime));
+        report("setup error", setup_error(&runtime));
+        report("exists", exists(&runtime));
+        failed
+    }
+
+    fn prepare() -> Result<(), String> {
+        rustix::process::set_child_subreaper(Some(rustix::process::getpid()))
+            .map_err(|e| format!("subreaper: {e}"))?;
+        for dir in ["bin", "home"] {
+            fs::create_dir_all(Path::new(ROOTFS).join(dir)).map_err(|e| e.to_string())?;
+        }
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        let copy = Path::new(ROOTFS).join("bin/check");
+        fs::copy(&me, &copy).map_err(|e| format!("copy {}: {e}", me.display()))?;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
+    }
+
+    fn config(id: &str, mode: &str) -> Config {
+        Config {
+            oci_version: OCI_VERSION.to_owned(),
+            process: Process {
+                args: vec!["check".to_owned(), "payload".to_owned(), mode.to_owned()],
+                env: vec!["PATH=/bin".to_owned()],
+                cwd: "/home".to_owned(),
+                user: User {
+                    uid: 1000,
+                    gid: 1000,
+                    additional_gids: vec![2000],
+                },
+            },
+            root: Root {
+                path: ROOTFS.to_owned(),
+                readonly: true,
+            },
+            hostname: Some(id.to_owned()),
+            mounts: vec![
+                Mount {
+                    destination: "/proc".to_owned(),
+                    typ: Some("proc".to_owned()),
+                    source: Some("proc".to_owned()),
+                    options: ["nosuid", "noexec", "nodev"].map(str::to_owned).to_vec(),
+                },
+                Mount {
+                    destination: "/tmp".to_owned(),
+                    typ: Some("tmpfs".to_owned()),
+                    source: Some("tmpfs".to_owned()),
+                    options: ["nosuid", "nodev", "mode=1777"].map(str::to_owned).to_vec(),
+                },
+            ],
+            linux: Linux {
+                namespaces: [
+                    NamespaceType::Pid,
+                    NamespaceType::Network,
+                    NamespaceType::Mount,
+                    NamespaceType::Ipc,
+                    NamespaceType::Uts,
+                    NamespaceType::Cgroup,
+                ]
+                .into_iter()
+                .map(|typ| Namespace { typ })
+                .collect(),
+                cgroups_path: None,
+            },
+        }
+    }
+
+    fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
+        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(|e| e.to_string())
+    }
+
+    /// Checks that the container's directory and cgroup are gone.
+    fn gone(id: &str) -> Result<(), String> {
+        for path in [format!("{STATE}/{id}"), format!("{CGROUPS}/nok/{id}")] {
+            if Path::new(&path).exists() {
+                return Err(format!("{path} is still there"));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(runtime: &Runtime, container: Container) -> Result<(), String> {
+        let id = container.id().to_owned();
+        runtime
+            .delete(container)
+            .map_err(|e| format!("delete: {e}"))?;
+        gone(&id)
+    }
+
+    /// Runs `mode` to the end and returns its exit and standard output.
+    fn run(
+        runtime: &Runtime,
+        id: &str,
+        mode: &str,
+        input: Option<OwnedFd>,
+    ) -> Result<(Exit, String), String> {
+        let (read, write) = pipe()?;
+        let stdio = Stdio {
+            stdin: input,
+            stdout: Some(write),
+            stderr: None,
+        };
+        let mut container = runtime
+            .create(id, &config(id, mode), stdio)
+            .map_err(|e| format!("create: {e}"))?;
+        runtime
+            .start(&mut container)
+            .map_err(|e| format!("start: {e}"))?;
+        let exit = runtime
+            .wait(&mut container)
+            .map_err(|e| format!("wait: {e}"))?;
+        let mut out = String::new();
+        fs::File::from(read)
+            .read_to_string(&mut out)
+            .map_err(|e| e.to_string())?;
+        finish(runtime, container)?;
+        Ok((exit, out))
+    }
+
+    fn inspect(runtime: &Runtime) -> Result<(), String> {
+        let (exit, out) = run(runtime, "inspect", "inspect", None)?;
+        let out = out.trim();
+        if exit != Exit::Code(0) || out != EXPECTED {
+            return Err(format!("{exit:?}, got {out:?}, want {EXPECTED:?}"));
+        }
+        Ok(())
+    }
+
+    fn exit_code(runtime: &Runtime) -> Result<(), String> {
+        let (exit, _) = run(runtime, "exit7", "exit7", None)?;
+        if exit != Exit::Code(7) {
+            return Err(format!("{exit:?}"));
+        }
+        Ok(())
+    }
+
+    fn stdin(runtime: &Runtime) -> Result<(), String> {
+        let (read, write) = pipe()?;
+        fs::File::from(write)
+            .write_all(b"hello\n")
+            .map_err(|e| e.to_string())?;
+        let (exit, out) = run(runtime, "stdin", "echo", Some(read))?;
+        if exit != Exit::Code(0) || out.trim() != "got hello" {
+            return Err(format!("{exit:?}, {out:?}"));
+        }
+        Ok(())
+    }
+
+    fn stop(runtime: &Runtime) -> Result<(), String> {
+        let id = "sleeper";
+        let mut container = runtime
+            .create(id, &config(id, "sleep"), Stdio::default())
+            .map_err(|e| format!("create: {e}"))?;
+        let created = runtime.status(&container);
+        runtime
+            .start(&mut container)
+            .map_err(|e| format!("start: {e}"))?;
+        std::thread::sleep(Duration::from_millis(200));
+        let running = runtime.status(&container);
+        let started = Instant::now();
+        // PID 1 of its namespace without a handler ignores SIGTERM.
+        let exit = runtime
+            .stop(&mut container, Duration::from_secs(1))
+            .map_err(|e| format!("stop: {e}"))?;
+        let took = started.elapsed();
+        let stopped = runtime.status(&container);
+        finish(runtime, container)?;
+        let want = (
+            Status::Created,
+            Status::Running,
+            Exit::Signal(9),
+            Status::Stopped,
+        );
+        if (created, running, exit, stopped) != want || took < Duration::from_secs(1) {
+            return Err(format!(
+                "{created:?} {running:?} {exit:?} {stopped:?} after {took:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn kill_before_start(runtime: &Runtime) -> Result<(), String> {
+        let id = "never";
+        let mut container = runtime
+            .create(id, &config(id, "exit7"), Stdio::default())
+            .map_err(|e| format!("create: {e}"))?;
+        runtime
+            .kill(&container, Signal::KILL)
+            .map_err(|e| format!("kill: {e}"))?;
+        let exit = runtime
+            .wait(&mut container)
+            .map_err(|e| format!("wait: {e}"))?;
+        let start = runtime.start(&mut container);
+        finish(runtime, container)?;
+        match (exit, start) {
+            (Exit::Signal(9), Err(Error::Ended(_))) => Ok(()),
+            (exit, start) => Err(format!("{exit:?}, start after kill: {start:?}")),
+        }
+    }
+
+    fn setup_error(runtime: &Runtime) -> Result<(), String> {
+        let id = "missing";
+        let mut config = config(id, "exit7");
+        config.process.args[0] = "/bin/missing".to_owned();
+        match runtime.create(id, &config, Stdio::default()) {
+            Err(Error::Setup(why)) if why.contains("executable not found: /bin/missing") => {
+                gone(id)
+            }
+            Err(e) => Err(format!("wrong error: {e}")),
+            Ok(_) => Err("created".to_owned()),
+        }
+    }
+
+    fn exists(runtime: &Runtime) -> Result<(), String> {
+        let id = "twice";
+        let mut first = runtime
+            .create(id, &config(id, "exit7"), Stdio::default())
+            .map_err(|e| format!("create: {e}"))?;
+        let second = runtime.create(id, &config(id, "exit7"), Stdio::default());
+        runtime
+            .start(&mut first)
+            .map_err(|e| format!("start: {e}"))?;
+        runtime.wait(&mut first).map_err(|e| format!("wait: {e}"))?;
+        finish(runtime, first)?;
+        match second {
+            Err(Error::Exists(_)) => Ok(()),
+            other => Err(format!("second create: {other:?}")),
+        }
+    }
+
+    /// Inside the container.
+    fn payload(mode: &str) -> i32 {
+        match mode {
+            "inspect" => {
+                println!("{}", describe());
+                0
+            }
+            "exit7" => 7,
+            "echo" => {
+                let mut line = String::new();
+                let _ = io::stdin().lock().read_line(&mut line);
+                println!("got {}", line.trim());
+                0
+            }
+            "sleep" => {
+                std::thread::sleep(Duration::from_secs(60));
+                0
+            }
+            _ => 2,
+        }
+    }
+
+    fn describe() -> String {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map(|v| v.split_whitespace().next().unwrap_or("").to_owned())
+                .unwrap_or_default()
+        };
+        let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        let net: Vec<String> = fs::read_to_string("/proc/net/dev")
+            .unwrap_or_default()
+            .lines()
+            .skip(2)
+            .filter_map(|l| l.split(':').next().map(|n| n.trim().to_owned()))
+            .collect();
+        let root = match fs::File::create("/probe") {
+            Ok(_) => "rw".to_owned(),
+            Err(e) if e.raw_os_error() == Some(30) => "ro".to_owned(),
+            Err(e) => e.to_string(),
+        };
+        let proc_ok = if fs::read_to_string("/proc/self/stat").is_ok() {
+            "ok"
+        } else {
+            "missing"
+        };
+        let dev_ok = match fs::metadata("/dev/null") {
+            Ok(m) if m.file_type().is_char_device() => "ok",
+            _ => "missing",
+        };
+        let cwd = std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        format!(
+            "pid={} host={} uid={} gid={} groups={} net={} root={root} proc={proc_ok} dev={dev_ok} cwd={cwd}",
+            std::process::id(),
+            hostname.trim(),
+            field("Uid:"),
+            field("Gid:"),
+            field("Groups:"),
+            net.join(","),
+        )
+    }
+}

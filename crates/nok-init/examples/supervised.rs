@@ -21,6 +21,9 @@
 //! The certificates of the test are in [`TEST_PKI`]: `/var` is mounted over the
 //! initramfs.
 //!
+//! With `nok.test=runtime` it becomes `runtime-check` (the `vm-check` example of
+//! nok-runtime), which creates and runs containers (WBS 2.8).
+//!
 //! With `nok.test=net-dhcp` or `nok.test=net-static` it also becomes the real nokd. A
 //! helper then prints the network settings and how far the clock was set, and, for
 //! DHCP, kills nokd once to test a restart. The test reboots the machine from
@@ -98,6 +101,11 @@ fn main() {
     let words: Vec<_> = cmdline.split_whitespace().collect();
     if let Some(test) = words.iter().find_map(|w| w.strip_prefix("nok.test=state-")) {
         state(test);
+    }
+    if words.contains(&"nok.test=runtime") {
+        // Keeps the PID, so it runs as the supervised service.
+        let error = Command::new("/usr/bin/runtime-check").exec();
+        panic!("cannot run runtime-check: {error}");
     }
     if words.contains(&"nok.test=nokd") {
         become_nokd(Some("reboot-later"), &[]);
