@@ -1,9 +1,11 @@
 //! The helper: `nokd runtime-init <dir> <cgroup>`, a single-threaded process.
 
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::path::Path;
 
+use rustix::fs::{Mode, OFlags};
 use rustix::thread::UnshareFlags;
 
 use super::{CONFIG, ERROR, PID, init};
@@ -19,17 +21,31 @@ pub fn helper_main(args: &[String]) -> i32 {
         eprintln!("usage: runtime-init <container dir> <cgroup dir>");
         return 2;
     };
-    let dir = Path::new(dir);
-    match run(dir, Path::new(cgroup)) {
+    // The helper and the container's init share the new mount namespace, so
+    // the init's pivot_root moves the helper's root too and host paths stop
+    // resolving. Everything written after the fork goes through this
+    // descriptor.
+    let dir_fd = match rustix::fs::open(
+        dir.as_str(),
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("runtime-init: open {dir}: {e}");
+            return 1;
+        }
+    };
+    match run(Path::new(dir), &dir_fd, Path::new(cgroup)) {
         Ok(code) => code,
         Err(reason) => {
-            let _ = fs::write(dir.join(ERROR), &reason);
+            let _ = write_in(&dir_fd, ERROR, reason.as_bytes());
             1
         }
     }
 }
 
-fn run(dir: &Path, cgroup: &Path) -> Result<i32, String> {
+fn run(dir: &Path, dir_fd: &OwnedFd, cgroup: &Path) -> Result<i32, String> {
     let json = fs::read(dir.join(CONFIG)).map_err(|e| format!("read {CONFIG}: {e}"))?;
     let config: Config =
         serde_json::from_slice(&json).map_err(|e| format!("parse {CONFIG}: {e}"))?;
@@ -69,14 +85,44 @@ fn run(dir: &Path, cgroup: &Path) -> Result<i32, String> {
             let ready =
                 matches!(fs::File::from(ready_read).read(&mut byte), Ok(1)) && byte == *b"r";
             if ready {
-                nok_common::fs::write_atomic(&dir.join(PID), child.as_raw().to_string().as_bytes())
-                    .map_err(|e| e.to_string())?;
+                write_in(dir_fd, PID, child.as_raw().to_string().as_bytes())
+                    .map_err(|e| format!("write {PID}: {e}"))?;
                 Ok(0)
             } else {
-                // The init wrote the reason to the error file.
-                let _ = nix::sys::wait::waitpid(child, None);
+                let status = nix::sys::wait::waitpid(child, None);
+                // The init writes the reason itself; if it could not, say how
+                // it ended.
+                let written = read_in(dir_fd, ERROR).is_ok_and(|text| !text.trim().is_empty());
+                if !written {
+                    let _ = write_in(
+                        dir_fd,
+                        ERROR,
+                        format!("container init ended without a reason: {status:?}").as_bytes(),
+                    );
+                }
                 Ok(1)
             }
         }
     }
+}
+
+fn read_in(dir: &OwnedFd, name: &str) -> io::Result<String> {
+    let fd = rustix::fs::openat(dir, name, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    let mut text = String::new();
+    fs::File::from(fd).read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Replaces `name` in `dir` with `data` (temporary file, then rename).
+fn write_in(dir: &OwnedFd, name: &str, data: &[u8]) -> io::Result<()> {
+    let temporary = format!(".{name}.tmp");
+    let fd = rustix::fs::openat(
+        dir,
+        temporary.as_str(),
+        OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    )?;
+    fs::File::from(fd).write_all(data)?;
+    rustix::fs::renameat(dir, temporary.as_str(), dir, name)?;
+    Ok(())
 }
