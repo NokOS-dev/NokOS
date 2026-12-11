@@ -109,6 +109,16 @@ impl ErrorCode {
             ErrorCode::Other(code) => code,
         }
     }
+
+    fn from_u16(code: u16) -> Self {
+        match code {
+            1 => ErrorCode::Malformed,
+            2 => ErrorCode::Version,
+            3 => ErrorCode::Fds,
+            4 => ErrorCode::Full,
+            other => ErrorCode::Other(other),
+        }
+    }
 }
 
 /// From nok-init to nokd.
@@ -253,4 +263,157 @@ pub fn encode_reply(id: u32, reply: &Reply) -> Vec<u8> {
         }
         Reply::End => header(kind::END, id),
     }
+}
+
+/// Reads a message front to back; every read checks the length.
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
+        let (head, rest) = self.rest.split_at_checked(n).ok_or(DecodeError::Short)?;
+        self.rest = rest;
+        Ok(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        self.take(N)?.try_into().map_err(|_| DecodeError::Short)
+    }
+
+    fn u8(&mut self) -> Result<u8, DecodeError> {
+        Ok(u8::from_le_bytes(self.array()?))
+    }
+
+    fn u16(&mut self) -> Result<u16, DecodeError> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+
+    fn u32(&mut self) -> Result<u32, DecodeError> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn i32(&mut self) -> Result<i32, DecodeError> {
+        Ok(i32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, DecodeError> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn key(&mut self) -> Result<Vec<u8>, DecodeError> {
+        let len = usize::from(self.u8()?);
+        if len == 0 || len > MAX_KEY {
+            return Err(DecodeError::Key(len));
+        }
+        Ok(self.take(len)?.to_vec())
+    }
+
+    fn process(&mut self) -> Result<ProcessId, DecodeError> {
+        Ok(ProcessId {
+            pid: self.u32()?,
+            start_time: self.u64()?,
+        })
+    }
+
+    fn count(&mut self, max: usize) -> Result<usize, DecodeError> {
+        let count = usize::from(self.u16()?);
+        if count > max {
+            return Err(DecodeError::Count(count));
+        }
+        Ok(count)
+    }
+
+    fn end(self) -> Result<(), DecodeError> {
+        if self.rest.is_empty() {
+            Ok(())
+        } else {
+            Err(DecodeError::Trailing)
+        }
+    }
+}
+
+/// Checks the header; returns the kind, the request ID and the body.
+fn open(message: &[u8]) -> Result<(u8, u32, Reader<'_>), DecodeError> {
+    if message.len() > MAX_MESSAGE {
+        return Err(DecodeError::TooLong);
+    }
+    let mut r = Reader { rest: message };
+    if r.array::<2>()? != MAGIC {
+        return Err(DecodeError::Magic);
+    }
+    let version = r.u8()?;
+    if version != VERSION {
+        return Err(DecodeError::Version(version));
+    }
+    let kind = r.u8()?;
+    let id = r.u32()?;
+    Ok((kind, id, r))
+}
+
+/// The request ID of a message whose header is readable, to answer even a
+/// request that cannot be parsed.
+pub fn request_id(message: &[u8]) -> Option<u32> {
+    open(message).ok().map(|(_, id, _)| id)
+}
+
+/// Parses a request; returns its ID too.
+pub fn decode_request(message: &[u8]) -> Result<(u32, Request), DecodeError> {
+    let (kind, id, mut r) = open(message)?;
+    let request = match kind {
+        kind::HELLO => Request::Hello { version: r.u8()? },
+        kind::PUT => Request::Put { key: r.key()? },
+        kind::REMOVE => Request::Remove { key: r.key()? },
+        kind::LIST => Request::List,
+        kind::EXITS => Request::Exits,
+        kind::ACK_EXITS => {
+            let count = r.count(MAX_ACK)?;
+            let mut list = Vec::with_capacity(count);
+            for _ in 0..count {
+                list.push(r.process()?);
+            }
+            Request::AckExits(list)
+        }
+        other => return Err(DecodeError::Kind(other)),
+    };
+    r.end()?;
+    Ok((id, request))
+}
+
+/// Parses a reply; returns the ID of the request it answers too.
+pub fn decode_reply(message: &[u8]) -> Result<(u32, Reply), DecodeError> {
+    let (kind, id, mut r) = open(message)?;
+    let reply = match kind {
+        kind::HELLO_OK => Reply::HelloOk {
+            version: r.u8()?,
+            keys: r.u32()?,
+            exits: r.u32()?,
+            dropped: r.u64()?,
+        },
+        kind::OK => Reply::Ok,
+        kind::ERR => Reply::Err(ErrorCode::from_u16(r.u16()?)),
+        kind::ENTRY => Reply::Entry { key: r.key()? },
+        kind::EXIT_BATCH => {
+            let count = r.count(MAX_EXIT_BATCH)?;
+            let mut records = Vec::with_capacity(count);
+            for _ in 0..count {
+                let process = r.process()?;
+                let ended = match r.u8()? {
+                    0 => Ended::Code(r.i32()?),
+                    1 => Ended::Signal(r.i32()?),
+                    other => return Err(DecodeError::ExitKind(other)),
+                };
+                records.push(ExitRecord {
+                    process,
+                    ended,
+                    reaped_ns: r.u64()?,
+                });
+            }
+            Reply::ExitBatch(records)
+        }
+        kind::END => Reply::End,
+        other => return Err(DecodeError::Kind(other)),
+    };
+    r.end()?;
+    Ok((id, reply))
 }
