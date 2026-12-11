@@ -50,6 +50,8 @@ const EXPECTED: &[&str] = &[
 const ROOT_INITRAMFS: &[&str] = &["root is rootfs (rw)"];
 /// Root filesystem of the disk boots.
 const ROOT_DISK: &[&str] = &["root is erofs (ro)"];
+/// Root filesystem after `tmpfs-root` moved the initramfs.
+const ROOT_TMPFS: &[&str] = &["root is tmpfs (rw)"];
 
 /// Messages when the `supervised` example runs in place of nokd.
 const SUPERVISED: &[&str] = &[
@@ -148,6 +150,9 @@ struct Case {
     state: Option<StateDisk>,
     /// Booted from the disk image by UEFI firmware instead of `-kernel`.
     image: Option<DiskImage>,
+    /// The initramfs program the kernel runs first (`rdinit=`), instead of
+    /// nok-init at `/init`.
+    rdinit: Option<&'static str>,
     /// Messages that must not be on the console.
     absent: &'static [&'static str],
 }
@@ -162,6 +167,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: None,
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -180,6 +186,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: None,
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -201,6 +208,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: None,
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -212,6 +220,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: None,
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -236,6 +245,7 @@ const CASES: &[Case] = &[
         outside: Some("10.0.2.15/24"),
         state: None,
         image: None,
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -252,6 +262,7 @@ const CASES: &[Case] = &[
         outside: Some("10.0.2.77/24"),
         state: None,
         image: None,
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -266,6 +277,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: None,
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -287,6 +299,7 @@ const CASES: &[Case] = &[
         outside: Some("10.0.2.88/24"),
         state: None,
         image: None,
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -303,7 +316,31 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: None,
+        rdinit: None,
         absent: &[],
+    },
+    // Containers need a root that pivot_root accepts: `tmpfs-root` moves the
+    // initramfs to a tmpfs first (WBS 2.8).
+    Case {
+        name: "runtime",
+        var: IN_MEMORY,
+        service: &[],
+        messages: &[
+            "runtime-check: inspect ok",
+            "runtime-check: exit code ok",
+            "runtime-check: stdin ok",
+            "runtime-check: stop ok",
+            "runtime-check: kill before start ok",
+            "runtime-check: setup error ok",
+            "runtime-check: exists ok",
+            "runtime-check: all passed",
+        ],
+        end: None,
+        outside: None,
+        state: None,
+        image: None,
+        rdinit: Some("/tmpfs-root"),
+        absent: &["runtime-check: FAILED"],
     },
     Case {
         name: "state-new",
@@ -320,6 +357,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: Some(StateDisk::New),
         image: None,
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -331,6 +369,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: Some(StateDisk::Same),
         image: None,
+        rdinit: None,
         absent: &["formatting"],
     },
     Case {
@@ -364,6 +403,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: Some(StateDisk::Grow),
         image: None,
+        rdinit: None,
         absent: &["formatting"],
     },
     Case {
@@ -379,6 +419,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: Some(StateDisk::Foreign),
         image: None,
+        rdinit: None,
         absent: &["formatting", "mounted on /var"],
     },
     Case {
@@ -397,6 +438,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: Some(DiskImage::First),
+        rdinit: None,
         absent: &[],
     },
     Case {
@@ -413,6 +455,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: Some(DiskImage::Again),
+        rdinit: None,
         absent: &["formatting"],
     },
     Case {
@@ -435,6 +478,7 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: Some(DiskImage::Grown),
+        rdinit: None,
         absent: &["formatting"],
     },
     // The certificates of the configuration drive open the management API of
@@ -452,6 +496,7 @@ const CASES: &[Case] = &[
         outside: Some("10.0.2.15/24"),
         state: None,
         image: Some(DiskImage::Again),
+        rdinit: None,
         absent: &[
             "formatting",
             "management API certificates not used",
@@ -468,6 +513,7 @@ const CASES: &[Case] = &[
         outside: Some("10.0.2.15/24"),
         state: None,
         image: Some(DiskImage::Again),
+        rdinit: None,
         absent: &[
             "formatting",
             "management API certificates",
@@ -568,11 +614,26 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         "nok-init",
         "--example",
         "supervised",
+        "--example",
+        "tmpfs-root",
         "--target",
         Arch::X86_64.musl_target(),
     ]);
     util::run(cargo)?;
-    let service = init.with_file_name("examples").join("supervised");
+    let mut cargo = Command::new(util::env_or("CARGO", "cargo"));
+    cargo.current_dir(util::workspace_root()).args([
+        "build",
+        "--release",
+        "--package",
+        "nok-runtime",
+        "--example",
+        "vm-check",
+        "--target",
+        Arch::X86_64.musl_target(),
+    ]);
+    util::run(cargo)?;
+    let examples = init.with_file_name("examples");
+    let service = examples.join("supervised");
 
     let work = util::target_dir().join("xtask").join("test-vm");
     fs::create_dir_all(&work)?;
@@ -589,6 +650,12 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             read(&init.with_file_name("nok-state"))?,
         ),
         ("usr/bin/nokd", 0o755, read(&service)?),
+        ("tmpfs-root", 0o755, read(&examples.join("tmpfs-root"))?),
+        (
+            "usr/bin/runtime-check",
+            0o755,
+            read(&examples.join("vm-check"))?,
+        ),
         (
             "usr/bin/nokd-real",
             0o755,
@@ -690,8 +757,10 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     // nok-init's line on the shared console (seen on nokos-ci with KVM).
     // Warnings and panics are still printed.
     let append = format!(
-        "rdinit=/init quiet nok.test={} nok.test.ntp={}",
-        case.name, files.ntp_port
+        "rdinit={} quiet nok.test={} nok.test.ntp={}",
+        case.rdinit.unwrap_or("/init"),
+        case.name,
+        files.ntp_port
     );
     let vars = files.work.join(format!("vars-{}.fd", case.name));
     let config = DRIVES
@@ -1030,9 +1099,10 @@ fn missing(case: &Case, console: &str) -> Option<&'static str> {
 
 impl Case {
     fn root(&self) -> &'static [&'static str] {
-        match self.image {
-            Some(_) => ROOT_DISK,
-            None => ROOT_INITRAMFS,
+        match (self.image, self.rdinit) {
+            (Some(_), _) => ROOT_DISK,
+            (None, Some(_)) => ROOT_TMPFS,
+            (None, None) => ROOT_INITRAMFS,
         }
     }
 }
