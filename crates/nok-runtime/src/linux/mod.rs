@@ -15,14 +15,20 @@
 mod helper;
 mod init;
 
+use std::fs;
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::{Command, Stdio as StdStdio};
+use std::time::{Duration, Instant};
 
-use rustix::process::Pid;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::fs::{FileType, Mode, OFlags};
+use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
-use crate::config::ConfigError;
+pub use helper::helper_main;
+
+use crate::config::{Config, ConfigError, check_id};
 
 /// Where nokd keeps container directories.
 pub const STATE_DIR: &str = "/run/nok/containers";
@@ -148,5 +154,274 @@ impl Container {
     /// Set once [`Runtime::wait`] or [`Runtime::stop`] has collected it.
     pub fn exit(&self) -> Option<Exit> {
         self.exit
+    }
+}
+
+/// Creates and controls containers. Methods block; call them from a blocking
+/// thread in async code.
+#[derive(Debug, Clone)]
+pub struct Runtime {
+    root: PathBuf,
+    cgroups: PathBuf,
+    helper: Helper,
+}
+
+impl Runtime {
+    pub fn new(root: impl Into<PathBuf>, cgroups: impl Into<PathBuf>, helper: Helper) -> Self {
+        Self {
+            root: root.into(),
+            cgroups: cgroups.into(),
+            helper,
+        }
+    }
+
+    /// nokd's runtime: [`STATE_DIR`], [`CGROUP_ROOT`] and [`Helper::nokd`].
+    pub fn system() -> Self {
+        Self::new(STATE_DIR, CGROUP_ROOT, Helper::nokd())
+    }
+
+    /// Prepares the container up to the point of running its process, which
+    /// waits for [`Runtime::start`].
+    pub fn create(&self, id: &str, config: &Config, stdio: Stdio) -> Result<Container, Error> {
+        check_id(id)?;
+        config.validate()?;
+        if rustix::process::child_subreaper()
+            .map_err(errno("PR_GET_CHILD_SUBREAPER"))?
+            .is_none()
+        {
+            return Err(Error::NotSubreaper);
+        }
+        fs::create_dir_all(&self.root)
+            .map_err(io_error(format!("create {}", self.root.display())))?;
+        let dir = self.root.join(id);
+        match fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(Error::Exists(id.to_owned()));
+            }
+            Err(e) => return Err(io_error(format!("create {}", dir.display()))(e)),
+        }
+        let default_cgroup = format!("/nok/{id}");
+        let cgroup_path = config
+            .linux
+            .cgroups_path
+            .as_deref()
+            .unwrap_or(&default_cgroup);
+        let cgroup = self.cgroups.join(cgroup_path.trim_start_matches('/'));
+        let result = self.create_in(id, config, stdio, &dir, &cgroup);
+        if result.is_err() {
+            remove_cgroup(&cgroup);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        result
+    }
+
+    fn create_in(
+        &self,
+        id: &str,
+        config: &Config,
+        stdio: Stdio,
+        dir: &Path,
+        cgroup: &Path,
+    ) -> Result<Container, Error> {
+        let json = serde_json::to_vec(config)
+            .map_err(|e| Error::Setup(format!("cannot write the configuration: {e}")))?;
+        nok_common::fs::write_atomic(&dir.join(CONFIG), &json)
+            .map_err(|e| Error::Setup(e.to_string()))?;
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            dir.join(FIFO),
+            FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .map_err(errno("create exec.fifo"))?;
+        if let Some(parent) = cgroup.parent() {
+            fs::create_dir_all(parent)
+                .map_err(io_error(format!("create cgroup {}", parent.display())))?;
+        }
+        match fs::create_dir(cgroup) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(Error::Setup(format!(
+                    "cgroup {} already exists",
+                    cgroup.display()
+                )));
+            }
+            Err(e) => return Err(io_error(format!("create cgroup {}", cgroup.display()))(e)),
+        }
+
+        let to_stdio = |fd: Option<OwnedFd>| fd.map_or_else(StdStdio::null, StdStdio::from);
+        let status = Command::new(&self.helper.program)
+            .args(&self.helper.args)
+            .arg(dir)
+            .arg(cgroup)
+            .env_clear()
+            .stdin(to_stdio(stdio.stdin))
+            .stdout(to_stdio(stdio.stdout))
+            .stderr(to_stdio(stdio.stderr))
+            .status()
+            .map_err(io_error("run the container helper"))?;
+        if !status.success() {
+            let reason = fs::read_to_string(dir.join(ERROR)).unwrap_or_default();
+            let reason = match reason.trim() {
+                "" => format!("helper ended with {status}"),
+                text => text.to_owned(),
+            };
+            return Err(Error::Setup(reason));
+        }
+
+        let pid = fs::read_to_string(dir.join(PID))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .and_then(Pid::from_raw)
+            .ok_or_else(|| Error::Setup("the helper left no pid".to_owned()))?;
+        let pidfd = rustix::process::pidfd_open(pid, PidfdFlags::empty())
+            .map_err(errno(format!("pidfd_open {pid}")))?;
+        Ok(Container {
+            id: id.to_owned(),
+            dir: dir.to_owned(),
+            cgroup: cgroup.to_owned(),
+            pid,
+            pidfd,
+            started: false,
+            exit: None,
+        })
+    }
+
+    /// Lets the container's process run.
+    pub fn start(&self, container: &mut Container) -> Result<(), Error> {
+        if container.started {
+            return Err(Error::Started(container.id.clone()));
+        }
+        // Succeeds only while the init holds the reading end.
+        let fifo = rustix::fs::open(
+            container.dir.join(FIFO),
+            OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| match e {
+            rustix::io::Errno::NXIO => Error::Ended(container.id.clone()),
+            e => errno("open exec.fifo")(e),
+        })?;
+        rustix::io::write(&fifo, b"s").map_err(errno("write exec.fifo"))?;
+        container.started = true;
+        Ok(())
+    }
+
+    pub fn status(&self, container: &Container) -> Status {
+        if container.exit.is_some() || readable(container.pidfd(), Some(Duration::ZERO)) {
+            Status::Stopped
+        } else if container.started {
+            Status::Running
+        } else {
+            Status::Created
+        }
+    }
+
+    pub fn kill(&self, container: &Container, signal: Signal) -> Result<(), Error> {
+        if container.exit.is_some() {
+            return Err(Error::Ended(container.id.clone()));
+        }
+        rustix::process::pidfd_send_signal(container.pidfd(), signal).map_err(|e| match e {
+            rustix::io::Errno::SRCH => Error::Ended(container.id.clone()),
+            e => errno("pidfd_send_signal")(e),
+        })
+    }
+
+    /// Waits for the container's process to end and collects its status.
+    pub fn wait(&self, container: &mut Container) -> Result<Exit, Error> {
+        if let Some(exit) = container.exit {
+            return Ok(exit);
+        }
+        let status = loop {
+            match rustix::process::waitid(WaitId::PidFd(container.pidfd()), WaitIdOptions::EXITED) {
+                Ok(Some(status)) => break status,
+                Ok(None) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(errno(format!("wait for container {}", container.id))(e)),
+            }
+        };
+        let exit = if let Some(code) = status.exit_status() {
+            Exit::Code(code)
+        } else if let Some(signal) = status.terminating_signal() {
+            Exit::Signal(signal)
+        } else {
+            Exit::Code(-1)
+        };
+        container.exit = Some(exit);
+        Ok(exit)
+    }
+
+    /// SIGTERM, then SIGKILL after `timeout`; collects the status. A process
+    /// that is PID 1 of its namespace ignores SIGTERM unless it handles it.
+    pub fn stop(&self, container: &mut Container, timeout: Duration) -> Result<Exit, Error> {
+        if let Some(exit) = container.exit {
+            return Ok(exit);
+        }
+        match self.kill(container, Signal::TERM) {
+            Ok(()) | Err(Error::Ended(_)) => {}
+            Err(e) => return Err(e),
+        }
+        if !readable(container.pidfd(), Some(timeout)) {
+            match self.kill(container, Signal::KILL) {
+                Ok(()) | Err(Error::Ended(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.wait(container)
+    }
+
+    /// Removes the container's cgroup and directory. Its process must have
+    /// ended.
+    pub fn delete(&self, mut container: Container) -> Result<(), Error> {
+        if container.exit.is_none() {
+            if !readable(container.pidfd(), Some(Duration::ZERO)) {
+                return Err(Error::Running(container.id.clone()));
+            }
+            self.wait(&mut container)?;
+        }
+        remove_cgroup(&container.cgroup);
+        if container.cgroup.exists() {
+            return Err(Error::Setup(format!(
+                "cgroup {} did not empty",
+                container.cgroup.display()
+            )));
+        }
+        fs::remove_dir_all(&container.dir)
+            .map_err(io_error(format!("remove {}", container.dir.display())))
+    }
+}
+
+/// Whether `fd` polls readable within `timeout` (`None`: no limit).
+fn readable(fd: BorrowedFd<'_>, timeout: Option<Duration>) -> bool {
+    let deadline = timeout.map(|t| Instant::now() + t);
+    loop {
+        let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        let spec = left.and_then(|l| Timespec::try_from(l).ok());
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match poll(&mut fds, spec.as_ref()) {
+            Ok(n) => return n > 0,
+            Err(rustix::io::Errno::INTR) => {
+                if left == Some(Duration::ZERO) {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Kills what is left in `cgroup` and removes it; quiet if it is gone.
+fn remove_cgroup(cgroup: &Path) {
+    if fs::remove_dir(cgroup).is_ok() || !cgroup.exists() {
+        return;
+    }
+    let _ = fs::write(cgroup.join("cgroup.kill"), "1");
+    let deadline = Instant::now() + CGROUP_EMPTY_WAIT;
+    while Instant::now() < deadline {
+        if fs::remove_dir(cgroup).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
