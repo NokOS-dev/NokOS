@@ -371,7 +371,7 @@ nokos/
 
 ### 코드 규칙
 
-- unsafe 블록에는 SAFETY 주석을 필수로 달고, 리뷰어 2명이 승인합니다.
+- unsafe 블록에는 SAFETY 주석을 필수로 답니다. unsafe가 들어간 PR은 머지 전에 사람 리뷰어 1명(저장소 관리자)의 승인과, 코드를 쓴 에이전트와 다른 AI의 리뷰 1회를 받습니다. AI 리뷰는 unsafe 위치마다 판단을 PR 댓글로 남깁니다. 함께할 사람 리뷰어가 생기면 사람 2명 승인으로 되돌립니다(CLAUDE.md).
 - 라이브러리 크레이트는 thiserror로 오류 타입을 정의하고, anyhow는 바이너리 경계에서만 씁니다.
 - clippy 경고를 CI에서 오류로 처리하고, nok-init는 unwrap·expect·panic 계열 린트를 금지합니다.
 - 커밋 메시지는 Conventional Commits를 따르고, 변경 이력은 이것으로 자동 생성합니다.
@@ -568,7 +568,7 @@ Phase 0은 약 15인일, Phase 1은 약 44인일입니다. 2명이면 순수 작
 |---|---|---|---|
 | 단위·속성 | cargo-nextest, proptest | 설정 파서, 상태 머신, cgroup 계산, CRI 변환 | 매 PR |
 | 퍼징 | cargo-fuzz | OCI 매니페스트, tar 압축 해제, 머신 설정, CRI 요청, 관리 API 입력 | 야간 (코퍼스 누적) |
-| unsafe 검증 | miri, 리뷰어 2인 승인 | unsafe 블록 | 매 PR |
+| unsafe 검증 | miri, 사람 리뷰어 1명 승인 + 다른 AI 리뷰 1회 | unsafe 블록 | 매 PR |
 | VM 통합 | QEMU + `cargo xtask test vm` | 부팅, 감독, 네트워크, 업데이트 | 매 PR(영역별) + 야간 |
 | CRI 호환 | critest, crictl | CRI 전체 RPC | Phase 3부터 매 PR + 야간 |
 | 쿠버네티스 호환 | Sonobuoy 또는 Hydrophone(적합성), 노드 e2e | 클러스터 수준 동작 | 야간, 릴리스 |
