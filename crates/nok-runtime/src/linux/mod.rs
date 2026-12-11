@@ -12,6 +12,7 @@
 //! Until WBS 2.10 the container keeps root's capabilities and has no seccomp
 //! filter; until WBS 2.9 its cgroup has no limits.
 
+mod helper;
 mod init;
 
 use std::io;
