@@ -39,6 +39,10 @@ mod state;
 mod supervisor;
 #[cfg(target_os = "linux")]
 mod system;
+// Wired into the main loop in a later commit of WBS 2.3.
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+mod vault;
 
 /// Started in this order.
 #[cfg(target_os = "linux")]
