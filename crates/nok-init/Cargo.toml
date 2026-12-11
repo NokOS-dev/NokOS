@@ -13,8 +13,8 @@ nok-common.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix.workspace = true
-# time: CLOCK_BOOTTIME for the boot timeline.
-rustix = { workspace = true, features = ["time"] }
+# net: the vault socket (ADR-016). time: CLOCK_BOOTTIME for the boot timeline.
+rustix = { workspace = true, features = ["net", "time"] }
 
 [lints]
 workspace = true
