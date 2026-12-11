@@ -6,6 +6,10 @@
 //! a copy of it is the only file in the containers' root. Each check prints
 //! `runtime-check: <name> ok` or `runtime-check: FAILED <name>: <why>`, then
 //! `runtime-check: all passed` if none failed.
+//!
+//! It also tests nok-init's vault (WBS 2.3): it puts a container's output pipe
+//! in the vault and kills itself; nok-init starts it again, and the second run
+//! gets the pipe and the container's exit code back.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -26,12 +30,22 @@ mod linux {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
+    use nok_common::init_proto::{self as proto, Ended, ErrorCode, ProcessId, Reply, Request};
+    use nok_common::proc_stat;
     use nok_runtime::config::{
         Config, Linux, Mount, Namespace, NamespaceType, OCI_VERSION, Process, Root, User,
     };
+    use nok_runtime::vault::VaultClient;
     use nok_runtime::{Container, Error, Exit, Helper, Runtime, Status, Stdio};
     use rustix::process::Signal;
+    use std::os::fd::AsFd;
 
+    /// Written before the first run kills itself: its number of failures.
+    const PHASE: &str = "/run/runtime-check/phase";
+    /// PID and start time of the container left behind.
+    const KEPT: &str = "/run/runtime-check/kept";
+    /// Vault key of that container's output pipe.
+    const KEY: &[u8] = b"ctr/kept/stdout";
     const ROOTFS: &str = "/run/runtime-check/rootfs";
     const STATE: &str = "/run/nok/containers";
     const CGROUPS: &str = "/sys/fs/cgroup";
@@ -40,7 +54,7 @@ mod linux {
         "sit0", "tunl0", "ip6tnl0", "ip6gre0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6_vti0",
     ];
     const EXPECTED: &str = "pid=1 host=inspect uid=1000 gid=1000 groups=2000 net=lo \
-                            root=ro proc=ok dev=ok cwd=/home";
+                            root=ro proc=ok dev=ok cwd=/home fds=0,1,2";
 
     pub fn main() {
         let args: Vec<String> = std::env::args().collect();
@@ -49,32 +63,54 @@ mod linux {
             Some("payload") => std::process::exit(payload(args.get(2).map_or("", String::as_str))),
             _ => {}
         }
-        let failed = scenario();
+        // The second run, after the first killed itself (WBS 2.3).
+        if let Ok(text) = fs::read_to_string(PHASE) {
+            let earlier: usize = text.trim().parse().unwrap_or(1);
+            conclude(earlier + report("vault after restart", vault_after_restart()));
+        }
+        let mut failed = scenario();
+        // Taken only now: the containers above were made while this process
+        // held the socket without close-on-exec.
+        let mut client = match VaultClient::from_env() {
+            Ok(Some(client)) => client,
+            other => conclude(failed + report("vault", Err(format!("no vault socket: {other:?}")))),
+        };
+        failed += report("vault misuse", vault_misuse(&mut client));
+        match vault_before_kill(&runtime(), &mut client, failed) {
+            // Killed itself; never here.
+            Ok(()) => conclude(failed),
+            Err(why) => conclude(failed + report("vault before kill", Err(why))),
+        }
+    }
+
+    /// Prints the result and stays up like nokd: nok-init would restart it.
+    fn conclude(failed: usize) -> ! {
         if failed == 0 {
             println!("runtime-check: all passed");
         } else {
             println!("runtime-check: FAILED {failed} checks");
         }
-        // Stays up like nokd: nok-init would restart it.
         loop {
             std::thread::sleep(Duration::from_secs(3600));
         }
     }
 
-    fn scenario() -> usize {
-        let mut failed = 0;
-        let mut report = |name: &str, result: Result<(), String>| match result {
-            Ok(()) => println!("runtime-check: {name} ok"),
+    /// Prints one result; 1 if it failed.
+    fn report(name: &str, result: Result<(), String>) -> usize {
+        match result {
+            Ok(()) => {
+                println!("runtime-check: {name} ok");
+                0
+            }
             Err(why) => {
                 println!("runtime-check: FAILED {name}: {why}");
-                failed += 1;
+                1
             }
-        };
-        if let Err(e) = prepare() {
-            report("prepare", Err(e));
-            return failed;
         }
-        let runtime = Runtime::new(
+    }
+
+    fn runtime() -> Runtime {
+        Runtime::new(
             STATE,
             CGROUPS,
             Helper {
@@ -82,15 +118,140 @@ mod linux {
                     .unwrap_or_else(|_| "/usr/bin/runtime-check".into()),
                 args: vec!["runtime-init".to_owned()],
             },
+        )
+    }
+
+    fn scenario() -> usize {
+        if let Err(e) = prepare() {
+            return report("prepare", Err(e));
+        }
+        let runtime = runtime();
+        report("inspect", inspect(&runtime))
+            + report("exit code", exit_code(&runtime))
+            + report("stdin", stdin(&runtime))
+            + report("stop", stop(&runtime))
+            + report("kill before start", kill_before_start(&runtime))
+            + report("setup error", setup_error(&runtime))
+            + report("exists", exists(&runtime))
+    }
+
+    /// Bad messages get an error, the socket keeps working, and nok-init
+    /// closes every descriptor it was sent and did not keep.
+    fn vault_misuse(client: &mut VaultClient) -> Result<(), String> {
+        let garbage = client.raw(b"garbage", &[]).map_err(|e| e.to_string())?;
+        let (reader, writer) = pipe()?;
+        let put = proto::encode_request(77, &Request::Put { key: b"x".to_vec() });
+        let too_many = client
+            .raw(&put, &[writer.as_fd(); 17])
+            .map_err(|e| e.to_string())?;
+        drop(writer);
+        let hello = client.hello().map_err(|e| e.to_string())?;
+        rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK)
+            .map_err(|e| e.to_string())?;
+        let left_open = rustix::io::read(&reader, &mut [0u8; 1]) != Ok(0);
+        let want = (
+            Reply::Err(ErrorCode::Malformed),
+            Reply::Err(ErrorCode::Fds),
+            false,
         );
-        report("inspect", inspect(&runtime));
-        report("exit code", exit_code(&runtime));
-        report("stdin", stdin(&runtime));
-        report("stop", stop(&runtime));
-        report("kill before start", kill_before_start(&runtime));
-        report("setup error", setup_error(&runtime));
-        report("exists", exists(&runtime));
-        failed
+        if (garbage.clone(), too_many.clone(), left_open) != want || hello.keys != 0 {
+            return Err(format!(
+                "{garbage:?} {too_many:?} {hello:?}, a copy left open: {left_open}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Starts a container whose output pipe is in the vault, notes it, and
+    /// kills this process. nok-init restarts it for [`vault_after_restart`].
+    fn vault_before_kill(
+        runtime: &Runtime,
+        client: &mut VaultClient,
+        failed: usize,
+    ) -> Result<(), String> {
+        let id = "kept";
+        let (read, write) = pipe()?;
+        let stdio = Stdio {
+            stdin: None,
+            stdout: Some(write),
+            stderr: None,
+        };
+        let mut container = runtime
+            .create(id, &config(id, "late"), stdio)
+            .map_err(|e| format!("create: {e}"))?;
+        runtime
+            .start(&mut container)
+            .map_err(|e| format!("start: {e}"))?;
+        let pid = container.pid().as_raw_nonzero().get().unsigned_abs();
+        let start = proc_stat::read_start_time(pid).ok_or("no start time")?;
+        client
+            .put(KEY, &[read.as_fd()])
+            .map_err(|e| format!("put: {e}"))?;
+        fs::write(KEPT, format!("{pid} {start}")).map_err(|e| e.to_string())?;
+        fs::write(PHASE, failed.to_string()).map_err(|e| e.to_string())?;
+        println!("runtime-check: vault before kill ok");
+        rustix::process::kill_process(rustix::process::getpid(), Signal::KILL)
+            .map_err(|e| format!("kill: {e}"))
+    }
+
+    /// Gets back the exit code and the pipe of the container the first run
+    /// left behind, with what it wrote while no one read.
+    fn vault_after_restart() -> Result<(), String> {
+        let mut client = match VaultClient::from_env() {
+            Ok(Some(client)) => client,
+            other => return Err(format!("no vault socket: {other:?}")),
+        };
+        let kept = fs::read_to_string(KEPT).map_err(|e| e.to_string())?;
+        let mut words = kept.split_whitespace().map(str::parse::<u64>);
+        let (Some(Ok(pid)), Some(Ok(start_time))) = (words.next(), words.next()) else {
+            return Err(format!("bad {KEPT}: {kept:?}"));
+        };
+        let process = ProcessId {
+            pid: u32::try_from(pid).map_err(|e| e.to_string())?,
+            start_time,
+        };
+        let hello = client.hello().map_err(|e| e.to_string())?;
+        // The container ends shortly after the first run died.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let (record, all) = loop {
+            let all = client.exits().map_err(|e| format!("exits: {e}"))?;
+            if let Some(r) = all.iter().find(|r| r.process == process) {
+                break (*r, all);
+            }
+            if Instant::now() > deadline {
+                return Err(format!("no exit record for {process:?} in {all:?}"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let entries = client.list().map_err(|e| format!("list: {e}"))?;
+        let mut output = String::new();
+        for entry in entries.into_iter().filter(|e| e.key == KEY) {
+            for fd in entry.fds {
+                fs::File::from(fd)
+                    .read_to_string(&mut output)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let processes: Vec<ProcessId> = all.iter().map(|r| r.process).collect();
+        client
+            .ack_exits(&processes)
+            .map_err(|e| format!("ack: {e}"))?;
+        let again = client.exits().map_err(|e| format!("exits: {e}"))?;
+        client.remove(KEY).map_err(|e| format!("remove: {e}"))?;
+        let after = client.hello().map_err(|e| e.to_string())?;
+        let _ = fs::remove_dir_all(Path::new(STATE).join("kept"));
+        let _ = fs::remove_dir(Path::new(CGROUPS).join("nok/kept"));
+        let ok = hello.keys == 1
+            && record.ended == Ended::Code(7)
+            && output == "after\n"
+            && !again.iter().any(|r| r.process == process)
+            && after.keys == 0;
+        if !ok {
+            return Err(format!(
+                "{hello:?} {record:?} output {output:?}, after ack {again:?}, {after:?}"
+            ));
+        }
+        Ok(())
     }
 
     fn prepare() -> Result<(), String> {
@@ -335,6 +496,12 @@ mod linux {
                 std::thread::sleep(Duration::from_secs(60));
                 0
             }
+            // Writes once the checker that made it is gone (WBS 2.3).
+            "late" => {
+                std::thread::sleep(Duration::from_millis(300));
+                println!("after");
+                7
+            }
             _ => 2,
         }
     }
@@ -375,14 +542,31 @@ mod linux {
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        // Open descriptors, without the one reading the list: the checker
+        // holds the vault socket without close-on-exec, so this shows that the
+        // container init hides it (WBS 2.3).
+        let mut fds: Vec<u32> = fs::read_dir("/proc/self/fd")
+            .map(|dir| {
+                dir.flatten()
+                    .filter(|e| {
+                        fs::read_link(e.path())
+                            .is_ok_and(|to| !to.to_string_lossy().ends_with("/fd"))
+                    })
+                    .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        fds.sort_unstable();
+        let fds: Vec<String> = fds.iter().map(u32::to_string).collect();
         format!(
-            "pid={} host={} uid={} gid={} groups={} net={} root={root} proc={proc_ok} dev={dev_ok} cwd={cwd}",
+            "pid={} host={} uid={} gid={} groups={} net={} root={root} proc={proc_ok} dev={dev_ok} cwd={cwd} fds={}",
             std::process::id(),
             hostname.trim(),
             field("Uid:"),
             field("Gid:"),
             field("Groups:"),
             net.join(","),
+            fds.join(","),
         )
     }
 }

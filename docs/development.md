@@ -303,6 +303,34 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
 - **시험:** `cargo xtask test vm`의 `runtime` 사례에서 확인합니다.
   - `pivot_root`는 initramfs 위에서 동작하지 않으므로, 시험용 `/init`(nok-init example `tmpfs-root`)이 루트를 tmpfs로 옮긴 뒤 nok-init을 실행합니다.
   - nok-runtime example `vm-check`가 nokd 대신 돌며, 컨테이너 안 상태와 각 동작을 확인합니다.
+- **fd 정리:** 컨테이너 init은 exec 직전에 3번 이상 fd에 CLOEXEC를 겁니다(`close_range`). 그래서 호출자가 무엇을 흘렸든 컨테이너는 표준 입출력만 받습니다.
+
+### 보관소 (WBS 2.3)
+
+nokd가 죽었다 다시 떠도 컨테이너의 출력 파이프와 종료 코드를 잃지 않게, nok-init이 이를 맡아 둡니다. 설계는 [ADR-016](adr/016-nok-init-보관소-프로토콜.md)을 따릅니다.
+
+- **통로:**
+  - nok-init은 nokd를 띄울 때마다 `SOCK_SEQPACKET` 소켓 한 쌍을 새로 만듭니다. 경로가 없으므로 다른 프로세스는 접속할 수 없습니다.
+  - nokd 쪽 끝은 CLOEXEC만 풀어 넘기고, 그 번호를 `NOK_INIT_FD`로 알립니다.
+  - **ADR-016과 다른 점:** ADR은 fd 3으로 고정한다고 했지만, 번호를 고정하지 않습니다. 고정하려면 `pre_exec`에서 unsafe dup2가 필요하기 때문입니다(#59 결정 1).
+- **메시지:** `nok_common::init_proto`. 해석기는 panic이 없고 퍼징 대상입니다(2.7).
+- **nok-init (`vault`, `channel`):**
+  - 키별 fd, 종료 기록, 한도(키 4,096 / fd 8,192 / 종료 기록 4,096)를 관리합니다.
+  - 논블로킹으로 깨어날 때마다 메시지를 최대 32개 처리합니다.
+  - 잘못된 메시지에는 ERR를 보내고 받은 fd를 닫습니다. 64번이면 연결을 닫습니다.
+  - 긴 응답은 보낼 위치를 기억했다가 이어서 보냅니다.
+  - 열린 파일 한도를 16,384로 올립니다.
+- **종료 기록:** 서비스가 아닌 자식을 회수할 때 `WNOWAIT`로 먼저 들여다보고 `/proc/<pid>/stat`의 시작 시각을 읽습니다(`nok_common::proc_stat`). nokd는 (pid, 시작 시각)이 둘 다 같을 때만 자기 컨테이너로 보고, 받은 기록은 모두 ACK합니다.
+- **nokd (`nok_runtime::vault`):**
+  - 시작하자마자 소켓을 가져가 CLOEXEC를 켜고, HELLO로 보관량을 로그에 남깁니다.
+  - 이것으로 컨테이너를 되찾는 일은 2.11에서 합니다.
+- **unsafe (리뷰어 2인):**
+  - `nok_runtime::vault::VaultClient::from_env`: 받은 번호를 `OwnedFd`로 바꿈. 그 전에 `/proc/self/fd`로 열린 소켓인지 확인하고, 한 번만 가져갑니다.
+  - nok-runtime init의 `close_range`
+- **시험:**
+  - 단위: 메시지와 `/proc` 해석기, 보관소 상태
+  - 소켓 시험: Linux에서만 돕니다.
+  - VM `runtime` 사례: `runtime-check`가 컨테이너 파이프를 보관소에 넣고 스스로 SIGKILL합니다. 다시 뜬 뒤 그 파이프와 종료 코드 7을 되찾는지, 잘못된 사용에도 nok-init이 fd를 남기지 않는지 확인합니다.
 
 ### 커널 빌드 (WBS 1.1)
 

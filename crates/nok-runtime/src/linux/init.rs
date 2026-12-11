@@ -44,6 +44,9 @@ pub fn run(dir: &Path, config: &Config, ready: OwnedFd) -> ! {
         Ok(executable) => executable,
         Err(reason) => fail(reason, 1),
     };
+    if let Err(reason) = close_others_on_exec() {
+        fail(reason, 1);
+    }
     if let Err(reason) = switch_user(config) {
         fail(reason, 1);
     }
@@ -61,6 +64,22 @@ pub fn run(dir: &Path, config: &Config, ready: OwnedFd) -> ! {
     }
     let e = command.exec();
     fail(format!("exec {executable}: {e}"), 127)
+}
+
+/// Marks every descriptor above 2 close-on-exec, so the container gets only
+/// its standard input, output and error, whatever its caller leaked: above
+/// all never the vault socket to PID 1 (ADR-016, #59 decision 3).
+fn close_others_on_exec() -> Result<(), String> {
+    use nix::libc::{CLOSE_RANGE_CLOEXEC, SYS_close_range, syscall};
+    // SAFETY: with CLOSE_RANGE_CLOEXEC, close_range closes nothing; it only
+    // sets the close-on-exec flag on descriptors of this process, which has
+    // one thread. The arguments are plain integers.
+    let result = unsafe { syscall(SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(format!("close_range: {}", std::io::Error::last_os_error()))
+    }
 }
 
 /// Everything up to the start; returns the executable's path inside the

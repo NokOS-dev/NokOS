@@ -1,7 +1,8 @@
-//! Event loop wakeups: epoll on a signalfd for SIGCHLD and shutdown requests.
+//! Event loop wakeups: epoll on a signalfd for SIGCHLD and shutdown requests,
+//! and on the vault socket (ADR-016).
 
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 use nix::sys::signal::{SigSet, Signal};
@@ -23,6 +24,8 @@ const REQUESTS: &[(Signal, Action)] = &[
 struct Events {
     epoll: OwnedFd,
     signals: SignalFd,
+    /// The vault socket being watched, and whether for writing too.
+    watched: Option<(RawFd, bool)>,
 }
 
 impl Events {
@@ -43,7 +46,36 @@ impl Events {
             epoll::EventData::new_u64(0),
             epoll::EventFlags::IN,
         )?;
-        Ok(Self { epoll, signals })
+        Ok(Self {
+            epoll,
+            signals,
+            watched: None,
+        })
+    }
+
+    /// Also wakes when `fd` is readable, and writable too if `write`.
+    fn watch(&mut self, fd: BorrowedFd<'_>, write: bool) -> io::Result<()> {
+        let raw = fd.as_raw_fd();
+        if self.watched == Some((raw, write)) {
+            return Ok(());
+        }
+        let mut flags = epoll::EventFlags::IN;
+        if write {
+            flags |= epoll::EventFlags::OUT;
+        }
+        let data = epoll::EventData::new_u64(1);
+        let changed = match self.watched {
+            Some((old, _)) if old == raw => epoll::modify(&self.epoll, fd, data, flags),
+            _ => epoll::add(&self.epoll, fd, data, flags),
+        };
+        // A socket closed and reopened under the same number left the set.
+        match changed {
+            Err(rustix::io::Errno::NOENT) => epoll::add(&self.epoll, fd, data, flags)?,
+            Err(rustix::io::Errno::EXIST) => epoll::modify(&self.epoll, fd, data, flags)?,
+            other => other?,
+        }
+        self.watched = Some((raw, write));
+        Ok(())
     }
 
     /// Waits for a signal, or until `timeout` (`None`: no limit).
@@ -111,5 +143,21 @@ impl Waiter {
             std::thread::sleep(timeout.map_or(Self::FALLBACK, |t| t.min(Self::FALLBACK)));
         }
         (self.events.as_ref().and_then(Events::request), result)
+    }
+
+    /// Wakes for the vault socket too. Without epoll the loop polls anyway.
+    pub fn watch(&mut self, fd: BorrowedFd<'_>, write: bool) -> io::Result<()> {
+        match &mut self.events {
+            Some(events) => events.watch(fd, write),
+            None => Ok(()),
+        }
+    }
+
+    /// Forgets the vault socket after it was closed; closing took it out of
+    /// the epoll set.
+    pub fn unwatch(&mut self) {
+        if let Some(events) = &mut self.events {
+            events.watched = None;
+        }
     }
 }

@@ -16,7 +16,7 @@ thiserror.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 nix.workspace = true
 nok-common.workspace = true
-rustix = { workspace = true, features = ["pipe", "thread"] }
+rustix = { workspace = true, features = ["net", "pipe", "thread"] }
 
 [lints]
 workspace = true

@@ -13,6 +13,8 @@ use crate::log::Logger;
 pub struct Spec {
     pub name: &'static str,
     pub path: &'static str,
+    /// Gets its own end of the vault socket at each start (ADR-016).
+    pub vault: bool,
 }
 
 /// How a process ended.
@@ -170,15 +172,18 @@ mod tests {
     const ONE: &[Spec] = &[Spec {
         name: "a",
         path: "/a",
+        vault: false,
     }];
     const TWO: &[Spec] = &[
         Spec {
             name: "a",
             path: "/a",
+            vault: false,
         },
         Spec {
             name: "b",
             path: "/b",
+            vault: false,
         },
     ];
 
