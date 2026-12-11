@@ -24,12 +24,13 @@ mod linux {
     use std::os::fd::OwnedFd;
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use nok_runtime::config::{
         Config, Linux, Mount, Namespace, NamespaceType, OCI_VERSION, Process, Root, User,
     };
-    use nok_runtime::{Container, Exit, Helper, Runtime, Stdio};
+    use nok_runtime::{Container, Error, Exit, Helper, Runtime, Status, Stdio};
+    use rustix::process::Signal;
 
     const ROOTFS: &str = "/run/runtime-check/rootfs";
     const STATE: &str = "/run/nok/containers";
@@ -81,6 +82,10 @@ mod linux {
         report("inspect", inspect(&runtime));
         report("exit code", exit_code(&runtime));
         report("stdin", stdin(&runtime));
+        report("stop", stop(&runtime));
+        report("kill before start", kill_before_start(&runtime));
+        report("setup error", setup_error(&runtime));
+        report("exists", exists(&runtime));
         failed
     }
 
@@ -226,6 +231,89 @@ mod linux {
         Ok(())
     }
 
+    fn stop(runtime: &Runtime) -> Result<(), String> {
+        let id = "sleeper";
+        let mut container = runtime
+            .create(id, &config(id, "sleep"), Stdio::default())
+            .map_err(|e| format!("create: {e}"))?;
+        let created = runtime.status(&container);
+        runtime
+            .start(&mut container)
+            .map_err(|e| format!("start: {e}"))?;
+        std::thread::sleep(Duration::from_millis(200));
+        let running = runtime.status(&container);
+        let started = Instant::now();
+        // PID 1 of its namespace without a handler ignores SIGTERM.
+        let exit = runtime
+            .stop(&mut container, Duration::from_secs(1))
+            .map_err(|e| format!("stop: {e}"))?;
+        let took = started.elapsed();
+        let stopped = runtime.status(&container);
+        finish(runtime, container)?;
+        let want = (
+            Status::Created,
+            Status::Running,
+            Exit::Signal(9),
+            Status::Stopped,
+        );
+        if (created, running, exit, stopped) != want || took < Duration::from_secs(1) {
+            return Err(format!(
+                "{created:?} {running:?} {exit:?} {stopped:?} after {took:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn kill_before_start(runtime: &Runtime) -> Result<(), String> {
+        let id = "never";
+        let mut container = runtime
+            .create(id, &config(id, "exit7"), Stdio::default())
+            .map_err(|e| format!("create: {e}"))?;
+        runtime
+            .kill(&container, Signal::KILL)
+            .map_err(|e| format!("kill: {e}"))?;
+        let exit = runtime
+            .wait(&mut container)
+            .map_err(|e| format!("wait: {e}"))?;
+        let start = runtime.start(&mut container);
+        finish(runtime, container)?;
+        match (exit, start) {
+            (Exit::Signal(9), Err(Error::Ended(_))) => Ok(()),
+            (exit, start) => Err(format!("{exit:?}, start after kill: {start:?}")),
+        }
+    }
+
+    fn setup_error(runtime: &Runtime) -> Result<(), String> {
+        let id = "missing";
+        let mut config = config(id, "exit7");
+        config.process.args[0] = "/bin/missing".to_owned();
+        match runtime.create(id, &config, Stdio::default()) {
+            Err(Error::Setup(why)) if why.contains("executable not found: /bin/missing") => {
+                gone(id)
+            }
+            Err(e) => Err(format!("wrong error: {e}")),
+            Ok(_) => Err("created".to_owned()),
+        }
+    }
+
+    fn exists(runtime: &Runtime) -> Result<(), String> {
+        let id = "twice";
+        let mut first = runtime
+            .create(id, &config(id, "exit7"), Stdio::default())
+            .map_err(|e| format!("create: {e}"))?;
+        let second = runtime.create(id, &config(id, "exit7"), Stdio::default());
+        runtime
+            .start(&mut first)
+            .map_err(|e| format!("start: {e}"))?;
+        runtime.wait(&mut first).map_err(|e| format!("wait: {e}"))?;
+        finish(runtime, first)?;
+        match second {
+            Err(Error::Exists(_)) => Ok(()),
+            other => Err(format!("second create: {other:?}")),
+        }
+    }
+
+    /// Inside the container.
     fn payload(mode: &str) -> i32 {
         match mode {
             "inspect" => {
