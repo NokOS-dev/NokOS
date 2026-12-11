@@ -55,6 +55,8 @@ fn main() -> anyhow::Result<()> {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(nok_runtime::helper_main(&args));
     }
+    // Before any thread or child: taking it marks it close-on-exec.
+    let vault = take_vault();
     let args = Args::parse();
     let logs = nok_telemetry::init_logging("nokd")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -62,20 +64,23 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()
         .context("start the async runtime")?;
-    let result = runtime.block_on(run(args, logs));
+    let result = runtime.block_on(run(args, logs, vault));
     // A name lookup can still be running in a thread of its own; dropping the
     // runtime would wait for it, past the time nok-init allows.
     runtime.shutdown_timeout(EXIT_WAIT);
     result
 }
 
-async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
+async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<()> {
     // Before anything else, so that an early SIGTERM also ends nokd cleanly.
     let mut term = signal(SignalKind::terminate()).context("handle SIGTERM")?;
     let mut int = signal(SignalKind::interrupt()).context("handle SIGINT")?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "nokd started");
     let boot = Arc::new(boot::Recorder::system(power::started_by_init()));
     boot.record(stage::NOKD_START, env!("CARGO_PKG_VERSION"));
+    // Kept open while nokd runs: nok-init closes its end when this one closes.
+    // Recovering containers from it comes with WBS 2.11.
+    let _vault = vault_hello(vault).await;
 
     let given = pki::Paths {
         ca: args.ca.clone(),
@@ -108,6 +113,69 @@ async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
     }
     tracing::info!("nokd stopped");
     Ok(())
+}
+
+/// The vault socket nok-init passed, if any (ADR-016).
+#[cfg(target_os = "linux")]
+type VaultStart = Result<Option<nok_runtime::vault::VaultClient>, nok_runtime::vault::VaultError>;
+/// No vault outside Linux.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct VaultStart;
+
+#[cfg(target_os = "linux")]
+fn take_vault() -> VaultStart {
+    nok_runtime::vault::VaultClient::from_env()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn take_vault() -> VaultStart {
+    VaultStart
+}
+
+/// Says hello to the vault and logs what it holds.
+#[cfg(target_os = "linux")]
+async fn vault_hello(vault: VaultStart) -> Option<nok_runtime::vault::VaultClient> {
+    let mut client = match vault {
+        Ok(Some(client)) => client,
+        Ok(None) => {
+            tracing::info!("vault: not started by nok-init");
+            return None;
+        }
+        Err(e) => {
+            tracing::error!("vault: {e}");
+            return None;
+        }
+    };
+    let said = tokio::task::spawn_blocking(move || {
+        let hello = client.hello();
+        (client, hello)
+    })
+    .await;
+    match said {
+        Ok((client, Ok(hello))) => {
+            tracing::info!(
+                "vault: {} keys, {} exit records, {} dropped",
+                hello.keys,
+                hello.exits,
+                hello.dropped
+            );
+            Some(client)
+        }
+        Ok((_, Err(e))) => {
+            tracing::error!("vault: {e}");
+            None
+        }
+        Err(e) => {
+            tracing::error!("vault: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn vault_hello(_vault: VaultStart) -> Option<()> {
+    None
 }
 
 /// The machine configuration and the certificates of the management API. Only
