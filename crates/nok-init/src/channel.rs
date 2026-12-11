@@ -291,3 +291,205 @@ fn send(socket: &OwnedFd, id: u32, reply: &Reply, fds: &[BorrowedFd<'_>]) -> Sen
         Err(_) => Sent::Failed,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read, Write};
+
+    use nok_common::init_proto::{Ended, ExitRecord, ProcessId};
+
+    use super::*;
+
+    type Got = Vec<(u32, Reply, Vec<OwnedFd>)>;
+
+    /// Sends a request as nokd would.
+    fn ask(peer: &OwnedFd, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io::Result<()> {
+        let mut space =
+            vec![MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(fds.len().max(1)))];
+        let mut control = SendAncillaryBuffer::new(&mut space);
+        if !fds.is_empty() && !control.push(SendAncillaryMessage::ScmRights(fds)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        sendmsg(
+            peer,
+            &[IoSlice::new(bytes)],
+            &mut control,
+            SendFlags::empty(),
+        )?;
+        Ok(())
+    }
+
+    /// Every reply waiting on the peer's end.
+    fn answers(peer: &OwnedFd) -> io::Result<Got> {
+        let mut got = Vec::new();
+        loop {
+            let mut buffer = [0u8; MAX_MESSAGE];
+            let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_FDS))];
+            let mut control = RecvAncillaryBuffer::new(&mut space);
+            let mut iov = [IoSliceMut::new(&mut buffer)];
+            let message = match recvmsg(peer, &mut iov, &mut control, RecvFlags::DONTWAIT) {
+                Ok(message) => message,
+                Err(Errno::AGAIN) => return Ok(got),
+                Err(e) => return Err(e.into()),
+            };
+            let mut fds = Vec::new();
+            for item in control.drain() {
+                if let RecvAncillaryMessage::ScmRights(received) = item {
+                    fds.extend(received);
+                }
+            }
+            let bytes = buffer.get(..message.bytes).unwrap_or_default();
+            let (id, reply) = proto::decode_reply(bytes).map_err(io::Error::other)?;
+            got.push((id, reply, fds));
+        }
+    }
+
+    fn replies(got: &Got) -> Vec<(u32, Reply)> {
+        got.iter().map(|(id, r, _)| (*id, r.clone())).collect()
+    }
+
+    #[test]
+    fn hello_put_and_list_hand_back_working_descriptors() -> io::Result<()> {
+        let (mut channel, peer) = Channel::pair()?;
+        let (mut vault, mut log) = (Vault::default(), Logger::default());
+        let (reader, mut writer) = io::pipe()?;
+        let reader = OwnedFd::from(reader);
+        ask(
+            &peer,
+            &proto::encode_request(1, &Request::Hello { version: VERSION }),
+            &[],
+        )?;
+        let put = Request::Put {
+            key: b"ctr/a".to_vec(),
+        };
+        ask(&peer, &proto::encode_request(2, &put), &[reader.as_fd()])?;
+        drop(reader);
+        ask(&peer, &proto::encode_request(3, &Request::List), &[])?;
+        assert_eq!(
+            channel.serve(&mut vault, &mut log),
+            Status::Open { write: false }
+        );
+        let got = answers(&peer)?;
+        let hello = Reply::HelloOk {
+            version: VERSION,
+            keys: 0,
+            exits: 0,
+            dropped: 0,
+        };
+        let entry = Reply::Entry {
+            key: b"ctr/a".to_vec(),
+        };
+        assert_eq!(
+            replies(&got),
+            [(1, hello), (2, Reply::Ok), (3, entry), (3, Reply::End)]
+        );
+        // The copy works, and the vault still holds the original.
+        writer.write_all(b"kept")?;
+        let copy = got.into_iter().find_map(|(_, _, mut fds)| fds.pop());
+        let mut text = [0u8; 4];
+        std::fs::File::from(copy.ok_or(io::ErrorKind::NotFound)?).read_exact(&mut text)?;
+        assert_eq!(&text, b"kept");
+        assert_eq!((vault.keys(), vault.fds()), (1, 1));
+        Ok(())
+    }
+
+    #[test]
+    fn bad_messages_get_err_and_descriptors_are_closed() -> io::Result<()> {
+        let (mut channel, peer) = Channel::pair()?;
+        let (mut vault, mut log) = (Vault::default(), Logger::default());
+        // Every copy of the writing end that is sent must be closed again:
+        // then the reading end sees the end of the pipe.
+        let (reader, writer) = io::pipe()?;
+        let reader = OwnedFd::from(reader);
+        let writer = OwnedFd::from(writer);
+        let borrowed = vec![writer.as_fd(); 17];
+        ask(&peer, b"garbage", &[])?;
+        let list = proto::encode_request(7, &Request::List);
+        ask(&peer, &list, borrowed.get(..1).unwrap_or_default())?;
+        let put = proto::encode_request(8, &Request::Put { key: b"k".to_vec() });
+        ask(&peer, &put, &borrowed)?;
+        ask(
+            &peer,
+            &proto::encode_request(9, &Request::Hello { version: 9 }),
+            &[],
+        )?;
+        drop(borrowed);
+        drop(writer);
+        assert_eq!(
+            channel.serve(&mut vault, &mut log),
+            Status::Open { write: false }
+        );
+        let got = answers(&peer)?;
+        let expected = [
+            (0, Reply::Err(ErrorCode::Malformed)),
+            (7, Reply::Err(ErrorCode::Fds)),
+            (8, Reply::Err(ErrorCode::Fds)),
+            (9, Reply::Err(ErrorCode::Version)),
+        ];
+        assert_eq!(replies(&got), expected);
+        assert_eq!(vault.fds(), 0);
+        drop(got);
+        rustix::fs::fcntl_setfl(&reader, rustix::fs::OFlags::NONBLOCK)?;
+        let mut byte = [0u8; 1];
+        let read = rustix::io::read(&reader, &mut byte);
+        assert_eq!(read, Ok(0), "no copy of the writing end is left open");
+        Ok(())
+    }
+
+    #[test]
+    fn exits_come_in_batches_and_ack_forgets_them() -> io::Result<()> {
+        let (mut channel, peer) = Channel::pair()?;
+        let (mut vault, mut log) = (Vault::default(), Logger::default());
+        let records: Vec<ExitRecord> = (1..=130)
+            .map(|pid| ExitRecord {
+                process: ProcessId { pid, start_time: 5 },
+                ended: Ended::Code(7),
+                reaped_ns: 0,
+            })
+            .collect();
+        for r in &records {
+            vault.record(*r);
+        }
+        ask(&peer, &proto::encode_request(4, &Request::Exits), &[])?;
+        assert_eq!(
+            channel.serve(&mut vault, &mut log),
+            Status::Open { write: false }
+        );
+        let sizes: Vec<usize> = answers(&peer)?
+            .into_iter()
+            .map(|(_, reply, _)| match reply {
+                Reply::ExitBatch(batch) => batch.len(),
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(sizes, [64, 64, 2, 0]);
+        let all: Vec<ProcessId> = records.iter().map(|r| r.process).collect();
+        ask(
+            &peer,
+            &proto::encode_request(5, &Request::AckExits(all)),
+            &[],
+        )?;
+        channel.serve(&mut vault, &mut log);
+        assert_eq!(replies(&answers(&peer)?), [(5, Reply::Ok)]);
+        assert_eq!(vault.exit_count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_closed_peer_or_too_many_bad_messages_close_the_channel() -> io::Result<()> {
+        let (mut vault, mut log) = (Vault::default(), Logger::default());
+        let (mut channel, peer) = Channel::pair()?;
+        drop(peer);
+        assert_eq!(channel.serve(&mut vault, &mut log), Status::Closed);
+
+        let (mut channel, peer) = Channel::pair()?;
+        let mut status = Status::Open { write: false };
+        for _ in 0..MAX_BAD {
+            ask(&peer, b"bad", &[])?;
+            status = channel.serve(&mut vault, &mut log);
+            let _ = answers(&peer)?;
+        }
+        assert_eq!(status, Status::Closed);
+        Ok(())
+    }
+}
