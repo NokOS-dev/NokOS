@@ -35,6 +35,10 @@ mod linux {
     const ROOTFS: &str = "/run/runtime-check/rootfs";
     const STATE: &str = "/run/nok/containers";
     const CGROUPS: &str = "/sys/fs/cgroup";
+    /// Devices the kernel creates in every new network namespace.
+    const TUNNEL_FALLBACKS: &[&str] = &[
+        "sit0", "tunl0", "ip6tnl0", "ip6gre0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6_vti0",
+    ];
     const EXPECTED: &str = "pid=1 host=inspect uid=1000 gid=1000 groups=2000 net=lo \
                             root=ro proc=ok dev=ok cwd=/home";
 
@@ -345,11 +349,14 @@ mod linux {
                 .unwrap_or_default()
         };
         let hostname = fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
+        // The kernel adds a fallback device to every network namespace for
+        // each tunnel type it has (sit0 with IPv6); only real devices count.
         let net: Vec<String> = fs::read_to_string("/proc/net/dev")
             .unwrap_or_default()
             .lines()
             .skip(2)
             .filter_map(|l| l.split(':').next().map(|n| n.trim().to_owned()))
+            .filter(|name| !TUNNEL_FALLBACKS.contains(&name.as_str()))
             .collect();
         let root = match fs::File::create("/probe") {
             Ok(_) => "rw".to_owned(),
