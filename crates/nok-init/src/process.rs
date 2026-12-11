@@ -1,11 +1,14 @@
 //! Starting service processes and reaping children.
 
 use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 use nix::sys::signal::SigSet;
 use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+use nok_common::init_proto::ENV_FD;
+use rustix::io::FdFlags;
 use rustix::process::{Pid, WaitOptions, wait, waitpid};
 
 use crate::supervisor::{Exit, Spec};
@@ -14,8 +17,16 @@ use crate::supervisor::{Exit, Spec};
 ///
 /// The child would inherit the signals nok-init blocks, and a blocked SIGTERM
 /// never stops a service, so its signal mask is cleared.
-pub fn spawn(spec: &Spec) -> io::Result<u32> {
+///
+/// `vault` is the service's end of the vault socket: it is made inheritable
+/// and its number is put in [`ENV_FD`] (ADR-016). The caller closes its copy
+/// right after; nok-init has one thread, so no other child can get it.
+pub fn spawn(spec: &Spec, vault: Option<BorrowedFd<'_>>) -> io::Result<u32> {
     let mut command = Command::new(spec.path);
+    if let Some(fd) = vault {
+        rustix::io::fcntl_setfd(fd, FdFlags::empty())?;
+        command.env(ENV_FD, fd.as_raw_fd().to_string());
+    }
     // SAFETY: the closure runs between fork and exec. It only calls
     // pthread_sigmask, which is async-signal-safe, and does not allocate.
     // Unblocking in nok-init around the spawn instead could lose a signal.

@@ -17,9 +17,7 @@
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod boot;
-// Wired into the main loop in a later commit of WBS 2.3.
 #[cfg(target_os = "linux")]
-#[allow(dead_code)]
 mod channel;
 #[cfg(target_os = "linux")]
 mod console;
@@ -43,9 +41,8 @@ mod state;
 mod supervisor;
 #[cfg(target_os = "linux")]
 mod system;
-// Wired into the main loop in a later commit of WBS 2.3.
 #[cfg(any(target_os = "linux", test))]
-#[allow(dead_code)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod vault;
 
 /// Started in this order.
@@ -53,7 +50,13 @@ mod vault;
 const SERVICES: &[supervisor::Spec] = &[supervisor::Spec {
     name: "nokd",
     path: "/usr/bin/nokd",
+    vault: true,
 }];
+
+/// Descriptors nok-init may hold: the vault's ([`vault::MAX_TOTAL_FDS`])
+/// with room to spare. Services inherit the limit.
+#[cfg(target_os = "linux")]
+const OPEN_FILES: u64 = 16_384;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
@@ -134,11 +137,46 @@ fn supervise(log: &mut log::Logger, boot: &mut boot::BootLog) -> ! {
     if state == state::Verdict::Reboot {
         shut_down(shutdown::Action::Reboot, &supervisor, &mut waiter, log);
     }
+    raise_open_files(log);
+    let mut vault = vault::Vault::default();
+    let mut channel: Option<channel::Channel> = None;
     loop {
-        while let Some((pid, exit)) = process::reap() {
-            supervisor.on_exit(pid, exit, Instant::now(), log);
+        while let Some(reaped) = process::reap_one() {
+            let service = supervisor
+                .running()
+                .iter()
+                .any(|(_, pid)| *pid == reaped.pid);
+            if !service {
+                vault.record(exit_record(&reaped));
+            }
+            if channel.as_ref().is_some_and(|c| c.owner() == reaped.pid) {
+                channel = None;
+                waiter.unwatch();
+                log.info(&format!(
+                    "vault: holding {} keys ({} descriptors) and {} exit records",
+                    vault.keys(),
+                    vault.fds(),
+                    vault.exit_count()
+                ));
+            }
+            supervisor.on_exit(reaped.pid, reaped.exit, Instant::now(), log);
         }
-        supervisor.start_due(Instant::now(), log, process::spawn);
+        supervisor.start_due(Instant::now(), log, |spec| {
+            start(spec, &mut channel, &mut waiter)
+        });
+        if let Some(open) = channel.as_mut() {
+            match open.serve(&mut vault, log) {
+                channel::Status::Closed => {
+                    channel = None;
+                    waiter.unwatch();
+                }
+                channel::Status::Open { write } => {
+                    if let Err(e) = waiter.watch(open.fd(), write) {
+                        log.error(&format!("vault: cannot watch the socket: {e}"));
+                    }
+                }
+            }
+        }
 
         let (request, waited) = waiter.wait(supervisor.next_start(Instant::now()));
         if let Err(e) = waited {
@@ -149,8 +187,66 @@ fn supervise(log: &mut log::Logger, boot: &mut boot::BootLog) -> ! {
             }
         }
         if let Some(action) = request {
+            // Containers stop with everything else; the vault goes first.
+            drop(channel.take());
+            drop(std::mem::take(&mut vault));
             shut_down(action, &supervisor, &mut waiter, log);
         }
+    }
+}
+
+/// Starts a service; one that uses the vault gets a new socket pair.
+#[cfg(target_os = "linux")]
+fn start(
+    spec: &supervisor::Spec,
+    channel: &mut Option<channel::Channel>,
+    waiter: &mut events::Waiter,
+) -> std::io::Result<u32> {
+    use std::os::fd::AsFd;
+    if !spec.vault {
+        return process::spawn(spec, None);
+    }
+    let (mut ours, theirs) = channel::Channel::pair()?;
+    let pid = process::spawn(spec, Some(theirs.as_fd()))?;
+    // Only the service holds its end from here on.
+    drop(theirs);
+    ours.set_owner(pid);
+    *channel = Some(ours);
+    waiter.unwatch();
+    Ok(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn exit_record(reaped: &process::Reaped) -> nok_common::init_proto::ExitRecord {
+    use nok_common::init_proto::{Ended, ExitRecord, ProcessId};
+    ExitRecord {
+        process: ProcessId {
+            pid: reaped.pid,
+            // Unknown if /proc did not show it: then nokd cannot match it.
+            start_time: reaped.start_time.unwrap_or(0),
+        },
+        ended: match reaped.exit {
+            supervisor::Exit::Code(code) => Ended::Code(code),
+            supervisor::Exit::Signal(signal) => Ended::Signal(signal),
+        },
+        reaped_ns: boot::now(),
+    }
+}
+
+/// Raises the open file limit to [`OPEN_FILES`], never lowering it.
+#[cfg(target_os = "linux")]
+fn raise_open_files(log: &mut log::Logger) {
+    use rustix::process::{Resource, getrlimit, setrlimit};
+    let old = getrlimit(Resource::Nofile);
+    let raise = |limit: Option<u64>| limit.map(|l| l.max(OPEN_FILES));
+    let new = rustix::process::Rlimit {
+        current: raise(old.current),
+        maximum: raise(old.maximum),
+    };
+    if new != old
+        && let Err(e) = setrlimit(Resource::Nofile, new)
+    {
+        log.error(&format!("cannot raise the open file limit: {e}"));
     }
 }
 
