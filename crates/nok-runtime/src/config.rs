@@ -5,6 +5,9 @@
 //! not in these types, so reading a `config.json` that has one fails
 //! (`deny_unknown_fields`): an unknown security setting is never ignored.
 
+use std::collections::BTreeSet;
+use std::path::{Component, Path};
+
 use serde::{Deserialize, Serialize};
 
 /// OCI runtime spec version these types follow.
@@ -137,4 +140,184 @@ pub fn check_id(id: &str) -> Result<(), ConfigError> {
     } else {
         Err(ConfigError::Id(id.to_owned()))
     }
+}
+
+/// An absolute path with only normal components (no `.` or `..`).
+fn clean_absolute(path: &str) -> bool {
+    let path = Path::new(path);
+    path.is_absolute()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
+impl Config {
+    /// Checks everything that can be checked without the machine.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let major = self.oci_version.split('.').next();
+        if major != Some("1") {
+            return Err(ConfigError::Version(self.oci_version.clone()));
+        }
+        if self.process.args.is_empty() {
+            return Err(ConfigError::NoArgs);
+        }
+        for (field, path) in [
+            ("process.cwd", &self.process.cwd),
+            ("root.path", &self.root.path),
+        ] {
+            if !clean_absolute(path) {
+                return Err(ConfigError::Path {
+                    field,
+                    path: path.clone(),
+                });
+            }
+        }
+        if let Some(path) = &self.linux.cgroups_path
+            && !clean_absolute(path)
+        {
+            return Err(ConfigError::Path {
+                field: "linux.cgroupsPath",
+                path: path.clone(),
+            });
+        }
+        if let Some(bad) = self.process.env.iter().find(|e| !e.contains('=')) {
+            return Err(ConfigError::Env(bad.clone()));
+        }
+        let mut seen = BTreeSet::new();
+        for ns in &self.linux.namespaces {
+            if !seen.insert(ns.typ) {
+                return Err(ConfigError::DuplicateNamespace(ns.typ));
+            }
+        }
+        if !self.has(NamespaceType::Mount) {
+            return Err(ConfigError::NoMountNamespace);
+        }
+        if let Some(name) = &self.hostname {
+            if !self.has(NamespaceType::Uts) {
+                return Err(ConfigError::HostnameWithoutUts);
+            }
+            let ok = !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'));
+            if !ok {
+                return Err(ConfigError::Hostname(name.clone()));
+            }
+        }
+        for mount in &self.mounts {
+            mount.check()?;
+        }
+        Ok(())
+    }
+
+    pub fn has(&self, typ: NamespaceType) -> bool {
+        self.linux.namespaces.iter().any(|ns| ns.typ == typ)
+    }
+
+    /// `PATH` from the process environment, or the usual default.
+    pub fn path_var(&self) -> &str {
+        self.process
+            .env
+            .iter()
+            .find_map(|e| e.strip_prefix("PATH="))
+            .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    }
+}
+
+/// Mount options turned into flags and filesystem data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MountOptions {
+    pub readonly: bool,
+    pub nosuid: bool,
+    pub nodev: bool,
+    pub noexec: bool,
+    pub noatime: bool,
+    pub strictatime: bool,
+    pub bind: bool,
+    /// `rbind`: submounts too.
+    pub recursive: bool,
+    /// `key=value` and other filesystem options, joined by commas.
+    pub data: String,
+}
+
+/// Filesystem types a mount may name, besides bind mounts.
+const FILESYSTEMS: &[&str] = &["proc", "tmpfs", "sysfs", "devpts", "mqueue", "cgroup2"];
+
+impl Mount {
+    fn fail(&self, reason: impl Into<String>) -> ConfigError {
+        ConfigError::Mount {
+            destination: self.destination.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        if !clean_absolute(&self.destination) || self.destination == "/" {
+            return Err(self.fail("destination must be an absolute path below /, without .."));
+        }
+        let options = self.options()?;
+        if options.bind {
+            match &self.source {
+                Some(source) if clean_absolute(source) => {}
+                _ => return Err(self.fail("a bind mount needs an absolute source without ..")),
+            }
+        } else {
+            match self.typ.as_deref() {
+                Some(t) if FILESYSTEMS.contains(&t) => {}
+                Some(t) => return Err(self.fail(format!("filesystem type {t:?} is not supported"))),
+                None => return Err(self.fail("type is missing")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Parses `options`. Unknown flags are refused; `key=value` entries go to
+    /// the filesystem.
+    pub fn options(&self) -> Result<MountOptions, ConfigError> {
+        let mut o = MountOptions {
+            bind: self.typ.as_deref() == Some("bind"),
+            ..MountOptions::default()
+        };
+        let mut data = Vec::new();
+        for option in &self.options {
+            match option.as_str() {
+                "ro" => o.readonly = true,
+                "rw" => o.readonly = false,
+                "nosuid" => o.nosuid = true,
+                "nodev" => o.nodev = true,
+                "noexec" => o.noexec = true,
+                "noatime" => o.noatime = true,
+                "strictatime" => o.strictatime = true,
+                "relatime" | "suid" | "dev" | "exec" | "private" | "rprivate" => {}
+                "bind" => o.bind = true,
+                "rbind" => {
+                    o.bind = true;
+                    o.recursive = true;
+                }
+                other if other.contains('=') && !other.contains(',') => data.push(other),
+                "newinstance" => data.push(option),
+                other => return Err(self.fail(format!("option {other:?} is not supported"))),
+            }
+        }
+        o.data = data.join(",");
+        Ok(o)
+    }
+}
+
+/// Finds `name` as the container will: absolute, or along `path_var`.
+/// `exists` says whether a path inside the container is an executable file.
+pub fn resolve_executable(
+    name: &str,
+    path_var: &str,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if name.contains('/') {
+        return exists(name).then(|| name.to_owned());
+    }
+    path_var
+        .split(':')
+        .filter(|dir| dir.starts_with('/'))
+        .map(|dir| format!("{}/{name}", dir.trim_end_matches('/')))
+        .find(|candidate| exists(candidate))
 }
