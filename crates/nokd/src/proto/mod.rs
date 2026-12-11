@@ -446,7 +446,8 @@ fn stress() -> anyhow::Result<()> {
                 tracing::info!("proto: stress {id} hung; children: {}", children());
             }
         }
-        if hung + failed.len() >= 5 && ok == 0 {
+        if (hung + failed.len() >= 5 && ok == 0) || hung >= 10 {
+            tracing::info!("proto: stress stopped early after {} containers", i + 1);
             break;
         }
     }
