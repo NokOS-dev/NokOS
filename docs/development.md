@@ -277,6 +277,33 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
   - 이어 쓰면 OVMF 변수 저장소가 약 63회 부팅 뒤 가득 차고, 64·65회차에서 펌웨어가 저장소를 정리하느라 60초 넘게 멈춥니다. 커널은 시작도 하지 않습니다.
   - 그래서 기본값에서는 이 펌웨어 문제를 빼고 NokOS의 부팅만 셉니다. 원인은 따로 이슈로 추적합니다.
 
+### 컨테이너 런타임 (WBS 2.8)
+
+`nok-runtime`은 컨테이너를 만들고, 시작하고, 멈추고, 지웁니다. 구조는 [ADR-004](adr/004-OCI-런타임-구현.md)를 따릅니다.
+
+- **설정:** OCI `config.json`의 부분집합입니다(`nok_runtime::config`). 필드 이름은 OCI와 같고, 우리가 구현하지 않은 필드가 있으면 읽을 때 오류가 납니다. 모르는 보안 설정을 조용히 무시하지 않기 위해서입니다.
+- **만드는 과정:**
+  1. nokd(멀티스레드)가 `/run/nok/containers/<id>/config.json`을 쓰고, 도우미 `nokd runtime-init <dir> <cgroup>`을 실행합니다.
+  2. 도우미(스레드 하나)는 cgroup(기본 `/sys/fs/cgroup/nok/<id>`)에 들어가고, namespace를 나눈 뒤 fork합니다.
+  3. 컨테이너 init이 다음을 준비합니다.
+     - `/dev` tmpfs와 장치, 설정의 마운트
+     - `pivot_root`, 읽기 전용 루트, 호스트 이름
+     - 실행 파일이 있는지 확인
+  4. 준비가 끝나면 `exec.fifo`에서 시작을 기다립니다.
+- **루트 안 경로:** `openat2(RESOLVE_IN_ROOT)`로 열고 `/proc/self/fd/N`에 마운트합니다. 그래서 이미지 안의 심볼릭 링크가 마운트를 루트 밖으로 보낼 수 없습니다.
+- **호출자 조건:** child subreaper여야 합니다(ADR-007). 도우미가 끝나면 init이 호출자의 자식이 되고, 호출자가 `wait`로 종료 상태를 거둡니다.
+- **오류:** 준비 단계의 실패(예: 실행 파일 없음)는 `error` 파일로 nokd에 돌아오며, 컨테이너 stderr에는 섞이지 않습니다. 시작 뒤 exec가 실패하면 종료 코드는 127입니다.
+- **API:** `create`, `start`, `kill`, `wait`, `stop`, `delete`, `status`. 모두 동기 함수라 nokd는 `spawn_blocking`으로 부릅니다.
+- **`stop`:** SIGTERM을 보내고, 제한 시간이 지나면 SIGKILL을 보냅니다. namespace의 PID 1은 처리기가 없으면 SIGTERM을 무시합니다.
+- **아직 없는 것:**
+  - 자원 제한(2.9)
+  - capability 축소, no_new_privs, seccomp(2.10): 그전까지 컨테이너는 root 권한을 그대로 가집니다. 2.13 전에는 바깥에서 컨테이너를 만들 길이 없습니다.
+  - 상태 저장과 nokd 재시작 복구(2.11)
+  - 기존 namespace에 들어가기(Phase 3)
+- **시험:** `cargo xtask test vm`의 `runtime` 사례에서 확인합니다.
+  - `pivot_root`는 initramfs 위에서 동작하지 않으므로, 시험용 `/init`(nok-init example `tmpfs-root`)이 루트를 tmpfs로 옮긴 뒤 nok-init을 실행합니다.
+  - nok-runtime example `vm-check`가 nokd 대신 돌며, 컨테이너 안 상태와 각 동작을 확인합니다.
+
 ### 커널 빌드 (WBS 1.1)
 
 ```sh

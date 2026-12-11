@@ -15,6 +15,7 @@ nok-api.workspace = true
 nok-common.workspace = true
 nok-config.workspace = true
 nok-net.workspace = true
+nok-runtime.workspace = true
 nok-telemetry.workspace = true
 # time: CLOCK_BOOTTIME for the boot timeline.
 rustix = { workspace = true, features = ["time"] }

@@ -21,6 +21,7 @@ rtnetlink = "0.24"
 rustix = { version = "1", features = ["event", "fs", "mount", "process", "stdio", "system"] }
 rustls-webpki = { version = "0.103", default-features = false }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Reading only. Pinned: minor releases change the API (docs/plan.md §7).
 serde-saphyr = { version = "=2.2.0", default-features = false, features = ["deserialize"] }
 thiserror = "2"
@@ -36,6 +37,7 @@ nok-api = { path = "crates/nok-api" }
 nok-common = { path = "crates/nok-common" }
 nok-config = { path = "crates/nok-config" }
 nok-net = { path = "crates/nok-net" }
+nok-runtime = { path = "crates/nok-runtime" }
 nok-state = { path = "crates/nok-state" }
 nok-telemetry = { path = "crates/nok-telemetry" }
 nokd = { path = "crates/nokd" }
