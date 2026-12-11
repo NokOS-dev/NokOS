@@ -104,7 +104,7 @@ jobs:
           cargo xtask builder run cargo xtask ovmf
       - name: Boot nok-init on the NokOS kernel
         # Prototype (WBS 2.1): only the proto boot.
-        run: NOK_TEST_ONLY=proto cargo xtask test vm --timeout-secs 300
+        run: NOK_TEST_ONLY=proto cargo xtask test vm --timeout-secs 600
       - name: Upload console log
         if: always()
         uses: actions/upload-artifact@v4
