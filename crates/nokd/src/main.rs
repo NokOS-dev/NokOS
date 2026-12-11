@@ -49,6 +49,11 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Prototype (WBS 2.1): what runs inside the test containers.
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("proto-payload") {
+        nokd::proto::payload(&std::env::args().nth(2).unwrap_or_default());
+    }
     let args = Args::parse();
     let logs = nok_telemetry::init_logging("nokd")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -88,6 +93,11 @@ async fn run(args: Args, logs: LogBuffer) -> anyhow::Result<()> {
         stopping.clone(),
     ));
     let api = tokio::spawn(management_api(args.listen, pki_paths, logs, boot, stopping));
+    // Prototype (WBS 2.1): only nokd started by nok-init, on the test VM.
+    #[cfg(target_os = "linux")]
+    if power::started_by_init() {
+        tokio::spawn(nokd::proto::run());
+    }
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}

@@ -7,6 +7,8 @@ pub mod machine;
 pub mod network;
 pub mod pki;
 pub mod power;
+#[cfg(target_os = "linux")]
+pub mod proto;
 pub mod server;
 pub mod service;
 #[cfg(test)]

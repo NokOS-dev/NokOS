@@ -476,6 +476,31 @@ const CASES: &[Case] = &[
     },
 ];
 
+/// Prototype for ADR-004 (WBS 2.1), never merged: runs only with
+/// `NOK_TEST_ONLY=proto`. nokd runs containers, is killed, and checks them
+/// again after nok-init restarts it.
+const PROTO: Case = Case {
+    name: "proto",
+    var: &[
+        "formatted /dev/vda6",
+        "/dev/vda6 mounted on /var",
+        "/var is on the STATE partition",
+    ],
+    service: &["nokd started"],
+    messages: &[
+        "proto: runtime",
+        "proto: killing nokd",
+        "nokd was killed by signal 9",
+        "proto: after restart",
+        "proto: done",
+    ],
+    end: None,
+    outside: None,
+    state: None,
+    image: Some(DiskImage::First),
+    absent: &["proto: failed", "proto: task failed"],
+};
+
 /// `/var` on the disk image after `disk-grow`.
 const DISK_GROWN_KEPT: &[&str] = &[
     "STATE partition /dev/vda6 (128 MiB)",
@@ -639,12 +664,16 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         image: &image,
         firmware: (&firmware.0, &firmware.1),
     };
-    let logs = CASES
+    let cases: Vec<&Case> = match std::env::var("NOK_TEST_ONLY").as_deref() {
+        Ok("proto") => vec![&PROTO],
+        _ => CASES.iter().collect(),
+    };
+    let logs = cases
         .iter()
         .map(|case| boot(case, &files, timeout))
         .collect::<Result<Vec<_>>>();
     // One file with all boots for the CI artifact, also after a failure.
-    let all: Vec<String> = CASES
+    let all: Vec<String> = cases
         .iter()
         .map(|c| {
             let log = read_lossy(&work.join(format!("console-{}.log", c.name)));
@@ -782,6 +811,11 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     };
 
     let console = read_lossy(&log);
+    if case.name == PROTO.name {
+        for line in console.lines().filter(|l| l.contains("proto:")) {
+            println!("  {}", line.trim());
+        }
+    }
     let reason = exited.then(|| shutdown_reason(&read_lossy(&qmp)));
     let mut judged = judge(case, &console, reason.as_ref().map(|r| r.as_deref()));
     if judged.is_ok()
