@@ -17,6 +17,10 @@
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod boot;
+// Wired into the main loop in a later commit of WBS 2.3.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+mod channel;
 #[cfg(target_os = "linux")]
 mod console;
 #[cfg(target_os = "linux")]
