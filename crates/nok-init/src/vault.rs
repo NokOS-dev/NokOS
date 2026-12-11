@@ -130,6 +130,15 @@ mod tests {
 
     use super::*;
 
+    impl Vault {
+        fn with_limits(limits: Limits) -> Self {
+            Self {
+                limits,
+                ..Self::default()
+            }
+        }
+    }
+
     fn nulls(n: usize) -> io::Result<Vec<OwnedFd>> {
         (0..n)
             .map(|_| std::fs::File::open("/dev/null").map(OwnedFd::from))
@@ -186,25 +195,37 @@ mod tests {
     }
 
     #[test]
+    fn the_default_limits_are_those_of_adr_016() {
+        let limits = Limits::default();
+        assert_eq!((limits.keys, limits.fds, limits.exits), (4096, 8192, 4096));
+    }
+
+    /// Small limits: the real ones need more descriptors than a test may open.
+    #[test]
     fn the_key_and_fd_limits_hold() -> io::Result<()> {
-        let mut v = Vault::default();
-        for i in 0..MAX_KEYS {
+        let small = Limits {
+            keys: 4,
+            fds: 3 * MAX_FDS,
+            exits: 4,
+        };
+        let mut v = Vault::with_limits(small);
+        for i in 0..small.keys {
             assert_eq!(v.put(i.to_string().into_bytes(), nulls(1)?), Ok(()));
         }
         assert_eq!(v.put(b"one more".to_vec(), nulls(1)?), Err(ErrorCode::Full));
         // Replacing an existing key is still allowed at the key limit.
         assert_eq!(v.put(b"0".to_vec(), nulls(2)?), Ok(()));
-        assert_eq!(v.fds(), MAX_KEYS + 1);
+        assert_eq!(v.fds(), small.keys + 1);
 
-        let mut v = Vault::default();
-        for i in 0..MAX_TOTAL_FDS / MAX_FDS {
+        let mut v = Vault::with_limits(small);
+        for i in 0..small.fds / MAX_FDS {
             assert_eq!(v.put(i.to_string().into_bytes(), nulls(MAX_FDS)?), Ok(()));
         }
-        assert_eq!(v.fds(), MAX_TOTAL_FDS);
+        assert_eq!(v.fds(), small.fds);
         assert_eq!(v.put(b"x".to_vec(), nulls(1)?), Err(ErrorCode::Full));
         // Fewer descriptors under the same key fit.
         assert_eq!(v.put(b"0".to_vec(), nulls(1)?), Ok(()));
-        assert_eq!(v.fds(), MAX_TOTAL_FDS - MAX_FDS + 1);
+        assert_eq!(v.fds(), small.fds - MAX_FDS + 1);
         Ok(())
     }
 
