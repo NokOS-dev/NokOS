@@ -3,3 +3,4 @@
 pub mod boot;
 pub mod fs;
 pub mod init_proto;
+pub mod proc_stat;
