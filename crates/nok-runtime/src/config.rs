@@ -321,3 +321,209 @@ pub fn resolve_executable(
         .map(|dir| format!("{}/{name}", dir.trim_end_matches('/')))
         .find(|candidate| exists(candidate))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            oci_version: OCI_VERSION.to_owned(),
+            process: Process {
+                args: vec!["/bin/app".to_owned()],
+                env: vec!["PATH=/bin".to_owned()],
+                cwd: "/".to_owned(),
+                user: User::default(),
+            },
+            root: Root {
+                path: "/run/rootfs".to_owned(),
+                readonly: true,
+            },
+            hostname: Some("ctr-1".to_owned()),
+            mounts: vec![Mount {
+                destination: "/proc".to_owned(),
+                typ: Some("proc".to_owned()),
+                source: Some("proc".to_owned()),
+                options: vec!["nosuid".to_owned(), "nodev".to_owned()],
+            }],
+            linux: Linux {
+                namespaces: [NamespaceType::Mount, NamespaceType::Uts, NamespaceType::Pid]
+                    .into_iter()
+                    .map(|typ| Namespace { typ })
+                    .collect(),
+                cgroups_path: Some("/nok/ctr-1".to_owned()),
+            },
+        }
+    }
+
+    #[test]
+    fn a_good_configuration_passes_and_round_trips() {
+        let c = config();
+        assert_eq!(c.validate(), Ok(()));
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"ociVersion\":\"1.2.0\""), "{json}");
+        assert!(json.contains("\"cgroupsPath\""), "{json}");
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn unknown_fields_are_refused_not_ignored() {
+        let mut value = serde_json::to_value(config()).unwrap();
+        value["linux"]["seccomp"] = serde_json::json!({"defaultAction": "SCMP_ACT_ALLOW"});
+        let err = serde_json::from_value::<Config>(value).unwrap_err();
+        assert!(err.to_string().contains("seccomp"), "{err}");
+
+        let mut value = serde_json::to_value(config()).unwrap();
+        value["linux"]["namespaces"][0]["path"] = "/proc/1/ns/net".into();
+        assert!(serde_json::from_value::<Config>(value).is_err());
+
+        let mut value = serde_json::to_value(config()).unwrap();
+        value["linux"]["namespaces"][0]["type"] = "user".into();
+        assert!(serde_json::from_value::<Config>(value).is_err());
+    }
+
+    #[test]
+    fn ids_become_safe_names() {
+        for good in ["a", "ctr-1", "x.y_z", &"a".repeat(MAX_ID)] {
+            assert_eq!(check_id(good), Ok(()), "{good}");
+        }
+        for bad in ["", ".", "..", "a/b", "a b", &"a".repeat(MAX_ID + 1), "ü"] {
+            assert!(check_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn paths_must_be_absolute_and_clean() {
+        let mut c = config();
+        c.root.path = "rootfs".to_owned();
+        assert!(matches!(
+            c.validate(),
+            Err(ConfigError::Path {
+                field: "root.path",
+                ..
+            })
+        ));
+        let mut c = config();
+        c.process.cwd = "/a/../b".to_owned();
+        assert!(matches!(c.validate(), Err(ConfigError::Path { .. })));
+        let mut c = config();
+        c.linux.cgroups_path = Some("/nok/../x".to_owned());
+        assert!(matches!(c.validate(), Err(ConfigError::Path { .. })));
+        let mut c = config();
+        c.mounts[0].destination = "/proc/../etc".to_owned();
+        assert!(matches!(c.validate(), Err(ConfigError::Mount { .. })));
+        let mut c = config();
+        c.mounts[0].destination = "/".to_owned();
+        assert!(matches!(c.validate(), Err(ConfigError::Mount { .. })));
+    }
+
+    #[test]
+    fn namespaces_and_hostname_rules() {
+        let mut c = config();
+        c.linux.namespaces.push(Namespace {
+            typ: NamespaceType::Pid,
+        });
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::DuplicateNamespace(NamespaceType::Pid))
+        );
+        let mut c = config();
+        c.linux
+            .namespaces
+            .retain(|ns| ns.typ != NamespaceType::Mount);
+        assert_eq!(c.validate(), Err(ConfigError::NoMountNamespace));
+        let mut c = config();
+        c.linux.namespaces.retain(|ns| ns.typ != NamespaceType::Uts);
+        assert_eq!(c.validate(), Err(ConfigError::HostnameWithoutUts));
+        let mut c = config();
+        c.hostname = Some("bad_name".to_owned());
+        assert!(matches!(c.validate(), Err(ConfigError::Hostname(_))));
+    }
+
+    #[test]
+    fn process_rules() {
+        let mut c = config();
+        c.process.args.clear();
+        assert_eq!(c.validate(), Err(ConfigError::NoArgs));
+        let mut c = config();
+        c.process.env.push("NOEQUALS".to_owned());
+        assert_eq!(c.validate(), Err(ConfigError::Env("NOEQUALS".to_owned())));
+        let mut c = config();
+        c.oci_version = "2.0.0".to_owned();
+        assert!(matches!(c.validate(), Err(ConfigError::Version(_))));
+    }
+
+    #[test]
+    fn mount_options_become_flags_and_data() {
+        let mount = Mount {
+            destination: "/tmp".to_owned(),
+            typ: Some("tmpfs".to_owned()),
+            source: Some("tmpfs".to_owned()),
+            options: ["nosuid", "nodev", "ro", "mode=1777", "size=65536k"]
+                .map(str::to_owned)
+                .to_vec(),
+        };
+        let o = mount.options().unwrap();
+        assert!(o.readonly && o.nosuid && o.nodev && !o.noexec && !o.bind);
+        assert_eq!(o.data, "mode=1777,size=65536k");
+
+        let bind = Mount {
+            destination: "/data".to_owned(),
+            typ: None,
+            source: Some("/var/lib/data".to_owned()),
+            options: vec!["rbind".to_owned(), "ro".to_owned()],
+        };
+        let o = bind.options().unwrap();
+        assert!(o.bind && o.recursive && o.readonly);
+        assert_eq!(bind.check(), Ok(()));
+    }
+
+    #[test]
+    fn unsupported_mounts_are_refused() {
+        let mut m = Mount {
+            destination: "/x".to_owned(),
+            typ: Some("tmpfs".to_owned()),
+            source: None,
+            options: vec!["shared".to_owned()],
+        };
+        assert!(m.check().is_err(), "unknown flag");
+        m.options.clear();
+        m.typ = Some("ext4".to_owned());
+        assert!(m.check().is_err(), "block filesystems are not mounted");
+        m.typ = Some("bind".to_owned());
+        m.source = Some("relative".to_owned());
+        assert!(m.check().is_err(), "relative bind source");
+        m.typ = None;
+        m.source = None;
+        assert!(m.check().is_err(), "no type");
+    }
+
+    #[test]
+    fn executables_are_found_like_execvp() {
+        let files = ["/usr/bin/app", "/bin/sh"];
+        let exists = |p: &str| files.contains(&p);
+        assert_eq!(
+            resolve_executable("app", "/bin:/usr/bin", exists).as_deref(),
+            Some("/usr/bin/app")
+        );
+        assert_eq!(
+            resolve_executable("/bin/sh", "", exists).as_deref(),
+            Some("/bin/sh")
+        );
+        assert_eq!(resolve_executable("missing", "/bin:/usr/bin", exists), None);
+        assert_eq!(
+            resolve_executable("app", "relative:/usr/bin", exists).as_deref(),
+            Some("/usr/bin/app")
+        );
+        assert_eq!(resolve_executable("./app", "/bin", exists), None);
+    }
+
+    #[test]
+    fn default_path_when_none_is_set() {
+        let mut c = config();
+        assert_eq!(c.path_var(), "/bin");
+        c.process.env.clear();
+        assert!(c.path_var().contains("/usr/bin"));
+    }
+}
