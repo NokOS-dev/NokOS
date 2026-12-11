@@ -1,0 +1,302 @@
+//! The container's first process, forked by the helper in the new namespaces.
+//!
+//! Paths inside the container's root are resolved with `openat2` and
+//! `RESOLVE_IN_ROOT`, and mounted on through `/proc/self/fd`, so a symlink in
+//! the root file system cannot send a mount outside of it.
+
+use std::ffi::CString;
+use std::fs::File;
+use std::io::Write;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
+
+use super::{ERROR, FIFO};
+use crate::config::{Config, Mount, MountOptions, resolve_executable};
+
+/// Host devices bound into the container's `/dev`.
+const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
+
+/// Runs the container's process and never returns. On failure it writes the
+/// reason to the `error` file and exits: 1 before the start, 127 if exec
+/// fails.
+pub fn run(dir: &Path, config: &Config, ready: OwnedFd) -> ! {
+    // Opened before pivot_root hides the host.
+    let mut error = File::options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dir.join(ERROR))
+        .ok();
+    let mut fail = |reason: String, code: i32| -> ! {
+        if let Some(file) = error.as_mut() {
+            let _ = file.write_all(reason.as_bytes());
+        }
+        std::process::exit(code)
+    };
+    let executable = match prepare(dir, config, ready) {
+        Ok(executable) => executable,
+        Err(reason) => fail(reason, 1),
+    };
+    if let Err(reason) = switch_user(config) {
+        fail(reason, 1);
+    }
+    let args = &config.process.args;
+    let mut command = Command::new(&executable);
+    command
+        .arg0(&args[0])
+        .args(&args[1..])
+        .env_clear()
+        .current_dir(&config.process.cwd);
+    for entry in &config.process.env {
+        if let Some((key, value)) = entry.split_once('=') {
+            command.env(key, value);
+        }
+    }
+    let e = command.exec();
+    fail(format!("exec {executable}: {e}"), 127)
+}
+
+/// Everything up to the start; returns the executable's path inside the
+/// container.
+fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String> {
+    let fifo = rustix::fs::open(
+        dir.join(FIFO),
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open {FIFO}: {e}"))?;
+
+    rustix::mount::mount_change(
+        "/",
+        MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
+    )
+    .map_err(|e| format!("make mounts private: {e}"))?;
+    let root = Path::new(&config.root.path);
+    rustix::mount::mount_bind_recursive(root, root)
+        .map_err(|e| format!("bind {}: {e}", root.display()))?;
+    let root_fd = rustix::fs::open(
+        root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open {}: {e}", root.display()))?;
+
+    dev(&root_fd)?;
+    for mount in &config.mounts {
+        mount_one(&root_fd, mount).map_err(|e| format!("mount {}: {e}", mount.destination))?;
+    }
+
+    rustix::process::fchdir(&root_fd).map_err(|e| format!("chdir to the root: {e}"))?;
+    rustix::process::pivot_root(".", ".").map_err(|e| format!("pivot_root: {e}"))?;
+    rustix::mount::unmount(".", UnmountFlags::DETACH)
+        .map_err(|e| format!("detach the host root: {e}"))?;
+    rustix::process::chdir("/").map_err(|e| format!("chdir /: {e}"))?;
+    if config.root.readonly {
+        rustix::mount::mount_remount("/", MountFlags::BIND | MountFlags::RDONLY, "")
+            .map_err(|e| format!("make the root read-only: {e}"))?;
+    }
+    if let Some(name) = &config.hostname {
+        rustix::system::sethostname(name.as_bytes()).map_err(|e| format!("hostname: {e}"))?;
+    }
+
+    let name = &config.process.args[0];
+    let executable = resolve_executable(name, config.path_var(), is_executable)
+        .ok_or_else(|| format!("executable not found: {name}"))?;
+    if !Path::new(&config.process.cwd).is_dir() {
+        return Err(format!(
+            "working directory not found: {}",
+            config.process.cwd
+        ));
+    }
+
+    File::from(ready)
+        .write_all(b"r")
+        .map_err(|e| format!("report ready: {e}"))?;
+    // Never had a writer, so it polls readable only when start writes.
+    let mut fds = [PollFd::new(&fifo, PollFlags::IN)];
+    loop {
+        match poll(&mut fds, None) {
+            Ok(_) => break,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(format!("wait for start: {e}")),
+        }
+    }
+    let mut byte = [0u8; 1];
+    match rustix::io::read(&fifo, &mut byte) {
+        Ok(1) => Ok(executable),
+        _ => Err("never started".to_owned()),
+    }
+}
+
+fn is_executable(path: &str) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// `/proc/self/fd/N`: mounts on this land on what `fd` refers to.
+fn fd_path(fd: &OwnedFd) -> String {
+    format!("/proc/self/fd/{}", fd.as_raw_fd())
+}
+
+/// Opens `path` inside the root, as the container would see it.
+fn open_in(root: &OwnedFd, path: &str, flags: OFlags) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat2(
+        root,
+        path,
+        flags | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    )
+}
+
+/// Opens the mount target `path` inside the root, creating it (a directory,
+/// or an empty file when `dir` is false) and missing parents.
+fn target(root: &OwnedFd, path: &str, dir: bool) -> rustix::io::Result<OwnedFd> {
+    let path = path.trim_start_matches('/');
+    let mut done = String::new();
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        let parent = if done.is_empty() {
+            ".".to_owned()
+        } else {
+            done.clone()
+        };
+        if !done.is_empty() {
+            done.push('/');
+        }
+        done.push_str(part);
+        match open_in(root, &done, OFlags::PATH) {
+            Ok(fd) if last => return Ok(fd),
+            Ok(_) => continue,
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e),
+        }
+        let parent = open_in(root, &parent, OFlags::PATH | OFlags::DIRECTORY)?;
+        if last && !dir {
+            rustix::fs::openat(
+                &parent,
+                *part,
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o644),
+            )?;
+        } else {
+            rustix::fs::mkdirat(&parent, *part, Mode::from_raw_mode(0o755))?;
+        }
+    }
+    open_in(root, &done, OFlags::PATH)
+}
+
+/// A tmpfs on `/dev` with the usual devices and links.
+fn dev(root: &OwnedFd) -> Result<(), String> {
+    let at = target(root, "/dev", true).map_err(|e| format!("/dev: {e}"))?;
+    rustix::mount::mount(
+        "tmpfs",
+        fd_path(&at),
+        "tmpfs",
+        MountFlags::NOSUID | MountFlags::STRICTATIME,
+        c"mode=755,size=65536k",
+    )
+    .map_err(|e| format!("mount /dev: {e}"))?;
+    // The new tmpfs, not the directory under it.
+    let dev = open_in(root, "dev", OFlags::RDONLY | OFlags::DIRECTORY)
+        .map_err(|e| format!("open /dev: {e}"))?;
+    for name in DEVICES {
+        let file = rustix::fs::openat(
+            &dev,
+            *name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o666),
+        )
+        .map_err(|e| format!("/dev/{name}: {e}"))?;
+        rustix::mount::mount_bind(format!("/dev/{name}"), fd_path(&file))
+            .map_err(|e| format!("bind /dev/{name}: {e}"))?;
+    }
+    for (link, to) in [
+        ("fd", "/proc/self/fd"),
+        ("stdin", "/proc/self/fd/0"),
+        ("stdout", "/proc/self/fd/1"),
+        ("stderr", "/proc/self/fd/2"),
+    ] {
+        rustix::fs::symlinkat(to, &dev, link).map_err(|e| format!("/dev/{link}: {e}"))?;
+    }
+    for sub in ["pts", "shm"] {
+        rustix::fs::mkdirat(&dev, sub, Mode::from_raw_mode(0o755))
+            .map_err(|e| format!("/dev/{sub}: {e}"))?;
+    }
+    Ok(())
+}
+
+fn flags(o: &MountOptions) -> MountFlags {
+    let mut flags = MountFlags::empty();
+    for (on, flag) in [
+        (o.readonly, MountFlags::RDONLY),
+        (o.nosuid, MountFlags::NOSUID),
+        (o.nodev, MountFlags::NODEV),
+        (o.noexec, MountFlags::NOEXEC),
+        (o.noatime, MountFlags::NOATIME),
+        (o.strictatime, MountFlags::STRICTATIME),
+    ] {
+        if on {
+            flags |= flag;
+        }
+    }
+    flags
+}
+
+fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
+    let o = mount.options().map_err(|e| e.to_string())?;
+    let flags = flags(&o);
+    if o.bind {
+        let source = mount.source.as_deref().unwrap_or_default();
+        let dir = std::fs::metadata(source)
+            .map_err(|e| format!("source {source}: {e}"))?
+            .is_dir();
+        let at = target(root, &mount.destination, dir).map_err(|e| e.to_string())?;
+        if o.recursive {
+            rustix::mount::mount_bind_recursive(source, fd_path(&at))
+        } else {
+            rustix::mount::mount_bind(source, fd_path(&at))
+        }
+        .map_err(|e| format!("bind {source}: {e}"))?;
+        if !flags.is_empty() {
+            // The fd still names the directory under the new mount.
+            let mounted =
+                open_in(root, &mount.destination, OFlags::PATH).map_err(|e| e.to_string())?;
+            rustix::mount::mount_remount(fd_path(&mounted), MountFlags::BIND | flags, "")
+                .map_err(|e| format!("remount: {e}"))?;
+        }
+    } else {
+        let typ = mount.typ.as_deref().unwrap_or_default();
+        let source = mount.source.as_deref().unwrap_or(typ);
+        let at = target(root, &mount.destination, true).map_err(|e| e.to_string())?;
+        let data = CString::new(o.data.clone()).map_err(|e| e.to_string())?;
+        let data = (!o.data.is_empty()).then_some(data.as_c_str());
+        rustix::mount::mount(source, fd_path(&at), typ, flags, data).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Groups, group and user, in that order: after setuid the others are not
+/// allowed. All IDs are set (real, effective, saved).
+fn switch_user(config: &Config) -> Result<(), String> {
+    use rustix::process::{Gid, Uid};
+    let user = &config.process.user;
+    let groups: Vec<Gid> = user
+        .additional_gids
+        .iter()
+        .map(|g| Gid::from_raw(*g))
+        .collect();
+    rustix::thread::set_thread_groups(&groups).map_err(|e| format!("setgroups: {e}"))?;
+    let gid = Gid::from_raw(user.gid);
+    rustix::thread::set_thread_res_gid(gid, gid, gid).map_err(|e| format!("setgid: {e}"))?;
+    let uid = Uid::from_raw(user.uid);
+    rustix::thread::set_thread_res_uid(uid, uid, uid).map_err(|e| format!("setuid: {e}"))?;
+    Ok(())
+}
