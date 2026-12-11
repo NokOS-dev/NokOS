@@ -17,13 +17,17 @@ nok-config.workspace = true
 nok-net.workspace = true
 nok-telemetry.workspace = true
 # time: CLOCK_BOOTTIME for the boot timeline.
-rustix = { workspace = true, features = ["time"] }
+rustix = { workspace = true, features = ["event", "pipe", "process", "thread", "time"] }
 rustls-webpki = { workspace = true, features = ["alloc"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream.workspace = true
 tonic = { workspace = true, features = ["codegen", "server", "tls-ring"] }
 tracing.workspace = true
+
+# Prototype only (WBS 2.1), never merged.
+[target.'cfg(target_os = "linux")'.dependencies]
+seccompiler = "0.5.0"
 
 [dev-dependencies]
 tonic = { workspace = true, features = ["channel"] }
