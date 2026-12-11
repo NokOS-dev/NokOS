@@ -37,6 +37,7 @@ nok-api = { path = "crates/nok-api" }
 nok-common = { path = "crates/nok-common" }
 nok-config = { path = "crates/nok-config" }
 nok-net = { path = "crates/nok-net" }
+nok-runtime = { path = "crates/nok-runtime" }
 nok-state = { path = "crates/nok-state" }
 nok-telemetry = { path = "crates/nok-telemetry" }
 nokd = { path = "crates/nokd" }
