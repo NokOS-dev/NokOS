@@ -17,8 +17,27 @@ pub const MAX_TOTAL_FDS: usize = 8192;
 /// Most exit records held; the oldest go first.
 pub const MAX_EXITS: usize = 4096;
 
+/// How much the vault holds at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub keys: usize,
+    pub fds: usize,
+    pub exits: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            keys: MAX_KEYS,
+            fds: MAX_TOTAL_FDS,
+            exits: MAX_EXITS,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Vault {
+    limits: Limits,
     entries: BTreeMap<Vec<u8>, Vec<OwnedFd>>,
     fds: usize,
     exits: VecDeque<ExitRecord>,
@@ -36,11 +55,11 @@ impl Vault {
             return Err(ErrorCode::Fds);
         }
         let old = self.entries.get(&key).map_or(0, Vec::len);
-        if old == 0 && self.entries.len() >= MAX_KEYS {
+        if old == 0 && self.entries.len() >= self.limits.keys {
             return Err(ErrorCode::Full);
         }
         let total = self.fds.saturating_sub(old).saturating_add(fds.len());
-        if total > MAX_TOTAL_FDS {
+        if total > self.limits.fds {
             return Err(ErrorCode::Full);
         }
         self.fds = total;
@@ -75,7 +94,7 @@ impl Vault {
 
     /// Keeps an exit record; when full, drops the oldest and counts it.
     pub fn record(&mut self, record: ExitRecord) {
-        if self.exits.len() >= MAX_EXITS {
+        if self.exits.len() >= self.limits.exits {
             self.exits.pop_front();
             self.dropped = self.dropped.saturating_add(1);
         }
