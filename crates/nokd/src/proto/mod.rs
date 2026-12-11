@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use rustix::process::{Pid, WaitOptions};
 use rustix::thread::CapabilitySet;
 
-pub use runtime::NAME;
+pub use runtime::{NAME, helper};
 
 /// Working directory of the prototype; tmpfs, so it survives a nokd restart
 /// but not a reboot.

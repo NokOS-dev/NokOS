@@ -27,6 +27,7 @@ tracing.workspace = true
 
 # Prototype only (WBS 2.1), never merged.
 [target.'cfg(target_os = "linux")'.dependencies]
+nix = { workspace = true }
 seccompiler = "0.5.0"
 
 [dev-dependencies]

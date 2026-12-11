@@ -788,6 +788,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "nix 0.32.0",
  "nok-api",
  "nok-common",
  "nok-config",

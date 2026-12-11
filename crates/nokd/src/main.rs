@@ -54,6 +54,11 @@ fn main() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("proto-payload") {
         nokd::proto::payload(&std::env::args().nth(2).unwrap_or_default());
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("proto-init") {
+        let args: Vec<String> = std::env::args().collect();
+        nokd::proto::helper(&args[2], &args[3]);
+    }
     let args = Args::parse();
     let logs = nok_telemetry::init_logging("nokd")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
