@@ -49,6 +49,12 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
+    // The container helper (ADR-004): before anything starts a thread.
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("runtime-init") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(nok_runtime::helper_main(&args));
+    }
     let args = Args::parse();
     let logs = nok_telemetry::init_logging("nokd")?;
     let runtime = tokio::runtime::Builder::new_multi_thread()

@@ -800,6 +800,7 @@ dependencies = [
  "nok-common",
  "nok-config",
  "nok-net",
+ "nok-runtime",
  "nok-telemetry",
  "rustix",
  "rustls-webpki",
