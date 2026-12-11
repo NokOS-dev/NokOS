@@ -40,7 +40,7 @@ mod linux {
         "sit0", "tunl0", "ip6tnl0", "ip6gre0", "gre0", "gretap0", "erspan0", "ip_vti0", "ip6_vti0",
     ];
     const EXPECTED: &str = "pid=1 host=inspect uid=1000 gid=1000 groups=2000 net=lo \
-                            root=ro proc=ok dev=ok cwd=/home";
+                            root=ro proc=ok dev=ok cwd=/home fds=0,1,2";
 
     pub fn main() {
         let args: Vec<String> = std::env::args().collect();
@@ -375,14 +375,31 @@ mod linux {
         let cwd = std::env::current_dir()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        // Open descriptors, without the one reading the list: the checker
+        // holds the vault socket without close-on-exec, so this shows that the
+        // container init hides it (WBS 2.3).
+        let mut fds: Vec<u32> = fs::read_dir("/proc/self/fd")
+            .map(|dir| {
+                dir.flatten()
+                    .filter(|e| {
+                        fs::read_link(e.path())
+                            .is_ok_and(|to| !to.to_string_lossy().ends_with("/fd"))
+                    })
+                    .filter_map(|e| e.file_name().to_str()?.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        fds.sort_unstable();
+        let fds: Vec<String> = fds.iter().map(u32::to_string).collect();
         format!(
-            "pid={} host={} uid={} gid={} groups={} net={} root={root} proc={proc_ok} dev={dev_ok} cwd={cwd}",
+            "pid={} host={} uid={} gid={} groups={} net={} root={root} proc={proc_ok} dev={dev_ok} cwd={cwd} fds={}",
             std::process::id(),
             hostname.trim(),
             field("Uid:"),
             field("Gid:"),
             field("Groups:"),
             net.join(","),
+            fds.join(","),
         )
     }
 }
