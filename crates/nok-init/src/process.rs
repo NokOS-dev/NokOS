@@ -23,6 +23,8 @@ use crate::supervisor::{Exit, Spec};
 /// right after; nok-init has one thread, so no other child can get it.
 pub fn spawn(spec: &Spec, vault: Option<BorrowedFd<'_>>) -> io::Result<u32> {
     let mut command = Command::new(spec.path);
+    command.env_clear().env("PATH", "/usr/bin:/usr/sbin");
+    // After env_clear, which would drop it.
     if let Some(fd) = vault {
         rustix::io::fcntl_setfd(fd, FdFlags::empty())?;
         command.env(ENV_FD, fd.as_raw_fd().to_string());
@@ -33,11 +35,7 @@ pub fn spawn(spec: &Spec, vault: Option<BorrowedFd<'_>>) -> io::Result<u32> {
     unsafe {
         command.pre_exec(|| Ok(SigSet::empty().thread_set_mask()?));
     }
-    let child = command
-        .env_clear()
-        .env("PATH", "/usr/bin:/usr/sbin")
-        .stdin(Stdio::null())
-        .spawn()?;
+    let child = command.stdin(Stdio::null()).spawn()?;
     // Dropping `Child` does not wait for it; `reap` does.
     Ok(child.id())
 }
