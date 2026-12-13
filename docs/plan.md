@@ -199,7 +199,7 @@ nokd는 CRI 서버, 런타임, 이미지, 네트워크, 관리 API, 업데이트
 ### 5.4 컨테이너 런타임
 
 - **표준**: OCI 런타임 스펙을 따릅니다. youki의 libcontainer 크레이트를 쓰는 안과 직접 구현하는 안을 Phase 2 초에 비교해, 필요한 부분만 직접 구현하기로 정했습니다(ADR-004).
-- **cgroup**: v2 전용, cgroupfs 드라이버(systemd 없음)입니다. 컨테이너 cgroup은 kubelet이 넘겨주는 cgroup_parent 아래에 만듭니다.
+- **cgroup**: v2 전용, cgroupfs 드라이버(systemd 없음)입니다. 컨테이너 cgroup은 kubelet이 넘겨주는 cgroup_parent 아래에 만듭니다(Phase 2에서는 `/nok/<id>`). 제한은 메모리·CPU·cpuset·pids이고, OOM이면 컨테이너 전체를 종료합니다(`memory.oom.group`). cpu.shares는 runc 1.3.2·crun 1.23과 같은 2차식으로 cpu.weight로 바꿉니다(#68).
 - **보안 기본값**: RuntimeDefault seccomp 프로파일, 최소 capability, no_new_privs, /proc·/sys 마스킹 경로를 적용합니다. user namespace(`hostUsers: false`)는 Phase 6 이후 지원합니다.
 - **pause 컨테이너 제거**: 네트워크·IPC·UTS namespace는 nsfs 파일을 bind mount해 고정(pinning)합니다. PID namespace를 공유하는 Pod(shareProcessNamespace)에만 초소형 pod-init 프로세스를 둡니다.
 - **로그**: CRI 로그 형식(시각, 스트림, 태그, 내용)으로 `/var/log/pods` 아래에 쓰고 크기 기준으로 회전합니다. ReopenContainerLog를 지원합니다.
