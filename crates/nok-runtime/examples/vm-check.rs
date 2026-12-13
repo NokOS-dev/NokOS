@@ -7,6 +7,9 @@
 //! `runtime-check: <name> ok` or `runtime-check: FAILED <name>: <why>`, then
 //! `runtime-check: all passed` if none failed.
 //!
+//! It checks cgroup limits and statistics (WBS 2.9): an over-limit
+//! container is OOM-killed, a CPU quota throttles, a pids limit stops fork.
+//!
 //! It also tests nok-init's vault (WBS 2.3): it puts a container's output pipe
 //! in the vault and kills itself; nok-init starts it again, and the second run
 //! gets the pipe and the container's exit code back.
@@ -33,7 +36,8 @@ mod linux {
     use nok_common::init_proto::{self as proto, Ended, ErrorCode, ProcessId, Reply, Request};
     use nok_common::proc_stat;
     use nok_runtime::config::{
-        Config, Linux, Mount, Namespace, NamespaceType, OCI_VERSION, Process, Root, User,
+        Config, Cpu, Linux, Memory, Mount, Namespace, NamespaceType, OCI_VERSION, Pids, Process,
+        Resources, Root, User,
     };
     use nok_runtime::vault::VaultClient;
     use nok_runtime::{Container, Error, Exit, Helper, Runtime, Status, Stdio};
@@ -133,6 +137,206 @@ mod linux {
             + report("kill before start", kill_before_start(&runtime))
             + report("setup error", setup_error(&runtime))
             + report("exists", exists(&runtime))
+            + report("cgroup limits", cgroup_limits(&runtime))
+            + report("oom kill", oom_kill(&runtime))
+            + report("cpu quota", cpu_quota(&runtime))
+            + report("pids limit", pids_limit(&runtime))
+    }
+
+    fn limited(id: &str, mode: &str, resources: Resources) -> Config {
+        let mut config = config(id, mode);
+        config.linux.resources = Some(resources);
+        config
+    }
+
+    fn cgroup_file(id: &str, name: &str) -> String {
+        fs::read_to_string(format!("{CGROUPS}/nok/{id}/{name}"))
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_else(|e| format!("({e})"))
+    }
+
+    /// Controllers are on down to `nok/`, the limits are in the files,
+    /// `update` changes them, and statistics read.
+    fn cgroup_limits(runtime: &Runtime) -> Result<(), String> {
+        let available = fs::read_to_string(format!("{CGROUPS}/cgroup.controllers"))
+            .map_err(|e| e.to_string())?;
+        for controller in ["cpuset", "cpu", "io", "memory", "hugetlb", "pids"] {
+            if !available.split_whitespace().any(|c| c == controller) {
+                return Err(format!("kernel lacks {controller}: {available:?}"));
+            }
+        }
+        let id = "limits";
+        let resources = Resources {
+            memory: Some(Memory {
+                limit: Some(32 << 20),
+                swap: Some(32 << 20),
+                ..Memory::default()
+            }),
+            cpu: Some(Cpu {
+                shares: Some(1024),
+                quota: Some(20_000),
+                ..Cpu::default()
+            }),
+            pids: Some(Pids { limit: Some(8) }),
+            ..Resources::default()
+        };
+        let mut container = runtime
+            .create(id, &limited(id, "sleep", resources), Stdio::default())
+            .map_err(|e| format!("create: {e}"))?;
+        runtime
+            .start(&mut container)
+            .map_err(|e| format!("start: {e}"))?;
+        std::thread::sleep(Duration::from_millis(200));
+        let subtree = [
+            fs::read_to_string(format!("{CGROUPS}/cgroup.subtree_control")).unwrap_or_default(),
+            fs::read_to_string(format!("{CGROUPS}/nok/cgroup.subtree_control")).unwrap_or_default(),
+        ];
+        let files: Vec<String> = [
+            "memory.max",
+            "memory.oom.group",
+            "cpu.max",
+            "cpu.weight",
+            "pids.max",
+        ]
+        .iter()
+        .map(|name| cgroup_file(id, name))
+        .collect();
+        let update = runtime.update(
+            &container,
+            &Resources {
+                pids: Some(Pids { limit: Some(16) }),
+                ..Resources::default()
+            },
+        );
+        let updated = cgroup_file(id, "pids.max");
+        let stats = runtime.stats(&container);
+        runtime
+            .stop(&mut container, Duration::from_millis(100))
+            .map_err(|e| format!("stop: {e}"))?;
+        let oom = container.oom_killed();
+        finish(runtime, container)?;
+
+        for text in &subtree {
+            let on: Vec<&str> = text.split_whitespace().collect();
+            if !["cpuset", "cpu", "memory", "pids"]
+                .iter()
+                .all(|c| on.contains(c))
+            {
+                return Err(format!("subtree_control {subtree:?}"));
+            }
+        }
+        if files != ["33554432", "1", "20000 100000", "100", "8"] {
+            return Err(format!("files {files:?}"));
+        }
+        if update.is_err() || updated != "16" {
+            return Err(format!("update {update:?}, pids.max {updated}"));
+        }
+        let stats = stats.map_err(|e| format!("stats: {e}"))?;
+        if stats.memory.current == 0
+            || stats.memory.limit != Some(32 << 20)
+            || stats.pids.current != 1
+            || stats.pids.limit != Some(16)
+            || stats.memory_pressure.is_none()
+            || oom
+        {
+            return Err(format!("stats {stats:?}, oom {oom}"));
+        }
+        Ok(())
+    }
+
+    /// Allocating past `memory.max` ends the container by OOM kill.
+    fn oom_kill(runtime: &Runtime) -> Result<(), String> {
+        let id = "hog";
+        let resources = Resources {
+            memory: Some(Memory {
+                limit: Some(32 << 20),
+                ..Memory::default()
+            }),
+            ..Resources::default()
+        };
+        let mut container = runtime
+            .create(id, &limited(id, "hog", resources), Stdio::default())
+            .map_err(|e| format!("create: {e}"))?;
+        runtime
+            .start(&mut container)
+            .map_err(|e| format!("start: {e}"))?;
+        let exit = runtime
+            .wait(&mut container)
+            .map_err(|e| format!("wait: {e}"))?;
+        let oom = container.oom_killed();
+        let events = cgroup_file(id, "memory.events");
+        finish(runtime, container)?;
+        if exit != Exit::Signal(9) || !oom {
+            return Err(format!("{exit:?}, oom {oom}, memory.events {events:?}"));
+        }
+        Ok(())
+    }
+
+    /// One second of spinning under a 20% quota uses about 0.2 s of CPU.
+    fn cpu_quota(runtime: &Runtime) -> Result<(), String> {
+        let id = "spin";
+        let resources = Resources {
+            cpu: Some(Cpu {
+                quota: Some(20_000),
+                period: Some(100_000),
+                ..Cpu::default()
+            }),
+            ..Resources::default()
+        };
+        let mut container = runtime
+            .create(id, &limited(id, "spin", resources), Stdio::default())
+            .map_err(|e| format!("create: {e}"))?;
+        runtime
+            .start(&mut container)
+            .map_err(|e| format!("start: {e}"))?;
+        let exit = runtime
+            .wait(&mut container)
+            .map_err(|e| format!("wait: {e}"))?;
+        let stats = runtime.stats(&container);
+        finish(runtime, container)?;
+        let cpu = stats.map_err(|e| format!("stats: {e}"))?.cpu;
+        if exit != Exit::Code(0)
+            || !(100_000..=400_000).contains(&cpu.usage_usec)
+            || cpu.nr_throttled == 0
+        {
+            return Err(format!("{exit:?}, {cpu:?}"));
+        }
+        Ok(())
+    }
+
+    /// Under `pids.max` 8, the container's init can start 7 more processes
+    /// and fork then fails with EAGAIN.
+    fn pids_limit(runtime: &Runtime) -> Result<(), String> {
+        let id = "forks";
+        let resources = Resources {
+            pids: Some(Pids { limit: Some(8) }),
+            ..Resources::default()
+        };
+        let (read, write) = pipe()?;
+        let stdio = Stdio {
+            stdin: None,
+            stdout: Some(write),
+            stderr: None,
+        };
+        let mut container = runtime
+            .create(id, &limited(id, "forks", resources), stdio)
+            .map_err(|e| format!("create: {e}"))?;
+        runtime
+            .start(&mut container)
+            .map_err(|e| format!("start: {e}"))?;
+        let exit = runtime
+            .wait(&mut container)
+            .map_err(|e| format!("wait: {e}"))?;
+        let events = cgroup_file(id, "pids.events");
+        let mut out = String::new();
+        fs::File::from(read)
+            .read_to_string(&mut out)
+            .map_err(|e| e.to_string())?;
+        finish(runtime, container)?;
+        if exit != Exit::Code(0) || out.trim() != "forks=7 error=11" {
+            return Err(format!("{exit:?}, {out:?}, pids.events {events:?}"));
+        }
+        Ok(())
     }
 
     /// Bad messages get an error, the socket keeps working, and nok-init
@@ -502,6 +706,41 @@ mod linux {
                 std::thread::sleep(Duration::from_millis(300));
                 println!("after");
                 7
+            }
+            // Touches 1 MiB at a time until the OOM killer ends it.
+            "hog" => {
+                let mut kept = Vec::new();
+                for _ in 0..256 {
+                    kept.push(vec![1u8; 1 << 20]);
+                }
+                println!("{}", kept.len());
+                0
+            }
+            "spin" => {
+                let started = Instant::now();
+                let mut n = 0u64;
+                while started.elapsed() < Duration::from_secs(1) {
+                    n = std::hint::black_box(n.wrapping_add(1));
+                }
+                0
+            }
+            // Starts sleepers until fork fails; reports how many and why.
+            "forks" => {
+                let mut children = Vec::new();
+                let error = loop {
+                    if children.len() == 32 {
+                        break 0;
+                    }
+                    match std::process::Command::new("/proc/self/exe")
+                        .args(["payload", "sleep"])
+                        .spawn()
+                    {
+                        Ok(child) => children.push(child),
+                        Err(e) => break e.raw_os_error().unwrap_or(-1),
+                    }
+                };
+                println!("forks={} error={error}", children.len());
+                0
             }
             _ => 2,
         }
