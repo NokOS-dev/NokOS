@@ -24,6 +24,11 @@ const UUID: &str = "a6a80b5a-4dcd-429b-9b19-9ad309de9bdb";
 const MOUNT_POINTS: &[&str] = &["dev", "proc", "sys", "run", "tmp", "var"];
 pub const IMAGE: &str = "rootfs.erofs";
 const MANIFEST: &str = "rootfs.manifest";
+/// The Mozilla CA bundle of the builder's Debian `ca-certificates`, which
+/// the registry client trusts (#69 decision 2), and its license notice
+/// (MPL-2.0). Its version is the one the builder image was built with.
+const CA_BUNDLE: &str = "/etc/ssl/certs/ca-certificates.crt";
+const CA_COPYRIGHT: &str = "/usr/share/doc/ca-certificates/copyright";
 
 /// Outputs for `arch`; `NOK_IMAGE` overrides `target/image`. Outside the
 /// Cargo target directory so that the builder and the host share it.
@@ -150,12 +155,15 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
         .collect();
     for dir in [
         "etc",
+        "etc/ssl",
+        "etc/ssl/certs",
         "usr",
         "usr/bin",
         "usr/sbin",
         "usr/share",
         "usr/share/licenses",
         "usr/share/licenses/nokos",
+        "usr/share/licenses/ca-certificates",
         "usr/share/licenses/e2fsprogs",
         "usr/share/licenses/linux",
         "usr/share/nokos",
@@ -182,8 +190,13 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
         "etc/resolv.conf".to_owned(),
         Entry::Link("../run/nok/resolv.conf"),
     ));
-    let licenses: [(&str, PathBuf); 3] = [
+    entries.push((
+        "etc/ssl/certs/ca-certificates.crt".to_owned(),
+        file(PathBuf::from(CA_BUNDLE), 0o644),
+    ));
+    let licenses: [(&str, PathBuf); 4] = [
         ("nokos/LICENSE", util::workspace_root().join("LICENSE")),
+        ("ca-certificates/copyright", PathBuf::from(CA_COPYRIGHT)),
         ("e2fsprogs/NOTICE", e2fs.join("src/NOTICE")),
         ("e2fsprogs/uuid-COPYING", e2fs.join("src/uuid-COPYING")),
     ];
