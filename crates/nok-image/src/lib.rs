@@ -1,5 +1,7 @@
 //! OCI registry client, content store and snapshots.
 //!
-//! WBS 2.4: [`digest`] names and checks content.
+//! WBS 2.4: [`digest`] names and checks content, [`reference`] reads image
+//! names.
 
 pub mod digest;
+pub mod reference;
