@@ -9,11 +9,28 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 nok-common.workspace = true
+nok-config.workspace = true
+percent-encoding.workspace = true
 ring.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+hyper = { workspace = true, features = ["server"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

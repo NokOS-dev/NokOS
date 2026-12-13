@@ -716,11 +716,24 @@ version = "0.0.0"
 name = "nok-image"
 version = "0.0.0"
 dependencies = [
+ "base64",
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "nok-common",
+ "nok-config",
+ "percent-encoding",
  "ring",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
 ]
 
 [[package]]
