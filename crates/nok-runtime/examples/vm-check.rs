@@ -482,6 +482,8 @@ mod linux {
                     gid: 1000,
                     additional_gids: vec![2000],
                 },
+                capabilities: None,
+                no_new_privileges: false,
             },
             root: Root {
                 path: ROOTFS.to_owned(),
@@ -516,6 +518,9 @@ mod linux {
                 .collect(),
                 cgroups_path: None,
                 resources: None,
+                seccomp: None,
+                masked_paths: Vec::new(),
+                readonly_paths: Vec::new(),
             },
         }
     }

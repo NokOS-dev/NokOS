@@ -38,6 +38,56 @@ pub struct Process {
     pub cwd: String,
     #[serde(default)]
     pub user: User,
+    /// Missing means no capabilities at all; [`Capabilities::default_set`]
+    /// is what callers normally give.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Capabilities>,
+    /// `PR_SET_NO_NEW_PRIVS` before exec. Required with `linux.seccomp`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_new_privileges: bool,
+}
+
+/// `CAP_*` names per set ([`crate::capability`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Capabilities {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bounding: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permitted: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inheritable: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ambient: Vec<String>,
+}
+
+impl Capabilities {
+    /// containerd's default: [`crate::capability::DEFAULT`] bounding,
+    /// effective and permitted; nothing inheritable or ambient.
+    pub fn default_set() -> Self {
+        let names: Vec<String> = crate::capability::DEFAULT
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect();
+        Capabilities {
+            bounding: names.clone(),
+            effective: names.clone(),
+            permitted: names,
+            ..Capabilities::default()
+        }
+    }
+
+    fn sets(&self) -> [(&'static str, &[String]); 5] {
+        [
+            ("bounding", &self.bounding),
+            ("effective", &self.effective),
+            ("permitted", &self.permitted),
+            ("inheritable", &self.inheritable),
+            ("ambient", &self.ambient),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,7 +132,147 @@ pub struct Linux {
     /// Limits written to the container's cgroup ([`crate::cgroup`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resources: Option<Resources>,
+    /// Installed last, just before exec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seccomp: Option<Seccomp>,
+    /// Hidden inside the container: an empty file or directory over each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub masked_paths: Vec<String>,
+    /// Made read-only inside the container.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readonly_paths: Vec<String>,
 }
+
+/// containerd's `linux.maskedPaths` (`pkg/oci/spec.go`, v2.4.3), without the
+/// per-CPU `thermal_throttle` directories ([`masked_paths`] adds them).
+pub const DEFAULT_MASKED_PATHS: [&str; 12] = [
+    "/proc/acpi",
+    "/proc/asound",
+    "/proc/interrupts",
+    "/proc/kcore",
+    "/proc/keys",
+    "/proc/latency_stats",
+    "/proc/timer_list",
+    "/proc/timer_stats",
+    "/proc/sched_debug",
+    "/sys/firmware",
+    "/sys/devices/virtual/powercap",
+    "/proc/scsi",
+];
+
+/// containerd's `linux.readonlyPaths` (v2.4.3).
+pub const DEFAULT_READONLY_PATHS: [&str; 5] = [
+    "/proc/bus",
+    "/proc/fs",
+    "/proc/irq",
+    "/proc/sys",
+    "/proc/sysrq-trigger",
+];
+
+/// [`DEFAULT_MASKED_PATHS`] and, like containerd, each CPU's
+/// `thermal_throttle` directory. Paths missing in the container are skipped,
+/// so `cpus` may count CPUs that have none.
+pub fn masked_paths(cpus: usize) -> Vec<String> {
+    DEFAULT_MASKED_PATHS
+        .iter()
+        .map(|p| (*p).to_owned())
+        .chain((0..cpus).map(|n| format!("/sys/devices/system/cpu/cpu{n}/thermal_throttle")))
+        .collect()
+}
+
+/// OCI `linux.seccomp` without `flags`, `listenerPath` and
+/// `listenerMetadata`: no notify agent, no filter flags.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Seccomp {
+    pub default_action: SeccompAction,
+    /// errno for `SCMP_ACT_ERRNO` without its own; EPERM when missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_errno_ret: Option<u32>,
+    /// `SCMP_ARCH_*`. The filter covers the native one; others are refused
+    /// by the kernel build (no 32-bit syscalls) and killed by the filter.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub architectures: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syscalls: Vec<Syscall>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Syscall {
+    pub names: Vec<String>,
+    pub action: SeccompAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub errno_ret: Option<u32>,
+    /// All must hold.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<SeccompArg>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SeccompArg {
+    /// 0 to 5.
+    pub index: u32,
+    pub value: u64,
+    /// The result for `SCMP_CMP_MASKED_EQ`, whose mask is `value`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub value_two: u64,
+    pub op: SeccompOp,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// `SCMP_ACT_NOTIFY` is not here: there is no notify agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeccompAction {
+    #[serde(rename = "SCMP_ACT_KILL")]
+    Kill,
+    #[serde(rename = "SCMP_ACT_KILL_PROCESS")]
+    KillProcess,
+    #[serde(rename = "SCMP_ACT_KILL_THREAD")]
+    KillThread,
+    #[serde(rename = "SCMP_ACT_TRAP")]
+    Trap,
+    #[serde(rename = "SCMP_ACT_ERRNO")]
+    Errno,
+    #[serde(rename = "SCMP_ACT_TRACE")]
+    Trace,
+    #[serde(rename = "SCMP_ACT_ALLOW")]
+    Allow,
+    #[serde(rename = "SCMP_ACT_LOG")]
+    Log,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SeccompOp {
+    #[serde(rename = "SCMP_CMP_NE")]
+    NotEqual,
+    #[serde(rename = "SCMP_CMP_LT")]
+    LessThan,
+    #[serde(rename = "SCMP_CMP_LE")]
+    LessOrEqual,
+    #[serde(rename = "SCMP_CMP_EQ")]
+    Equal,
+    #[serde(rename = "SCMP_CMP_GE")]
+    GreaterOrEqual,
+    #[serde(rename = "SCMP_CMP_GT")]
+    GreaterThan,
+    #[serde(rename = "SCMP_CMP_MASKED_EQ")]
+    MaskedEqual,
+}
+
+/// `SCMP_ARCH_*` names a profile may list.
+pub const SECCOMP_ARCHES: &[&str] = &[
+    "SCMP_ARCH_X86",
+    "SCMP_ARCH_X86_64",
+    "SCMP_ARCH_X32",
+    "SCMP_ARCH_ARM",
+    "SCMP_ARCH_AARCH64",
+    "SCMP_ARCH_RISCV64",
+];
 
 /// OCI `linux.resources`: the fields cgroup v2 can honour on NokOS. Block IO,
 /// huge pages and devices come later (WBS 2.9, #68).
@@ -187,6 +377,12 @@ pub enum ConfigError {
     CgroupRoot,
     #[error("linux.resources.{field}: {reason}")]
     Resource { field: String, reason: String },
+    #[error("process.capabilities.{set}: unknown capability {name:?}")]
+    Capability { set: &'static str, name: String },
+    #[error("linux.seccomp needs process.noNewPrivileges (seccompiler always sets it)")]
+    SeccompWithoutNoNewPrivileges,
+    #[error("linux.seccomp: {0}")]
+    Seccomp(String),
 }
 
 /// Checks a container ID: it becomes a directory and a cgroup name.
@@ -274,6 +470,68 @@ impl Config {
         }
         for mount in &self.mounts {
             mount.check()?;
+        }
+        self.check_security()
+    }
+
+    /// Capabilities, masked and read-only paths, seccomp.
+    fn check_security(&self) -> Result<(), ConfigError> {
+        if let Some(caps) = &self.process.capabilities {
+            for (set, names) in caps.sets() {
+                crate::capability::bits(names)
+                    .map_err(|name| ConfigError::Capability { set, name })?;
+            }
+        }
+        for (field, paths) in [
+            ("linux.maskedPaths", &self.linux.masked_paths),
+            ("linux.readonlyPaths", &self.linux.readonly_paths),
+        ] {
+            if let Some(bad) = paths.iter().find(|p| !clean_absolute(p) || *p == "/") {
+                return Err(ConfigError::Path {
+                    field,
+                    path: bad.clone(),
+                });
+            }
+        }
+        let Some(seccomp) = &self.linux.seccomp else {
+            return Ok(());
+        };
+        // seccompiler's apply_filter sets no_new_privs; a configuration that
+        // says otherwise would not be honoured (#74 decision 3).
+        if !self.process.no_new_privileges {
+            return Err(ConfigError::SeccompWithoutNoNewPrivileges);
+        }
+        let fail = |reason: String| Err(ConfigError::Seccomp(reason));
+        if let Some(arch) = seccomp
+            .architectures
+            .iter()
+            .find(|a| !SECCOMP_ARCHES.contains(&a.as_str()))
+        {
+            return fail(format!("architecture {arch:?} is not supported"));
+        }
+        for rule in &seccomp.syscalls {
+            if rule.names.is_empty() || rule.names.iter().any(|n| n.is_empty()) {
+                return fail("a rule needs syscall names".to_owned());
+            }
+            if rule.errno_ret.is_some()
+                && !matches!(rule.action, SeccompAction::Errno | SeccompAction::Trace)
+            {
+                return fail(format!("{:?}: errnoRet without ERRNO or TRACE", rule.names));
+            }
+            let mut seen = BTreeSet::new();
+            for arg in &rule.args {
+                if arg.index > 5 {
+                    return fail(format!("{:?}: argument index {}", rule.names, arg.index));
+                }
+                // One comparison per argument: seccompiler ANDs them, runc
+                // ORs repeats (runc#2735), so the meaning would differ.
+                if !seen.insert(arg.index) {
+                    return fail(format!(
+                        "{:?}: argument {} is compared twice",
+                        rule.names, arg.index
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -401,6 +659,8 @@ mod tests {
                 env: vec!["PATH=/bin".to_owned()],
                 cwd: "/".to_owned(),
                 user: User::default(),
+                capabilities: Some(Capabilities::default_set()),
+                no_new_privileges: true,
             },
             root: Root {
                 path: "/run/rootfs".to_owned(),
@@ -432,6 +692,24 @@ mod tests {
                     pids: Some(Pids { limit: Some(100) }),
                     unified: BTreeMap::from([("memory.high".to_owned(), "48M".to_owned())]),
                 }),
+                seccomp: Some(Seccomp {
+                    default_action: SeccompAction::Errno,
+                    default_errno_ret: None,
+                    architectures: vec!["SCMP_ARCH_X86_64".to_owned()],
+                    syscalls: vec![Syscall {
+                        names: vec!["read".to_owned(), "write".to_owned()],
+                        action: SeccompAction::Allow,
+                        errno_ret: None,
+                        args: vec![SeccompArg {
+                            index: 0,
+                            value: 0xff,
+                            value_two: 1,
+                            op: SeccompOp::MaskedEqual,
+                        }],
+                    }],
+                }),
+                masked_paths: masked_paths(2),
+                readonly_paths: DEFAULT_READONLY_PATHS.map(str::to_owned).to_vec(),
             },
         }
     }
@@ -450,9 +728,9 @@ mod tests {
     #[test]
     fn unknown_fields_are_refused_not_ignored() {
         let mut value = serde_json::to_value(config()).unwrap();
-        value["linux"]["seccomp"] = serde_json::json!({"defaultAction": "SCMP_ACT_ALLOW"});
+        value["linux"]["intelRdt"] = serde_json::json!({"closID": "x"});
         let err = serde_json::from_value::<Config>(value).unwrap_err();
-        assert!(err.to_string().contains("seccomp"), "{err}");
+        assert!(err.to_string().contains("intelRdt"), "{err}");
 
         let mut value = serde_json::to_value(config()).unwrap();
         value["linux"]["namespaces"][0]["path"] = "/proc/1/ns/net".into();
