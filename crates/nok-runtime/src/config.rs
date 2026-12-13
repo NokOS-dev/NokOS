@@ -5,7 +5,7 @@
 //! not in these types, so reading a `config.json` that has one fails
 //! (`deny_unknown_fields`): an unknown security setting is never ignored.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,65 @@ pub struct Linux {
     /// Relative to the cgroup v2 root, such as `/nok/<id>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cgroups_path: Option<String>,
+    /// Limits written to the container's cgroup ([`crate::cgroup`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
+}
+
+/// OCI `linux.resources`: the fields cgroup v2 can honour on NokOS. Block IO,
+/// huge pages and devices come later (WBS 2.9, #68).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Resources {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Memory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<Cpu>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids: Option<Pids>,
+    /// Raw cgroup v2 files and values, written last.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unified: BTreeMap<String, String>,
+}
+
+/// Bytes; -1 means no limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Memory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<i64>,
+    /// Memory plus swap, as in OCI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Cpu {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares: Option<u64>,
+    /// Microseconds per period; -1 means no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<i64>,
+    /// Microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period: Option<u64>,
+    /// CPU list such as `0-3,6`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<String>,
+    /// Memory node list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mems: Option<String>,
+}
+
+/// 0 or less means no limit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Pids {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
 }
 
 /// A new namespace. Joining an existing one (`path`) comes with Pod
@@ -124,6 +183,10 @@ pub enum ConfigError {
     Hostname(String),
     #[error("mount {destination}: {reason}")]
     Mount { destination: String, reason: String },
+    #[error("linux.cgroupsPath must name a cgroup below the root")]
+    CgroupRoot,
+    #[error("linux.resources.{field}: {reason}")]
+    Resource { field: String, reason: String },
 }
 
 /// Checks a container ID: it becomes a directory and a cgroup name.
@@ -172,13 +235,16 @@ impl Config {
                 });
             }
         }
-        if let Some(path) = &self.linux.cgroups_path
-            && !clean_absolute(path)
-        {
-            return Err(ConfigError::Path {
-                field: "linux.cgroupsPath",
-                path: path.clone(),
-            });
+        if let Some(path) = &self.linux.cgroups_path {
+            if !clean_absolute(path) {
+                return Err(ConfigError::Path {
+                    field: "linux.cgroupsPath",
+                    path: path.clone(),
+                });
+            }
+            if path.trim_matches('/').is_empty() {
+                return Err(ConfigError::CgroupRoot);
+            }
         }
         if let Some(bad) = self.process.env.iter().find(|e| !e.contains('=')) {
             return Err(ConfigError::Env(bad.clone()));
@@ -352,6 +418,19 @@ mod tests {
                     .map(|typ| Namespace { typ })
                     .collect(),
                 cgroups_path: Some("/nok/ctr-1".to_owned()),
+                resources: Some(Resources {
+                    memory: Some(Memory {
+                        limit: Some(64 << 20),
+                        ..Memory::default()
+                    }),
+                    cpu: Some(Cpu {
+                        shares: Some(512),
+                        quota: Some(50_000),
+                        ..Cpu::default()
+                    }),
+                    pids: Some(Pids { limit: Some(100) }),
+                    unified: BTreeMap::from([("memory.high".to_owned(), "48M".to_owned())]),
+                }),
             },
         }
     }
@@ -381,6 +460,27 @@ mod tests {
         let mut value = serde_json::to_value(config()).unwrap();
         value["linux"]["namespaces"][0]["type"] = "user".into();
         assert!(serde_json::from_value::<Config>(value).is_err());
+
+        for (section, field) in [
+            ("memory", "kernel"),
+            ("memory", "disableOOMKiller"),
+            ("cpu", "realtimeRuntime"),
+        ] {
+            let mut value = serde_json::to_value(config()).unwrap();
+            value["linux"]["resources"][section][field] = 1.into();
+            let err = serde_json::from_value::<Config>(value).unwrap_err();
+            assert!(err.to_string().contains(field), "{err}");
+        }
+        let mut value = serde_json::to_value(config()).unwrap();
+        value["linux"]["resources"]["blockIO"] = serde_json::json!({"weight": 100});
+        assert!(serde_json::from_value::<Config>(value).is_err());
+    }
+
+    #[test]
+    fn resources_are_checked_with_the_configuration() {
+        let mut c = config();
+        c.linux.cgroups_path = Some("/".to_owned());
+        assert_eq!(c.validate(), Err(ConfigError::CgroupRoot));
     }
 
     #[test]

@@ -311,6 +311,7 @@ mod linux {
                 .map(|typ| Namespace { typ })
                 .collect(),
                 cgroups_path: None,
+                resources: None,
             },
         }
     }
