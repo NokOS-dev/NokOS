@@ -32,7 +32,6 @@ pub const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
 pub const MAX_REDIRECTS: usize = 5;
 /// Tries per endpoint for errors that may pass (network, 5xx, 429).
 pub const ATTEMPTS: u32 = 3;
-const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 /// A token is renewed this long before it runs out.
 const TOKEN_MARGIN: Duration = Duration::from_secs(10);
 
@@ -87,8 +86,8 @@ pub struct Client {
 impl Client {
     pub fn new(config: RegistryConfig, roots: RootCertStore) -> Result<Self, PullError> {
         Ok(Self {
+            transport: Transport::new(roots, config.timeouts)?,
             config,
-            transport: Transport::new(roots)?,
             tokens: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashMap::new()),
         })
@@ -130,7 +129,8 @@ impl Client {
             };
             let media_type = header(CONTENT_TYPE.as_str());
             let announced = header("docker-content-digest").and_then(|d| Digest::parse(&d).ok());
-            let bytes = match read_body(response.into_body(), limits::MAX_MANIFEST).await {
+            let idle = self.config.timeouts.idle;
+            let bytes = match read_body(response.into_body(), limits::MAX_MANIFEST, idle).await {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     reasons.push(format!("{endpoint}: {e}"));
@@ -192,7 +192,9 @@ impl Client {
                 }
             };
             let mut ingest = store.ingest(digest, size)?;
-            let streamed = stream_body(response.into_body(), |chunk| ingest.write_all(chunk)).await;
+            let idle = self.config.timeouts.idle;
+            let streamed =
+                stream_body(response.into_body(), idle, |chunk| ingest.write_all(chunk)).await;
             let result = match streamed {
                 Ok(_) => ingest.commit().map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
@@ -225,7 +227,7 @@ impl Client {
         } else {
             creds.or_else(|| self.config.credentials(reference.registry(), endpoint))
         };
-        let mut backoff = FIRST_BACKOFF;
+        let mut backoff = self.config.timeouts.first_backoff;
         let mut last = String::new();
         for attempt in 1..=ATTEMPTS {
             match self
@@ -417,7 +419,8 @@ impl Client {
         if !status.is_success() {
             return Err(Miss::Fail(format!("token endpoint answered {status}")));
         }
-        let body = read_body(response.into_body(), auth::MAX_TOKEN_RESPONSE)
+        let idle = self.config.timeouts.idle;
+        let body = read_body(response.into_body(), auth::MAX_TOKEN_RESPONSE, idle)
             .await
             .map_err(|e| Miss::Fail(format!("token: {e}")))?;
         let token = auth::parse_token(&body).map_err(|e| Miss::Fail(e.to_string()))?;

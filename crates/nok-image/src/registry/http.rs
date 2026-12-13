@@ -28,6 +28,29 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for the next piece of a body.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Wait before the first retry; it doubles for each next one.
+pub const FIRST_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Time limits; the defaults are the constants above (#69 decision 9).
+/// Tests use short ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Timeouts {
+    pub connect: Duration,
+    pub header: Duration,
+    pub idle: Duration,
+    pub first_backoff: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: CONNECT_TIMEOUT,
+            header: HEADER_TIMEOUT,
+            idle: IDLE_TIMEOUT,
+            first_backoff: FIRST_BACKOFF,
+        }
+    }
+}
 /// Largest CA bundle read.
 const MAX_BUNDLE: u64 = 4 << 20;
 /// HTTP/1 read buffer, which also bounds the response head.
@@ -90,6 +113,7 @@ pub fn roots_from(certs: impl IntoIterator<Item = CertificateDer<'static>>) -> R
 #[derive(Clone)]
 pub struct Transport {
     tls: TlsConnector,
+    timeouts: Timeouts,
 }
 
 impl std::fmt::Debug for Transport {
@@ -99,7 +123,7 @@ impl std::fmt::Debug for Transport {
 }
 
 impl Transport {
-    pub fn new(roots: RootCertStore) -> Result<Self, HttpError> {
+    pub fn new(roots: RootCertStore, timeouts: Timeouts) -> Result<Self, HttpError> {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -109,6 +133,7 @@ impl Transport {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(Self {
             tls: TlsConnector::from(Arc::new(config)),
+            timeouts,
         })
     }
 
@@ -143,7 +168,7 @@ impl Transport {
             .map_err(|e| HttpError::Url(e.to_string()))?;
         request.headers_mut().extend(headers.clone());
 
-        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
+        let tcp = timeout(self.timeouts.connect, TcpStream::connect((host, port)))
             .await
             .map_err(|_| HttpError::Timeout("connecting"))?
             .map_err(|source| HttpError::Connect {
@@ -151,24 +176,32 @@ impl Transport {
                 source,
             })?;
         if !https {
-            return send(TokioIo::new(tcp), request).await;
+            return send(TokioIo::new(tcp), request, self.timeouts.header).await;
         }
         let name = ServerName::try_from(host.to_owned()).map_err(|e| HttpError::Tls {
             host: host.to_owned(),
             reason: e.to_string(),
         })?;
-        let tls = timeout(CONNECT_TIMEOUT, self.tls.connect(name, tcp))
+        let tls = timeout(self.timeouts.connect, self.tls.connect(name, tcp))
             .await
             .map_err(|_| HttpError::Timeout("TLS handshake"))?
             .map_err(|e| HttpError::Tls {
                 host: host.to_owned(),
                 reason: e.to_string(),
             })?;
-        send(TokioIo::new(tls), request).await
+        send(TokioIo::new(tls), request, self.timeouts.header).await
+    }
+
+    pub fn timeouts(&self) -> Timeouts {
+        self.timeouts
     }
 }
 
-async fn send<T>(io: T, request: Request<Empty<Bytes>>) -> Result<Response<Incoming>, HttpError>
+async fn send<T>(
+    io: T,
+    request: Request<Empty<Bytes>>,
+    header_timeout: Duration,
+) -> Result<Response<Incoming>, HttpError>
 where
     T: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -181,16 +214,16 @@ where
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    timeout(HEADER_TIMEOUT, sender.send_request(request))
+    timeout(header_timeout, sender.send_request(request))
         .await
         .map_err(|_| HttpError::Timeout("waiting for the response"))?
         .map_err(|e| HttpError::Http(e.to_string()))
 }
 
-/// The next piece of `body`, or `None` at its end.
-async fn next_chunk(body: &mut Incoming) -> Result<Option<Bytes>, HttpError> {
+/// The next piece of `body`, or `None` at its end; waits at most `idle`.
+async fn next_chunk(body: &mut Incoming, idle: Duration) -> Result<Option<Bytes>, HttpError> {
     loop {
-        let frame = timeout(IDLE_TIMEOUT, body.frame())
+        let frame = timeout(idle, body.frame())
             .await
             .map_err(|_| HttpError::Timeout("reading the body"))?;
         match frame {
@@ -207,9 +240,13 @@ async fn next_chunk(body: &mut Incoming) -> Result<Option<Bytes>, HttpError> {
 }
 
 /// The whole body, if it is at most `max` bytes.
-pub async fn read_body(mut body: Incoming, max: usize) -> Result<Vec<u8>, HttpError> {
+pub async fn read_body(
+    mut body: Incoming,
+    max: usize,
+    idle: Duration,
+) -> Result<Vec<u8>, HttpError> {
     let mut bytes = Vec::new();
-    while let Some(chunk) = next_chunk(&mut body).await? {
+    while let Some(chunk) = next_chunk(&mut body, idle).await? {
         if bytes.len().saturating_add(chunk.len()) > max {
             return Err(HttpError::TooLarge(max));
         }
@@ -221,10 +258,11 @@ pub async fn read_body(mut body: Incoming, max: usize) -> Result<Vec<u8>, HttpEr
 /// Hands each piece of `body` to `sink`; returns the bytes passed on.
 pub async fn stream_body(
     mut body: Incoming,
+    idle: Duration,
     mut sink: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> Result<u64, HttpError> {
     let mut total = 0u64;
-    while let Some(chunk) = next_chunk(&mut body).await? {
+    while let Some(chunk) = next_chunk(&mut body, idle).await? {
         sink(&chunk).map_err(HttpError::Sink)?;
         total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
     }

@@ -7,6 +7,7 @@ use std::fmt;
 use nok_config::Secret;
 use rustls_pki_types::CertificateDer;
 
+use super::http::Timeouts;
 use crate::reference::DEFAULT_REGISTRY;
 
 /// Where `docker.io` is served.
@@ -32,6 +33,7 @@ pub struct RegistryConfig {
     pub insecure: BTreeSet<String>,
     /// Certificates trusted besides the system bundle.
     pub extra_ca: Vec<CertificateDer<'static>>,
+    pub timeouts: Timeouts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
