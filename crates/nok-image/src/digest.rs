@@ -158,3 +158,53 @@ fn hex(bytes: &[u8]) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMPTY_SHA256: &str =
+        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    #[test]
+    fn known_hashes() {
+        assert_eq!(Digest::of(Algorithm::Sha256, b"").to_string(), EMPTY_SHA256);
+        let abc = Digest::of(Algorithm::Sha512, b"abc");
+        assert!(abc.encoded().starts_with("ddaf35a193617aba"), "{abc}");
+        assert_eq!(abc.encoded().len(), 128);
+        let mut hasher = Hasher::new(Algorithm::Sha256);
+        hasher.update(b"a");
+        hasher.update(b"bc");
+        assert_eq!(hasher.finish(), Digest::of(Algorithm::Sha256, b"abc"));
+    }
+
+    #[test]
+    fn digests_round_trip() {
+        let d = Digest::parse(EMPTY_SHA256).unwrap();
+        assert_eq!(d.algorithm(), Algorithm::Sha256);
+        assert_eq!(d.to_string(), EMPTY_SHA256);
+        let json = serde_json::to_string(&d).unwrap();
+        assert_eq!(serde_json::from_str::<Digest>(&json).unwrap(), d);
+    }
+
+    #[test]
+    fn loose_forms_are_refused() {
+        let hex64 = "a".repeat(64);
+        for bad in [
+            String::new(),
+            hex64.clone(),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", "a".repeat(63)),
+            format!("sha256:{}", "a".repeat(65)),
+            format!("sha256:{}", "g".repeat(64)),
+            format!("sha512:{hex64}"),
+            format!("md5:{hex64}"),
+            format!("SHA256:{hex64}"),
+            format!("sha256:{hex64}\n"),
+            format!("sha256:../{}", "a".repeat(61)),
+        ] {
+            assert!(Digest::parse(&bad).is_err(), "{bad:?}");
+        }
+        assert!(serde_json::from_str::<Digest>("\"sha256:abc\"").is_err());
+    }
+}

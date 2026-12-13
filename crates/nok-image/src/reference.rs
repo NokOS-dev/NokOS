@@ -202,3 +202,90 @@ fn check_tag(tag: &str) -> Result<(), ReferenceError> {
         Err(ReferenceError::Tag(tag.to_owned()))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEX: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+    fn normal(text: &str) -> String {
+        Reference::parse(text)
+            .map(|r| r.to_string())
+            .unwrap_or_else(|e| format!("error: {e}"))
+    }
+
+    #[test]
+    fn names_are_normalized_like_docker() {
+        let table = [
+            ("nginx", "docker.io/library/nginx:latest"),
+            ("nginx:1.27", "docker.io/library/nginx:1.27"),
+            ("library/nginx", "docker.io/library/nginx:latest"),
+            ("bitnami/redis:7", "docker.io/bitnami/redis:7"),
+            ("docker.io/nginx", "docker.io/library/nginx:latest"),
+            ("index.docker.io/nginx", "docker.io/library/nginx:latest"),
+            ("ghcr.io/org/app:v1", "ghcr.io/org/app:v1"),
+            ("localhost/app", "localhost/app:latest"),
+            ("localhost:5000/a/b:t", "localhost:5000/a/b:t"),
+            ("registry.k8s.io/pause:3.10", "registry.k8s.io/pause:3.10"),
+            ("my-org/my_app__x.y", "docker.io/my-org/my_app__x.y:latest"),
+        ];
+        for (input, want) in table {
+            assert_eq!(normal(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn digests_keep_or_drop_the_tag() {
+        let r = Reference::parse(&format!("nginx@sha256:{HEX}")).unwrap();
+        assert_eq!(r.tag(), None);
+        assert_eq!(
+            r.digest().map(Digest::to_string),
+            Some(format!("sha256:{HEX}"))
+        );
+        let r = Reference::parse(&format!("ghcr.io/a/b:v1@sha256:{HEX}")).unwrap();
+        assert_eq!(
+            (r.registry(), r.repository(), r.tag()),
+            ("ghcr.io", "a/b", Some("v1"))
+        );
+        assert_eq!(r.name(), "ghcr.io/a/b");
+    }
+
+    #[test]
+    fn bad_names_are_refused() {
+        for bad in [
+            "",
+            "Nginx",
+            "nginx:",
+            "nginx:.tag",
+            "nginx:-tag",
+            "a..b",
+            "a___b",
+            "a-.b",
+            "-a",
+            "a-",
+            "a//b",
+            "/a",
+            "a/",
+            "bad_host.io:port/a",
+            "-bad.io/a",
+            "host.io:123456/a",
+            "nginx@sha256:short",
+            "nginx@md5:abc",
+            "ngi nx",
+            "ngïnx",
+        ] {
+            assert!(Reference::parse(bad).is_err(), "{bad:?}");
+        }
+        let long_tag = format!("a:{}", "t".repeat(MAX_TAG + 1));
+        assert!(matches!(
+            Reference::parse(&long_tag),
+            Err(ReferenceError::Tag(_))
+        ));
+        let long_name = format!("ghcr.io/{}", "a".repeat(MAX_NAME));
+        assert!(matches!(
+            Reference::parse(&long_name),
+            Err(ReferenceError::TooLong(_))
+        ));
+    }
+}
