@@ -1,10 +1,11 @@
 //! Reading and writing `/sys/fs/cgroup`.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path};
 
-use super::CONTROLLERS;
+use super::parse::{self, MAX_INPUT};
+use super::{CONTROLLERS, CpuStats, MemoryEvents, MemoryStats, PidsStats, Stats};
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -113,6 +114,123 @@ pub fn apply(cgroup: &Path, files: &[(String, String)]) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Reads at most [`MAX_INPUT`] + 1 bytes, so the parser sees an overlong file.
+fn read(path: &Path) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_INPUT as u64 + 1).read_to_end(&mut data))
+        .map_err(|e| with_path(path, e))?;
+    Ok(data)
+}
+
+/// `None` if the file does not exist (an option the kernel lacks).
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::File::open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        _ => read(path).map(Some),
+    }
+}
+
+fn bad(path: &Path, e: parse::ParseError) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("{}: {e}", path.display()),
+    )
+}
+
+fn value(cgroup: &Path, name: &str) -> io::Result<Option<u64>> {
+    let path = cgroup.join(name);
+    parse::value(&read(&path)?).map_err(|e| bad(&path, e))
+}
+
+fn number(cgroup: &Path, name: &str) -> io::Result<u64> {
+    let path = cgroup.join(name);
+    value(cgroup, name)?.ok_or_else(|| {
+        bad(
+            &path,
+            parse::ParseError::Line {
+                line: 1,
+                reason: "max where a number belongs",
+            },
+        )
+    })
+}
+
+fn keyed<T>(cgroup: &Path, name: &str, build: fn(&[(&str, u64)]) -> T) -> io::Result<T> {
+    let path = cgroup.join(name);
+    let data = read(&path)?;
+    let pairs = parse::keyed(&data).map_err(|e| bad(&path, e))?;
+    Ok(build(&pairs))
+}
+
+fn pressure(cgroup: &Path, name: &str) -> io::Result<Option<parse::Pressure>> {
+    let path = cgroup.join(name);
+    match read_optional(&path)? {
+        None => Ok(None),
+        Some(data) => parse::pressure(&data).map(Some).map_err(|e| bad(&path, e)),
+    }
+}
+
+/// `memory.events` of `cgroup`.
+pub fn read_events(cgroup: &Path) -> io::Result<MemoryEvents> {
+    keyed(cgroup, "memory.events", MemoryEvents::from_keyed)
+}
+
+/// Reads the statistics of `cgroup`.
+pub fn read_stats(cgroup: &Path) -> io::Result<Stats> {
+    let stat = cgroup.join("memory.stat");
+    let stat_data = read(&stat)?;
+    let pairs = parse::keyed(&stat_data).map_err(|e| bad(&stat, e))?;
+    let get = |key| super::get(&pairs, key);
+    let peak_path = cgroup.join("memory.peak");
+    let peak = match read_optional(&peak_path)? {
+        None => None,
+        Some(data) => parse::value(&data).map_err(|e| bad(&peak_path, e))?,
+    };
+    let memory = MemoryStats {
+        current: number(cgroup, "memory.current")?,
+        peak,
+        limit: value(cgroup, "memory.max")?,
+        anon: get("anon"),
+        file: get("file"),
+        kernel: get("kernel"),
+        shmem: get("shmem"),
+        inactive_file: get("inactive_file"),
+        events: read_events(cgroup)?,
+    };
+    Ok(Stats {
+        memory,
+        cpu: keyed(cgroup, "cpu.stat", CpuStats::from_keyed)?,
+        pids: PidsStats {
+            current: number(cgroup, "pids.current")?,
+            limit: value(cgroup, "pids.max")?,
+        },
+        memory_pressure: pressure(cgroup, "memory.pressure")?,
+        cpu_pressure: pressure(cgroup, "cpu.pressure")?,
+    })
+}
+
+/// Names of the cgroups directly below `parent`, for finding containers
+/// nokd no longer knows (WBS 2.11). Empty if `parent` does not exist.
+pub fn children(parent: &Path) -> io::Result<Vec<String>> {
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(with_path(parent, e)),
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| with_path(parent, e))?;
+        if entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Some(name) = entry.file_name().to_str()
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
 }
 
 #[cfg(test)]
@@ -224,5 +342,60 @@ mod tests {
         assert!(!tree.0.join("memory.swap.max").exists());
         let err = apply(&tree.0, &files(&[("memory.swap.max", "max")])).unwrap_err();
         assert!(err.to_string().contains("no such cgroup file"), "{err}");
+    }
+
+    #[test]
+    fn statistics_are_read_from_the_files() {
+        let tree = Tree::new("stats");
+        for (name, text) in [
+            ("memory.current", "4096\n"),
+            ("memory.peak", "8192\n"),
+            ("memory.max", "max\n"),
+            (
+                "memory.stat",
+                "anon 1000\nfile 3000\ninactive_file 2000\nkernel 96\n",
+            ),
+            (
+                "memory.events",
+                "low 0\nhigh 0\nmax 4\noom 1\noom_kill 1\noom_group_kill 1\n",
+            ),
+            ("cpu.stat", "usage_usec 50\nuser_usec 20\nsystem_usec 30\n"),
+            ("pids.current", "3\n"),
+            ("pids.max", "8\n"),
+            (
+                "cpu.pressure",
+                "some avg10=0.10 avg60=0.00 avg300=0.00 total=12\n",
+            ),
+        ] {
+            fs::write(tree.0.join(name), text).unwrap();
+        }
+        let stats = read_stats(&tree.0).unwrap();
+        assert_eq!(stats.memory.current, 4096);
+        assert_eq!(stats.memory.peak, Some(8192));
+        assert_eq!(stats.memory.limit, None);
+        assert_eq!(stats.memory.working_set(), 2096);
+        assert!(stats.memory.events.oom_killed());
+        assert_eq!(stats.cpu.usage_usec, 50);
+        assert_eq!((stats.pids.current, stats.pids.limit), (3, Some(8)));
+        assert_eq!(stats.memory_pressure, None);
+        assert_eq!(stats.cpu_pressure.map(|p| p.some.avg10), Some(10));
+
+        fs::write(tree.0.join("pids.current"), "max\n").unwrap();
+        assert!(read_stats(&tree.0).is_err());
+        fs::remove_file(tree.0.join("pids.current")).unwrap();
+        assert!(read_stats(&tree.0).is_err(), "a required file is missing");
+    }
+
+    #[test]
+    fn children_lists_directories_only() {
+        let tree = Tree::new("children");
+        for dir in ["b", "a"] {
+            fs::create_dir(tree.0.join(dir)).unwrap();
+        }
+        assert_eq!(children(&tree.0).unwrap(), ["a", "b"]);
+        assert_eq!(
+            children(&tree.0.join("none")).unwrap(),
+            Vec::<String>::new()
+        );
     }
 }
