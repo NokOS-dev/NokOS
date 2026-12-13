@@ -910,4 +910,135 @@ mod tests {
         c.process.env.clear();
         assert!(c.path_var().contains("/usr/bin"));
     }
+
+    #[test]
+    fn security_fields_use_oci_names() {
+        let json = serde_json::to_value(config()).unwrap();
+        assert_eq!(json["process"]["noNewPrivileges"], true);
+        assert_eq!(json["process"]["capabilities"]["bounding"][0], "CAP_CHOWN");
+        let seccomp = &json["linux"]["seccomp"];
+        assert_eq!(seccomp["defaultAction"], "SCMP_ACT_ERRNO");
+        assert_eq!(seccomp["syscalls"][0]["action"], "SCMP_ACT_ALLOW");
+        assert_eq!(
+            seccomp["syscalls"][0]["args"][0]["op"],
+            "SCMP_CMP_MASKED_EQ"
+        );
+        assert_eq!(seccomp["syscalls"][0]["args"][0]["valueTwo"], 1);
+        assert_eq!(json["linux"]["maskedPaths"][0], "/proc/acpi");
+        assert_eq!(json["linux"]["readonlyPaths"][3], "/proc/sys");
+
+        let mut c = config();
+        c.process.no_new_privileges = false;
+        c.process.capabilities = None;
+        c.linux.seccomp = None;
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("noNewPrivileges"), "{json}");
+        assert!(!json.contains("capabilities"), "{json}");
+    }
+
+    #[test]
+    fn unsupported_seccomp_settings_are_refused() {
+        for (field, value) in [
+            ("flags", serde_json::json!(["SECCOMP_FILTER_FLAG_LOG"])),
+            ("listenerPath", "/run/agent.sock".into()),
+            ("defaultAction", "SCMP_ACT_NOTIFY".into()),
+        ] {
+            let mut value_c = serde_json::to_value(config()).unwrap();
+            value_c["linux"]["seccomp"][field] = value;
+            assert!(
+                serde_json::from_value::<Config>(value_c).is_err(),
+                "{field}"
+            );
+        }
+        let mut value = serde_json::to_value(config()).unwrap();
+        value["linux"]["seccomp"]["syscalls"][0]["args"][0]["op"] = "SCMP_CMP_SOMETIMES".into();
+        assert!(serde_json::from_value::<Config>(value).is_err());
+    }
+
+    #[test]
+    fn default_sets_and_paths() {
+        let caps = Capabilities::default_set();
+        assert_eq!(caps.bounding.len(), 14);
+        assert_eq!(caps.bounding, caps.effective);
+        assert_eq!(caps.bounding, caps.permitted);
+        assert!(caps.inheritable.is_empty() && caps.ambient.is_empty());
+        let masked = masked_paths(2);
+        assert_eq!(masked.len(), 14);
+        assert!(masked.contains(&"/proc/kcore".to_owned()));
+        assert_eq!(masked[13], "/sys/devices/system/cpu/cpu1/thermal_throttle");
+    }
+
+    #[test]
+    fn security_settings_are_checked() {
+        let mut c = config();
+        if let Some(caps) = c.process.capabilities.as_mut() {
+            caps.ambient.push("CAP_SYS_GOD".to_owned());
+        }
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::Capability {
+                set: "ambient",
+                name: "CAP_SYS_GOD".to_owned()
+            })
+        );
+
+        let mut c = config();
+        c.process.no_new_privileges = false;
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::SeccompWithoutNoNewPrivileges)
+        );
+        c.linux.seccomp = None;
+        assert_eq!(
+            c.validate(),
+            Ok(()),
+            "no_new_privs is optional without seccomp"
+        );
+
+        for bad in ["proc/kcore", "/proc/../etc", "/"] {
+            let mut c = config();
+            c.linux.masked_paths.push(bad.to_owned());
+            assert!(
+                matches!(c.validate(), Err(ConfigError::Path { .. })),
+                "{bad}"
+            );
+            let mut c = config();
+            c.linux.readonly_paths.push(bad.to_owned());
+            assert!(
+                matches!(c.validate(), Err(ConfigError::Path { .. })),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn seccomp_rules_are_checked() {
+        let seccomp_error = |change: &dyn Fn(&mut Seccomp)| {
+            let mut c = config();
+            if let Some(s) = c.linux.seccomp.as_mut() {
+                change(s);
+            }
+            c.validate()
+        };
+        let refused = |r: Result<(), ConfigError>| matches!(r, Err(ConfigError::Seccomp(_)));
+        assert!(refused(seccomp_error(&|s| s
+            .architectures
+            .push("SCMP_ARCH_PPC".to_owned()))));
+        assert!(refused(seccomp_error(&|s| s.syscalls[0].names.clear())));
+        assert!(refused(seccomp_error(
+            &|s| s.syscalls[0].errno_ret = Some(1)
+        )));
+        assert!(refused(seccomp_error(&|s| s.syscalls[0].args[0].index = 6)));
+        assert!(refused(seccomp_error(&|s| {
+            let arg = s.syscalls[0].args[0];
+            s.syscalls[0].args.push(arg);
+        })));
+        assert_eq!(
+            seccomp_error(&|s| {
+                s.syscalls[0].action = SeccompAction::Errno;
+                s.syscalls[0].errno_ret = Some(38);
+            }),
+            Ok(())
+        );
+    }
 }
