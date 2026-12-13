@@ -328,6 +328,55 @@ mod tests {
     }
 
     #[test]
+    fn unified_goes_last_and_replaces() {
+        let r = Resources {
+            memory: Some(Memory {
+                limit: Some(1 << 20),
+                ..Memory::default()
+            }),
+            unified: BTreeMap::from([
+                ("memory.oom.group".to_owned(), "0".to_owned()),
+                ("memory.high".to_owned(), "768K".to_owned()),
+            ]),
+            ..Resources::default()
+        };
+        assert_eq!(
+            files(&r),
+            pairs(&[
+                ("memory.max", "1048576"),
+                ("memory.high", "768K"),
+                ("memory.oom.group", "0"),
+            ])
+        );
+    }
+
+    #[test]
+    fn unified_stays_inside_the_allowed_files() {
+        let with = |name: &str, value: &str| Resources {
+            unified: BTreeMap::from([(name.to_owned(), value.to_owned())]),
+            ..Resources::default()
+        };
+        for name in [
+            "cgroup.procs",
+            "cgroup.subtree_control",
+            "io.max",
+            "memory.",
+            "memory",
+            "memory.max/../cgroup.procs",
+            "../memory.max",
+            "memory..max",
+            "Memory.max",
+            "memory.max ",
+        ] {
+            assert!(limit_files(Some(&with(name, "1"))).is_err(), "{name}");
+        }
+        for value in ["", "1\n2", "a\0", &"1".repeat(MAX_VALUE + 1)] {
+            assert!(limit_files(Some(&with("memory.high", value))).is_err());
+        }
+        assert!(limit_files(Some(&with("cpu.max.burst", "1000"))).is_ok());
+    }
+
+    #[test]
     fn shares_become_weights() {
         for (shares, weight) in [
             (0, 1),
