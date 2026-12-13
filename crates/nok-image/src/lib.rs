@@ -11,9 +11,11 @@
 //! - [`limits`]: sizes and counts accepted from registries
 //! - [`store`]: blobs checked as they are written, and names
 //!
+//! WBS 2.5 (#69): [`registry`] pulls images over HTTPS, with tokens, basic
+//! authentication, mirrors, retries and a few layers at a time.
+//!
 //! The parsers take bytes and return a `Result`, never panic, and are the
-//! fuzzing entry points of WBS 2.7. The registry client (2.5) and unpacking
-//! (2.6) build on these.
+//! fuzzing entry points of WBS 2.7. Unpacking (2.6) builds on these.
 
 pub mod config;
 pub mod digest;
