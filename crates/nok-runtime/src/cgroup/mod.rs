@@ -14,6 +14,7 @@
 pub mod parse;
 
 use crate::config::{ConfigError, Resources};
+pub use parse::{Pressure, PressureLine};
 
 /// Controllers turned on for container cgroups. io and hugetlb come later
 /// (#68 decision 2).
@@ -190,6 +191,107 @@ fn check_unified(name: &str, value: &str) -> Result<(), ConfigError> {
         return Err(fail(field(), "value must be one line of up to 4096 bytes"));
     }
     Ok(())
+}
+
+fn get(pairs: &[(&str, u64)], key: &str) -> u64 {
+    pairs
+        .iter()
+        .find_map(|(k, v)| (*k == key).then_some(*v))
+        .unwrap_or(0)
+}
+
+/// `memory.events`: how often the cgroup hit each limit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryEvents {
+    pub low: u64,
+    pub high: u64,
+    pub max: u64,
+    pub oom: u64,
+    pub oom_kill: u64,
+    pub oom_group_kill: u64,
+}
+
+impl MemoryEvents {
+    pub fn from_keyed(pairs: &[(&str, u64)]) -> Self {
+        Self {
+            low: get(pairs, "low"),
+            high: get(pairs, "high"),
+            max: get(pairs, "max"),
+            oom: get(pairs, "oom"),
+            oom_kill: get(pairs, "oom_kill"),
+            oom_group_kill: get(pairs, "oom_group_kill"),
+        }
+    }
+
+    /// Whether the OOM killer killed a process of the cgroup.
+    pub fn oom_killed(&self) -> bool {
+        self.oom_kill > 0 || self.oom_group_kill > 0
+    }
+}
+
+/// Memory use, in bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub current: u64,
+    /// `memory.peak`; `None` if the kernel has no such file.
+    pub peak: Option<u64>,
+    /// `memory.max`; `None` for no limit.
+    pub limit: Option<u64>,
+    pub anon: u64,
+    pub file: u64,
+    pub kernel: u64,
+    pub shmem: u64,
+    pub inactive_file: u64,
+    pub events: MemoryEvents,
+}
+
+impl MemoryStats {
+    /// What kubelet calls the working set: usage less inactive page cache.
+    pub fn working_set(&self) -> u64 {
+        self.current.saturating_sub(self.inactive_file)
+    }
+}
+
+/// `cpu.stat`, in microseconds and periods.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CpuStats {
+    pub usage_usec: u64,
+    pub user_usec: u64,
+    pub system_usec: u64,
+    pub nr_periods: u64,
+    pub nr_throttled: u64,
+    pub throttled_usec: u64,
+}
+
+impl CpuStats {
+    pub fn from_keyed(pairs: &[(&str, u64)]) -> Self {
+        Self {
+            usage_usec: get(pairs, "usage_usec"),
+            user_usec: get(pairs, "user_usec"),
+            system_usec: get(pairs, "system_usec"),
+            nr_periods: get(pairs, "nr_periods"),
+            nr_throttled: get(pairs, "nr_throttled"),
+            throttled_usec: get(pairs, "throttled_usec"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PidsStats {
+    pub current: u64,
+    /// `pids.max`; `None` for no limit.
+    pub limit: Option<u64>,
+}
+
+/// A cgroup's statistics, shaped for CRI `ContainerStats` (Phase 3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub memory: MemoryStats,
+    pub cpu: CpuStats,
+    pub pids: PidsStats,
+    /// `None` if the kernel has no PSI files.
+    pub memory_pressure: Option<Pressure>,
+    pub cpu_pressure: Option<Pressure>,
 }
 
 #[cfg(test)]
@@ -398,5 +500,38 @@ mod tests {
             assert!((1..=10_000).contains(&w) && w >= last, "shares {shares}");
             last = w;
         }
+    }
+
+    #[test]
+    fn statistics_take_known_keys() {
+        let events = MemoryEvents::from_keyed(&[
+            ("low", 0),
+            ("high", 3),
+            ("max", 9),
+            ("oom", 1),
+            ("oom_kill", 1),
+            ("oom_group_kill", 1),
+            ("sock_throttled", 5),
+        ]);
+        assert_eq!(events.high, 3);
+        assert!(events.oom_killed());
+        assert!(!MemoryEvents::default().oom_killed());
+        let cpu = CpuStats::from_keyed(&[("usage_usec", 10), ("nr_throttled", 2)]);
+        assert_eq!(
+            (cpu.usage_usec, cpu.nr_throttled, cpu.nr_periods),
+            (10, 2, 0)
+        );
+        let memory = MemoryStats {
+            current: 100,
+            inactive_file: 30,
+            ..MemoryStats::default()
+        };
+        assert_eq!(memory.working_set(), 70);
+        let odd = MemoryStats {
+            current: 10,
+            inactive_file: 30,
+            ..MemoryStats::default()
+        };
+        assert_eq!(odd.working_set(), 0);
     }
 }
