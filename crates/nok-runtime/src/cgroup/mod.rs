@@ -11,6 +11,8 @@
 //! the cgroup tree only use plain file operations, so they are tested on a
 //! directory that looks like one.
 
+pub mod parse;
+
 use crate::config::{ConfigError, Resources};
 
 /// Controllers turned on for container cgroups. io and hugetlb come later
