@@ -18,7 +18,10 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::digest::{Algorithm, Digest, Hasher};
+use crate::reference::Reference;
 
 /// Where nokd keeps images (STATE partition, #66 decision 1).
 pub const ROOT: &str = "/var/lib/nok/images";
@@ -228,6 +231,99 @@ impl Drop for Ingest<'_> {
         // After a successful commit the temporary name is gone already.
         let _ = fs::remove_file(&self.temporary);
     }
+}
+
+/// Longest ref file: one record, well under this.
+const MAX_REF: u64 = 64 << 10;
+
+/// What an image name points at (#66 decision 2: one file per name).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageRecord {
+    /// The normalized reference; filled in by [`Store::set_ref`].
+    pub reference: String,
+    /// What the registry gave for the name: an index or a manifest.
+    pub top: Digest,
+    pub top_media_type: String,
+    /// The manifest chosen for this node.
+    pub manifest: Digest,
+    pub config: Digest,
+}
+
+impl Store {
+    /// `refs/<sha256 of the normalized reference>`: any name, a safe file name.
+    fn ref_path(&self, reference: &Reference) -> PathBuf {
+        let name = Digest::of(Algorithm::Sha256, reference.to_string().as_bytes());
+        self.root.join("refs").join(name.encoded())
+    }
+
+    /// Points `reference` at `record`, replacing what it pointed at.
+    pub fn set_ref(
+        &self,
+        reference: &Reference,
+        mut record: ImageRecord,
+    ) -> Result<(), StoreError> {
+        record.reference = reference.to_string();
+        let path = self.ref_path(reference);
+        let json = serde_json::to_vec_pretty(&record).map_err(|e| StoreError::Io {
+            context: format!("encode {}", path.display()),
+            source: io::Error::other(e),
+        })?;
+        nok_common::fs::write_atomic(&path, &json).map_err(|e| StoreError::Io {
+            context: format!("write {}", path.display()),
+            source: io::Error::other(e),
+        })
+    }
+
+    pub fn get_ref(&self, reference: &Reference) -> Result<Option<ImageRecord>, StoreError> {
+        read_record(&self.ref_path(reference))
+    }
+
+    /// Forgets `reference`; whether it was there. Blobs stay (GC is later).
+    pub fn remove_ref(&self, reference: &Reference) -> Result<bool, StoreError> {
+        let path = self.ref_path(reference);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_error(format!("remove {}", path.display()))(e)),
+        }
+    }
+
+    /// Every stored name, in no particular order. Files that are not records
+    /// (such as an interrupted write) are skipped.
+    pub fn refs(&self) -> Result<Vec<ImageRecord>, StoreError> {
+        let dir = self.root.join("refs");
+        let entries = fs::read_dir(&dir).map_err(io_error(format!("read {}", dir.display())))?;
+        let mut records = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if let Ok(Some(record)) = read_record(&entry.path()) {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+}
+
+fn read_record(path: &Path) -> Result<Option<ImageRecord>, StoreError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_error(format!("open {}", path.display()))(e)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_REF)
+        .read_to_end(&mut bytes)
+        .map_err(io_error(format!("read {}", path.display())))?;
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| StoreError::Io {
+            context: format!("parse {}", path.display()),
+            source: io::Error::other(e),
+        })
 }
 
 /// Reads a whole blob of at most `max` bytes, checking it against its digest.
