@@ -1,0 +1,31 @@
+{
+  "architecture": "amd64",
+  "os": "linux",
+  "config": {
+    "Hostname": "",
+    "User": "101",
+    "ExposedPorts": { "80/tcp": {} },
+    "Env": [
+      "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "APP_VERSION=1.0"
+    ],
+    "Cmd": ["nginx", "-g", "daemon off;"],
+    "Entrypoint": ["/docker-entrypoint.sh"],
+    "Volumes": null,
+    "WorkingDir": "",
+    "OnBuild": null,
+    "Labels": null,
+    "StopSignal": "SIGQUIT"
+  },
+  "created": "2026-12-01T00:00:00Z",
+  "history": [
+    { "created": "2026-12-01T00:00:00Z", "created_by": "/bin/sh -c #(nop) ADD file:x in /" }
+  ],
+  "rootfs": {
+    "type": "layers",
+    "diff_ids": [
+      "sha256:0101010101010101010101010101010101010101010101010101010101010101",
+      "sha256:0202020202020202020202020202020202020202020202020202020202020202"
+    ]
+  }
+}
