@@ -296,7 +296,6 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
 - **API:** `create`, `start`, `kill`, `wait`, `stop`, `delete`, `status`. 모두 동기 함수라 nokd는 `spawn_blocking`으로 부릅니다.
 - **`stop`:** SIGTERM을 보내고, 제한 시간이 지나면 SIGKILL을 보냅니다. namespace의 PID 1은 처리기가 없으면 SIGTERM을 무시합니다.
 - **아직 없는 것:**
-  - 자원 제한(2.9)
   - capability 축소, no_new_privs, seccomp(2.10): 그전까지 컨테이너는 root 권한을 그대로 가집니다. 2.13 전에는 바깥에서 컨테이너를 만들 길이 없습니다.
   - 상태 저장과 nokd 재시작 복구(2.11)
   - 기존 namespace에 들어가기(Phase 3)
@@ -304,6 +303,37 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
   - `pivot_root`는 initramfs 위에서 동작하지 않으므로, 시험용 `/init`(nok-init example `tmpfs-root`)이 루트를 tmpfs로 옮긴 뒤 nok-init을 실행합니다.
   - nok-runtime example `vm-check`가 nokd 대신 돌며, 컨테이너 안 상태와 각 동작을 확인합니다.
 - **fd 정리:** 컨테이너 init은 exec 직전에 3번 이상 fd에 CLOEXEC를 겁니다(`close_range`). 그래서 호출자가 무엇을 흘렸든 컨테이너는 표준 입출력만 받습니다.
+
+### cgroup 제한과 통계 (WBS 2.9)
+
+`nok_runtime::cgroup`이 맡습니다. 결정과 이유는 이슈 #68에 있습니다.
+
+- **계층:**
+
+  | 위치 | 누구 |
+  |---|---|
+  | 루트 | nok-init, nokd |
+  | `/nok/<id>` | Phase 2 컨테이너(기본) |
+  | `<cgroup_parent>/<id>` | Phase 3 컨테이너. 부모는 kubelet이 만든 Pod cgroup |
+
+- **순서:** nokd가 루트부터 부모까지 `cpuset cpu memory pids` 컨트롤러를 켜고(이미 켜져 있으면 그대로), 컨테이너 cgroup을 만들고, 제한을 쓴 다음 도우미를 띄웁니다. 그래서 컨테이너는 처음부터 제한 아래에서 돕니다.
+- **변환 (OCI `linux.resources` → 파일):**
+
+  | OCI | 파일 | 규칙 |
+  |---|---|---|
+  | `memory.limit` / `reservation` | `memory.max` / `memory.low` | -1은 `max` |
+  | `memory.swap` | `memory.swap.max` | swap − limit. 커널에 스왑이 없어 0만 받음(파일이 없으면 건너뜀) |
+  | `cpu.shares` | `cpu.weight` | runc 1.3.2·crun 1.23의 2차식: 2→1, 1024→100, 2048→174, 262144→10000 ([Kubernetes 블로그](https://kubernetes.io/blog/2026/01/30/new-cgroup-v1-to-v2-cpu-conversion-formula/)) |
+  | `cpu.quota`, `cpu.period` | `cpu.max` | quota -1은 `max`, period 기본 100000 |
+  | `cpu.cpus`, `cpu.mems` | `cpuset.cpus`, `cpuset.mems` | `0-3,6` 형식만 |
+  | `pids.limit` | `pids.max` | 0 이하는 `max` |
+  | `unified` | 이름 그대로 | `memory.*`, `cpu.*`, `pids.*`, `cpuset.*`만. 마지막에 써서 위의 값을 덮음 |
+
+- **OOM:** 항상 `memory.oom.group = 1`(`unified`로 끌 수 있음)이라 OOM이면 컨테이너 전체가 죽습니다. `wait`가 SIGKILL 종료를 보면 `memory.events`의 `oom_kill`을 읽어 `Container::oom_killed()`를 정합니다. cgroup을 지우기 전에 읽어야 합니다.
+- **API:** `Runtime::update`(실행 중 제한 바꾸기, Phase 3 `UpdateContainerResources`), `Runtime::stats`(`memory.*`, `cpu.stat`, `pids.*`, PSI).
+- **해석기:** `cgroup::parse`의 세 함수(값 하나, "키 값" 줄, PSI)는 바이트를 받아 `Result`만 돌려줍니다. 입력 64KiB, 512줄 한도. 퍼징 대상입니다(2.7). 그 전에는 `tests/noise.rs`가 무작위 입력을 넣습니다.
+- **뒤로 미룬 것:** `io.*`(2.2의 BLK_DEV_THROTTLING 뒤), hugetlb, devices, 남은 cgroup 정리(2.11, 목록 함수 `cgroup::children`만 있음), OOM 실시간 알림(2.11).
+- **시험:** 파일을 읽고 쓰는 부분도 일반 파일 연산이라, 단위 시험이 cgroup처럼 만든 임시 디렉터리에서 돕니다. VM `runtime` 사례는 제한 파일, `update`, 통계, 메모리 32MiB 초과 시 OOM 종료, CPU 20%에서 사용량 약 0.2초와 throttle, `pids.max` 8에서 fork `EAGAIN`을 확인합니다.
 
 ### 보관소 (WBS 2.3)
 
