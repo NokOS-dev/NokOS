@@ -9,8 +9,12 @@
 //! init becomes a child of the caller, which must be a child subreaper
 //! (ADR-007).
 //!
+//! Before the helper runs, the caller turns on the cgroup controllers down to
+//! the container's parent and writes the limits ([`crate::cgroup`]), so the
+//! container's first instruction already runs under them.
+//!
 //! Until WBS 2.10 the container keeps root's capabilities and has no seccomp
-//! filter; until WBS 2.9 its cgroup has no limits.
+//! filter.
 
 mod helper;
 mod init;
@@ -28,6 +32,7 @@ use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
 pub use helper::helper_main;
 
+use crate::cgroup;
 use crate::config::{Config, ConfigError, check_id};
 
 /// Where nokd keeps container directories.
@@ -208,7 +213,8 @@ impl Runtime {
             .as_deref()
             .unwrap_or(&default_cgroup);
         let cgroup = self.cgroups.join(cgroup_path.trim_start_matches('/'));
-        let result = self.create_in(id, config, stdio, &dir, &cgroup);
+        let limits = cgroup::limit_files(config.linux.resources.as_ref())?;
+        let result = self.create_in(id, config, stdio, &dir, &cgroup, &limits);
         if result.is_err() {
             remove_cgroup(&cgroup);
             let _ = fs::remove_dir_all(&dir);
@@ -223,6 +229,7 @@ impl Runtime {
         stdio: Stdio,
         dir: &Path,
         cgroup: &Path,
+        limits: &[(String, String)],
     ) -> Result<Container, Error> {
         let json = serde_json::to_vec(config)
             .map_err(|e| Error::Setup(format!("cannot write the configuration: {e}")))?;
@@ -236,10 +243,8 @@ impl Runtime {
             0,
         )
         .map_err(errno("create exec.fifo"))?;
-        if let Some(parent) = cgroup.parent() {
-            fs::create_dir_all(parent)
-                .map_err(io_error(format!("create cgroup {}", parent.display())))?;
-        }
+        cgroup::prepare_parents(&self.cgroups, cgroup)
+            .map_err(io_error("prepare the cgroup's parents"))?;
         match fs::create_dir(cgroup) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -250,6 +255,8 @@ impl Runtime {
             }
             Err(e) => return Err(io_error(format!("create cgroup {}", cgroup.display()))(e)),
         }
+        cgroup::apply(cgroup, limits)
+            .map_err(io_error(format!("set limits on {}", cgroup.display())))?;
 
         let to_stdio = |fd: Option<OwnedFd>| fd.map_or_else(StdStdio::null, StdStdio::from);
         let status = Command::new(&self.helper.program)
