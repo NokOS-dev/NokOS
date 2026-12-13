@@ -4,4 +4,5 @@
 //! names.
 
 pub mod digest;
+pub mod limits;
 pub mod reference;
