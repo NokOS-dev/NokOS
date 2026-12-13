@@ -9,3 +9,4 @@ pub mod limits;
 pub mod manifest;
 pub mod platform;
 pub mod reference;
+pub mod store;
