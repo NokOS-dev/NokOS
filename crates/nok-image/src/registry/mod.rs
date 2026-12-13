@@ -3,5 +3,6 @@
 //! goes into the [`crate::store`], checked against its digest.
 
 pub mod auth;
+pub mod client;
 pub mod config;
 pub mod http;
