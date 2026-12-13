@@ -32,8 +32,8 @@ use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
 pub use helper::helper_main;
 
-use crate::cgroup;
-use crate::config::{Config, ConfigError, check_id};
+use crate::cgroup::{self, Stats};
+use crate::config::{Config, ConfigError, Resources, check_id};
 
 /// Where nokd keeps container directories.
 pub const STATE_DIR: &str = "/run/nok/containers";
@@ -136,6 +136,7 @@ pub struct Container {
     pidfd: OwnedFd,
     started: bool,
     exit: Option<Exit>,
+    oom_killed: bool,
 }
 
 impl Container {
@@ -159,6 +160,12 @@ impl Container {
     /// Set once [`Runtime::wait`] or [`Runtime::stop`] has collected it.
     pub fn exit(&self) -> Option<Exit> {
         self.exit
+    }
+
+    /// Whether the OOM killer ended it: it died of SIGKILL and its cgroup's
+    /// `memory.events` counts an OOM kill. Known once [`Container::exit`] is.
+    pub fn oom_killed(&self) -> bool {
+        self.oom_killed
     }
 }
 
@@ -293,7 +300,30 @@ impl Runtime {
             pidfd,
             started: false,
             exit: None,
+            oom_killed: false,
         })
+    }
+
+    /// Writes new limits to a container's cgroup (CRI
+    /// `UpdateContainerResources` in Phase 3). Limits left out of `resources`
+    /// keep their current values.
+    pub fn update(&self, container: &Container, resources: &Resources) -> Result<(), Error> {
+        if container.exit.is_some() {
+            return Err(Error::Ended(container.id.clone()));
+        }
+        let limits = cgroup::limit_files(Some(resources))?;
+        cgroup::apply(&container.cgroup, &limits).map_err(io_error(format!(
+            "set limits on {}",
+            container.cgroup.display()
+        )))
+    }
+
+    /// Reads the statistics of the container's cgroup.
+    pub fn stats(&self, container: &Container) -> Result<Stats, Error> {
+        cgroup::read_stats(&container.cgroup).map_err(io_error(format!(
+            "read statistics of {}",
+            container.cgroup.display()
+        )))
     }
 
     /// Lets the container's process run.
@@ -355,6 +385,10 @@ impl Runtime {
         } else {
             Exit::Code(-1)
         };
+        // Read before `delete` removes the cgroup. With memory.oom.group the
+        // kernel counts the kill before the process ends.
+        container.oom_killed = exit == Exit::Signal(Signal::KILL.as_raw())
+            && cgroup::read_events(&container.cgroup).is_ok_and(|e| e.oom_killed());
         container.exit = Some(exit);
         Ok(exit)
     }
