@@ -246,6 +246,7 @@ impl Config {
                 return Err(ConfigError::CgroupRoot);
             }
         }
+        crate::cgroup::limit_files(self.linux.resources.as_ref())?;
         if let Some(bad) = self.process.env.iter().find(|e| !e.contains('=')) {
             return Err(ConfigError::Env(bad.clone()));
         }
@@ -481,6 +482,11 @@ mod tests {
         let mut c = config();
         c.linux.cgroups_path = Some("/".to_owned());
         assert_eq!(c.validate(), Err(ConfigError::CgroupRoot));
+        let mut c = config();
+        if let Some(r) = c.linux.resources.as_mut() {
+            r.unified.insert("cgroup.procs".to_owned(), "1".to_owned());
+        }
+        assert!(matches!(c.validate(), Err(ConfigError::Resource { .. })));
     }
 
     #[test]
