@@ -9,8 +9,12 @@
 //! init becomes a child of the caller, which must be a child subreaper
 //! (ADR-007).
 //!
+//! Before the helper runs, the caller turns on the cgroup controllers down to
+//! the container's parent and writes the limits ([`crate::cgroup`]), so the
+//! container's first instruction already runs under them.
+//!
 //! Until WBS 2.10 the container keeps root's capabilities and has no seccomp
-//! filter; until WBS 2.9 its cgroup has no limits.
+//! filter.
 
 mod helper;
 mod init;
@@ -28,7 +32,8 @@ use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
 pub use helper::helper_main;
 
-use crate::config::{Config, ConfigError, check_id};
+use crate::cgroup::{self, Stats};
+use crate::config::{Config, ConfigError, Resources, check_id};
 
 /// Where nokd keeps container directories.
 pub const STATE_DIR: &str = "/run/nok/containers";
@@ -131,6 +136,7 @@ pub struct Container {
     pidfd: OwnedFd,
     started: bool,
     exit: Option<Exit>,
+    oom_killed: bool,
 }
 
 impl Container {
@@ -154,6 +160,12 @@ impl Container {
     /// Set once [`Runtime::wait`] or [`Runtime::stop`] has collected it.
     pub fn exit(&self) -> Option<Exit> {
         self.exit
+    }
+
+    /// Whether the OOM killer ended it: it died of SIGKILL and its cgroup's
+    /// `memory.events` counts an OOM kill. Known once [`Container::exit`] is.
+    pub fn oom_killed(&self) -> bool {
+        self.oom_killed
     }
 }
 
@@ -208,7 +220,8 @@ impl Runtime {
             .as_deref()
             .unwrap_or(&default_cgroup);
         let cgroup = self.cgroups.join(cgroup_path.trim_start_matches('/'));
-        let result = self.create_in(id, config, stdio, &dir, &cgroup);
+        let limits = cgroup::limit_files(config.linux.resources.as_ref())?;
+        let result = self.create_in(id, config, stdio, &dir, &cgroup, &limits);
         if result.is_err() {
             remove_cgroup(&cgroup);
             let _ = fs::remove_dir_all(&dir);
@@ -223,6 +236,7 @@ impl Runtime {
         stdio: Stdio,
         dir: &Path,
         cgroup: &Path,
+        limits: &[(String, String)],
     ) -> Result<Container, Error> {
         let json = serde_json::to_vec(config)
             .map_err(|e| Error::Setup(format!("cannot write the configuration: {e}")))?;
@@ -236,10 +250,8 @@ impl Runtime {
             0,
         )
         .map_err(errno("create exec.fifo"))?;
-        if let Some(parent) = cgroup.parent() {
-            fs::create_dir_all(parent)
-                .map_err(io_error(format!("create cgroup {}", parent.display())))?;
-        }
+        cgroup::prepare_parents(&self.cgroups, cgroup)
+            .map_err(io_error("prepare the cgroup's parents"))?;
         match fs::create_dir(cgroup) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -250,6 +262,8 @@ impl Runtime {
             }
             Err(e) => return Err(io_error(format!("create cgroup {}", cgroup.display()))(e)),
         }
+        cgroup::apply(cgroup, limits)
+            .map_err(io_error(format!("set limits on {}", cgroup.display())))?;
 
         let to_stdio = |fd: Option<OwnedFd>| fd.map_or_else(StdStdio::null, StdStdio::from);
         let status = Command::new(&self.helper.program)
@@ -286,7 +300,30 @@ impl Runtime {
             pidfd,
             started: false,
             exit: None,
+            oom_killed: false,
         })
+    }
+
+    /// Writes new limits to a container's cgroup (CRI
+    /// `UpdateContainerResources` in Phase 3). Limits left out of `resources`
+    /// keep their current values.
+    pub fn update(&self, container: &Container, resources: &Resources) -> Result<(), Error> {
+        if container.exit.is_some() {
+            return Err(Error::Ended(container.id.clone()));
+        }
+        let limits = cgroup::limit_files(Some(resources))?;
+        cgroup::apply(&container.cgroup, &limits).map_err(io_error(format!(
+            "set limits on {}",
+            container.cgroup.display()
+        )))
+    }
+
+    /// Reads the statistics of the container's cgroup.
+    pub fn stats(&self, container: &Container) -> Result<Stats, Error> {
+        cgroup::read_stats(&container.cgroup).map_err(io_error(format!(
+            "read statistics of {}",
+            container.cgroup.display()
+        )))
     }
 
     /// Lets the container's process run.
@@ -348,6 +385,10 @@ impl Runtime {
         } else {
             Exit::Code(-1)
         };
+        // Read before `delete` removes the cgroup. With memory.oom.group the
+        // kernel counts the kill before the process ends.
+        container.oom_killed = exit == Exit::Signal(Signal::KILL.as_raw())
+            && cgroup::read_events(&container.cgroup).is_ok_and(|e| e.oom_killed());
         container.exit = Some(exit);
         Ok(exit)
     }
