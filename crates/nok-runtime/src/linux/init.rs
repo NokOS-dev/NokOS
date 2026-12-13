@@ -112,6 +112,13 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
     for mount in &config.mounts {
         mount_one(&root_fd, mount).map_err(|e| format!("mount {}: {e}", mount.destination))?;
     }
+    // After the mounts they hide parts of (/proc, /sys).
+    for path in &config.linux.masked_paths {
+        mask(&root_fd, path).map_err(|e| format!("mask {path}: {e}"))?;
+    }
+    for path in &config.linux.readonly_paths {
+        read_only(&root_fd, path).map_err(|e| format!("make {path} read-only: {e}"))?;
+    }
 
     rustix::process::fchdir(&root_fd).map_err(|e| format!("chdir to the root: {e}"))?;
     rustix::process::pivot_root(".", ".").map_err(|e| format!("pivot_root: {e}"))?;
@@ -268,6 +275,58 @@ fn flags(o: &MountOptions) -> MountFlags {
         }
     }
     flags
+}
+
+/// Opens an existing `path` inside the root; `None` if it is not there.
+fn existing(root: &OwnedFd, path: &str) -> rustix::io::Result<Option<OwnedFd>> {
+    match open_in(root, path, OFlags::PATH) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Hides `path` as runc does: a directory under an empty read-only tmpfs, a
+/// file under `/dev/null`. Missing paths are skipped (#74).
+fn mask(root: &OwnedFd, path: &str) -> rustix::io::Result<()> {
+    let Some(at) = existing(root, path)? else {
+        return Ok(());
+    };
+    let mode = rustix::fs::fstat(&at)?.st_mode;
+    if rustix::fs::FileType::from_raw_mode(mode).is_dir() {
+        rustix::mount::mount(
+            "tmpfs",
+            fd_path(&at),
+            "tmpfs",
+            MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            c"size=0",
+        )
+    } else {
+        // The host's, as in dev(): pivot_root has not happened yet.
+        rustix::mount::mount_bind("/dev/null", fd_path(&at))
+    }
+}
+
+/// Binds `path` on itself and remounts it read-only (runc's
+/// `readonlyPath`). Missing paths are skipped.
+fn read_only(root: &OwnedFd, path: &str) -> rustix::io::Result<()> {
+    let Some(at) = existing(root, path)? else {
+        return Ok(());
+    };
+    rustix::mount::mount_bind_recursive(fd_path(&at), fd_path(&at))?;
+    // The fd still names what is under the new mount.
+    let Some(mounted) = existing(root, path)? else {
+        return Err(rustix::io::Errno::NOENT);
+    };
+    rustix::mount::mount_remount(
+        fd_path(&mounted),
+        MountFlags::BIND
+            | MountFlags::RDONLY
+            | MountFlags::NOSUID
+            | MountFlags::NODEV
+            | MountFlags::NOEXEC,
+        "",
+    )
 }
 
 fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
