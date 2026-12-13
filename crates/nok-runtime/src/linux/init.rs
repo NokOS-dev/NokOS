@@ -18,7 +18,8 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 
 use super::{ERROR, FIFO};
-use crate::config::{Config, Mount, MountOptions, resolve_executable};
+use crate::capability;
+use crate::config::{Capabilities, Config, Mount, MountOptions, resolve_executable};
 
 /// Host devices bound into the container's `/dev`.
 const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
@@ -47,7 +48,7 @@ pub fn run(dir: &Path, config: &Config, ready: OwnedFd) -> ! {
     if let Err(reason) = close_others_on_exec() {
         fail(reason, 1);
     }
-    if let Err(reason) = switch_user(config) {
+    if let Err(reason) = lock_down(config) {
         fail(reason, 1);
     }
     let args = &config.process.args;
@@ -298,6 +299,55 @@ fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
         let data = CString::new(o.data.clone()).map_err(|e| e.to_string())?;
         let data = (!o.data.is_empty()).then_some(data.as_c_str());
         rustix::mount::mount(source, fd_path(&at), typ, flags, data).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The last steps before exec, in the order of ADR-004 and runc (#74):
+/// bounding set, user, capability sets, ambient set, no_new_privs.
+fn lock_down(config: &Config) -> Result<(), String> {
+    use rustix::thread::{CapabilitySet, CapabilitySets};
+    let none = Capabilities::default();
+    let caps = config.process.capabilities.as_ref().unwrap_or(&none);
+    let set = |names: &[String]| {
+        capability::bits(names)
+            .map(CapabilitySet::from_bits_retain)
+            .map_err(|name| format!("unknown capability {name}"))
+    };
+    // Needs CAP_SETPCAP, so before anything else is dropped. Numbers past
+    // the kernel's last capability fail with EINVAL; there is nothing to drop.
+    let bounding = set(&caps.bounding)?;
+    for number in 0..64 {
+        let cap = CapabilitySet::from_bits_retain(1u64 << number);
+        if bounding.contains(cap) {
+            continue;
+        }
+        match rustix::thread::remove_capability_from_bounding_set(cap) {
+            Ok(()) | Err(rustix::io::Errno::INVAL) => {}
+            Err(e) => {
+                return Err(format!(
+                    "drop capability {number} from the bounding set: {e}"
+                ));
+            }
+        }
+    }
+    // Keep the permitted set across setuid, then cut it to what is asked.
+    rustix::thread::set_keep_capabilities(true).map_err(|e| format!("keepcaps: {e}"))?;
+    switch_user(config)?;
+    rustix::thread::set_keep_capabilities(false).map_err(|e| format!("keepcaps: {e}"))?;
+    let sets = CapabilitySets {
+        effective: set(&caps.effective)?,
+        permitted: set(&caps.permitted)?,
+        inheritable: set(&caps.inheritable)?,
+    };
+    rustix::thread::set_capabilities(None, sets).map_err(|e| format!("capset: {e}"))?;
+    for name in &caps.ambient {
+        let cap = set(std::slice::from_ref(name))?;
+        rustix::thread::configure_capability_in_ambient_set(cap, true)
+            .map_err(|e| format!("ambient {name} (needs permitted and inheritable): {e}"))?;
+    }
+    if config.process.no_new_privileges {
+        rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
     }
     Ok(())
 }
