@@ -17,6 +17,8 @@ netlink-packet-route = "0.34"
 nix = { version = "0.32", default-features = false, features = ["process", "signal"] }
 prometheus-client = "0.26"
 prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
+# Already built for rustls; used directly for SHA-256/512 (nok-image).
+ring = { version = "0.17", default-features = false }
 rtnetlink = "0.24"
 rustix = { version = "1", features = ["event", "fs", "mount", "process", "stdio", "system"] }
 rustls-webpki = { version = "0.103", default-features = false }
