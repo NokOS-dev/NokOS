@@ -333,6 +333,11 @@ const CASES: &[Case] = &[
             "runtime-check: kill before start ok",
             "runtime-check: setup error ok",
             "runtime-check: exists ok",
+            // cgroup limits and statistics (WBS 2.9).
+            "runtime-check: cgroup limits ok",
+            "runtime-check: oom kill ok",
+            "runtime-check: cpu quota ok",
+            "runtime-check: pids limit ok",
             // The vault of nok-init (WBS 2.3): the checker kills itself and
             // gets the container's pipe and exit code back after the restart.
             "runtime-check: vault misuse ok",
