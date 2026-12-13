@@ -2,4 +2,5 @@
 
 pub mod archive;
 pub mod path;
+pub mod stream;
 pub mod tar;
