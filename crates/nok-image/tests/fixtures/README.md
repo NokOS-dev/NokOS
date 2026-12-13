@@ -10,3 +10,4 @@
 | `docker-list.json` | Docker 매니페스트 리스트: amd64 v3, amd64(variant 없음), arm64 v8 |
 | `docker-config.json` | Docker config. `null`인 목록, 쓰지 않는 필드(history 등) |
 | `schema1.json` | 지원하지 않는 schema1 |
+| `tls/ca.crt`, `tls/server.crt`, `tls/server.key` | 가짜 레지스트리 시험용 CA와 서버 인증서(127.0.0.1, localhost). RSA 2048, 2126년까지. **시험 전용이며 비밀이 아닙니다.** `openssl`로 만들었습니다(#69) |
