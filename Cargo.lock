@@ -715,6 +715,13 @@ version = "0.0.0"
 [[package]]
 name = "nok-image"
 version = "0.0.0"
+dependencies = [
+ "nok-common",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
 
 [[package]]
 name = "nok-init"

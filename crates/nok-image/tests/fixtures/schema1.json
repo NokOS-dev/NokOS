@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "name": "library/old",
+  "tag": "latest",
+  "architecture": "amd64",
+  "fsLayers": [
+    { "blobSum": "sha256:a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4" }
+  ],
+  "history": [ { "v1Compatibility": "{}" } ]
+}

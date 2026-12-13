@@ -332,6 +332,49 @@ nokd가 죽었다 다시 떠도 컨테이너의 출력 파이프와 종료 코�
   - 소켓 시험: Linux에서만 돕니다.
   - VM `runtime` 사례: `runtime-check`가 컨테이너 파이프를 보관소에 넣고 스스로 SIGKILL합니다. 다시 뜬 뒤 그 파이프와 종료 코드 7을 되찾는지, 잘못된 사용에도 nok-init이 fd를 남기지 않는지 확인합니다.
 
+### 이미지 해석과 콘텐츠 저장소 (WBS 2.4)
+
+`nok-image`는 레지스트리가 보내는 것을 읽고 검증해 저장합니다(#66). 레지스트리 접속은 2.5, 레이어 풀기는 2.6에서 합니다.
+
+- **이미지 참조:** Docker·containerd와 같게 정규화합니다.
+  - `nginx` → `docker.io/library/nginx:latest`
+  - 레지스트리가 없으면 `docker.io`입니다.
+  - 태그와 다이제스트가 모두 없으면 `latest`입니다.
+- **매니페스트:**
+  - OCI 매니페스트·인덱스와 Docker v2 schema2 매니페스트·리스트를 `parse_manifest` 하나로 읽습니다.
+  - schema1, foreign 레이어, 모르는 config·레이어 형식은 거부합니다.
+  - 모르는 필드는 무시합니다. 이미지는 제3자가 만들고 스펙이 확장을 허용하기 때문입니다. 런타임 설정의 `deny_unknown_fields`와 반대입니다.
+- **플랫폼:**
+  - linux와 이 노드의 아키텍처만 고릅니다.
+  - arm64는 variant가 없거나 v8, amd64는 variant 없음을 먼저 고르고 다음이 v1입니다.
+  - attestation 매니페스트와 아티팩트는 건너뜁니다.
+- **config:** 실행에 필요한 필드만 읽습니다(User, Env, Entrypoint, Cmd, WorkingDir, StopSignal, Labels, `rootfs.diff_ids`).
+- **한도(`nok_image::limits`):**
+
+  | 항목 | 한도 |
+  |---|---|
+  | 매니페스트 | 4 MiB |
+  | config | 8 MiB |
+  | 레이어 수 | 128 |
+  | 인덱스 항목 수 | 1,000 |
+  | JSON 중첩 | 64단 |
+  | 레이어 하나 | 10 GiB |
+  | 문자열 목록 | 4,096개, 항목 하나 64 KiB |
+
+- **다이제스트:** `sha256`·`sha512`만, 소문자 hex만 받습니다. 해시는 ring으로 계산합니다(rustls 때문에 이미 빌드에 있음).
+- **저장소 `/var/lib/nok/images`:**
+  - 배치: `layout`(버전 1), `blobs/<알고리즘>/<hex>`, `ingest/`, `refs/`
+  - 쓰기: `ingest/`에 쓰면서 다이제스트와 크기를 계산합니다. 알린 크기를 넘으면 바로 거부하고, 다 맞을 때만 fsync 뒤 rename합니다.
+  - 정리: 저장소를 열 때 `ingest/`를 비웁니다.
+  - 이름 기록: 이름 하나에 파일 하나(`refs/<참조의 sha256>`, JSON, 원자적 교체)입니다.
+  - 삭제: blob 삭제·GC·ImageFsInfo는 Phase 3에서 합니다. 지금은 `remove_ref`만 있습니다.
+- **퍼징 진입점(2.7):** `Reference::parse`, `Digest::parse`, `parse_manifest`, `parse_config`. 바이트를 받아 `Result`만 돌려줍니다.
+- **시험:**
+  - 단위·fixture 시험. fixture는 직접 만든 JSON입니다(`crates/nok-image/tests/fixtures`).
+  - 임시 디렉터리 저장소 시험
+  - 무작위 입력 3만 번
+  - 모두 Mac과 Linux에서 돌고, VM은 필요 없습니다.
+
 ### 커널 빌드 (WBS 1.1)
 
 ```sh
