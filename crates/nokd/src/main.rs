@@ -78,9 +78,9 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "nokd started");
     let boot = Arc::new(boot::Recorder::system(power::started_by_init()));
     boot.record(stage::NOKD_START, env!("CARGO_PKG_VERSION"));
-    // Kept open while nokd runs: nok-init closes its end when this one closes.
-    // Recovering containers from it comes with WBS 2.11.
-    let _vault = vault_hello(vault).await;
+    // The runtime keeps the vault open while nokd runs: nok-init closes its
+    // end when this one closes.
+    let _runtime = containers(vault_hello(vault).await).await;
 
     let given = pki::Paths {
         ca: args.ca.clone(),
@@ -177,6 +177,24 @@ async fn vault_hello(vault: VaultStart) -> Option<nok_runtime::vault::VaultClien
 async fn vault_hello(_vault: VaultStart) -> Option<()> {
     None
 }
+
+/// Becomes the containers' subreaper and, when started by nok-init, finds
+/// the containers an earlier nokd left (WBS 2.11).
+#[cfg(target_os = "linux")]
+async fn containers(vault: Option<nok_runtime::vault::VaultClient>) -> nok_runtime::Runtime {
+    if let Err(e) = nokd::supervision::become_subreaper() {
+        tracing::error!("supervision: cannot become a child subreaper: {e}");
+    }
+    let by_init = power::started_by_init();
+    if !by_init {
+        tracing::info!("supervision: not started by nok-init: no containers to recover");
+    }
+    nokd::supervision::start(vault, by_init).await
+}
+
+/// No containers outside Linux.
+#[cfg(not(target_os = "linux"))]
+async fn containers(_vault: Option<()>) {}
 
 /// The machine configuration and the certificates of the management API. Only
 /// nokd started by nok-init reads the configuration drive.

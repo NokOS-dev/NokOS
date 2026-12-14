@@ -9,6 +9,8 @@ pub mod pki;
 pub mod power;
 pub mod server;
 pub mod service;
+#[cfg(target_os = "linux")]
+pub mod supervision;
 #[cfg(test)]
 mod test_pki;
 #[cfg(test)]
