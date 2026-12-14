@@ -13,6 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+nok-image = { path = "../crates/nok-image" }
 
 # A workspace of its own, so cargo does not look for the root one.
 [workspace]
@@ -20,3 +21,10 @@ members = ["."]
 
 [profile.release]
 debug = 1
+
+[[bin]]
+name = "reference"
+path = "fuzz_targets/reference.rs"
+test = false
+doc = false
+bench = false
