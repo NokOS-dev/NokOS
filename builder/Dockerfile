@@ -58,7 +58,7 @@ RUN set -eu; \
     echo "$OVMF_VERSION" > /opt/ovmf/VERSION; \
     rm -rf /tmp/ovmf /tmp/ovmf.deb
 
-FROM rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581
+FROM rust:1.99.0-slim-trixie@sha256:2752b332db73fdbb7dc576f06c82ed1f312005784ef913d7e04a28f5f55dc581 AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive \
     CARGO_HOME=/usr/local/cargo \
@@ -87,3 +87,15 @@ COPY --from=e2fsprogs /opt/e2fsprogs /opt/e2fsprogs
 COPY --from=ovmf /opt/ovmf /opt/ovmf
 
 WORKDIR /src
+
+# Fuzzing only (WBS 2.7, #77): the builder plus the pinned nightly of
+# fuzz/rust-toolchain.toml and cargo-fuzz. `cargo xtask builder image --fuzz`
+# builds it; the builder image above has no nightly.
+FROM builder AS fuzz
+COPY fuzz/rust-toolchain.toml /tmp/toolchain/rust-toolchain.toml
+RUN cd /tmp/toolchain && rustup toolchain install \
+    && rustup show && rm -rf /tmp/toolchain
+
+ARG CARGO_FUZZ_VERSION=0.13.2
+RUN cargo install --locked cargo-fuzz@${CARGO_FUZZ_VERSION} \
+    && rm -rf ${CARGO_HOME}/registry
