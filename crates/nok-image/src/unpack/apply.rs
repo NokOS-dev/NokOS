@@ -14,6 +14,7 @@ use std::io::{self, Read};
 
 use rustix::fd::{AsFd, BorrowedFd};
 use rustix::fs::{self, AtFlags, FileType, Gid, Mode, OFlags, Uid, XattrFlags};
+use rustix::io::Errno;
 
 use super::archive::Archive;
 use super::fsops::{self, os};
@@ -110,8 +111,19 @@ pub fn apply<R: Read>(
         }
     }
     // Directory times last: writing into a directory changes its mtime.
+    // One replaced later by another kind of entry is skipped.
     for (path, mtime) in dirs.iter().rev() {
-        let fd = fsops::open_dir(root, path).at(path)?;
+        let fd = match fsops::open_dir(root, path) {
+            Ok(fd) => fd,
+            Err(e)
+                if [Errno::NOTDIR, Errno::NOENT, Errno::LOOP]
+                    .iter()
+                    .any(|n| e.raw_os_error() == Some(n.raw_os_error())) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e).at(path),
+        };
         fs::futimens(&fd, &fsops::times(*mtime)).at(path)?;
     }
     Ok(done)
