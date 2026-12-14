@@ -174,3 +174,6 @@ fn cgroup_path(path: &str) -> bool {
         && path.components().count() > 1
         && components.all(|c| matches!(c, Component::Normal(_)))
 }
+
+#[cfg(test)]
+mod tests;
