@@ -1,0 +1,146 @@
+# Fuzzing (WBS 2.7, #77) on the self-hosted runner nokos-ci. Run by hand; the
+# Phase 2 criterion is 24 hours without a crash, as four runs of 6 hours
+# (#52 decision 8). The corpus is kept on the host between runs.
+#
+# Security (docs/ci-runner-security.md): manual dispatch only, or a call from
+# kvm.yml. Do not add pull_request, pull_request_target, push or schedule
+# triggers here.
+name: Fuzz
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Wall time of the fuzzing (360 = one of the four 6-hour runs)"
+        type: number
+        default: 360
+      targets:
+        description: "Targets separated by spaces; empty = all, in the lanes of cargo xtask fuzz"
+        type: string
+        default: ""
+  # kvm.yml calls it for a short run (input fuzz_minutes): a dispatch only
+  # finds workflows that are on main, so this is how a branch tries it.
+  workflow_call:
+    inputs:
+      minutes:
+        type: number
+        default: 5
+      targets:
+        type: string
+        default: ""
+      # Only for callers: they already hold kvm-host.
+      called:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+# The same group as kvm.yml: fuzzing takes 7 of the 8 cores and up to 7 GB,
+# so it never runs next to a VM job. Called from kvm.yml, the caller already
+# holds kvm-host and taking it again would deadlock, so a call uses a group
+# of its own (the dispatch form has no `called` input).
+concurrency:
+  group: ${{ inputs.called && format('fuzz-called-{0}', github.run_id) || 'kvm-host' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  NOK_CACHE_DIR: /home/runner/.cache/nokos
+  # As in kvm.yml: gives the workspace back to the runner user if a container
+  # left files owned by another UID.
+  RESTORE_OWNERSHIP: |
+    ws="$GITHUB_WORKSPACE"
+    [ -d "$ws" ] || exit 0
+    if [ -n "$(find "$ws" ! -user "$(id -u)" -print -quit 2>/dev/null)" ]; then
+      echo "restoring ownership of $ws to $(id -un)"
+      docker run --rm -v "$ws:/w" \
+        busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec \
+        chown -R "$(id -u):$(id -g)" /w
+    else
+      echo "workspace ownership OK"
+    fi
+
+jobs:
+  fuzz:
+    name: fuzz (WBS 2.7)
+    if: github.repository == 'NokOS-dev/NokOS'
+    runs-on: [self-hosted, linux, x64, kvm]
+    # 7 hours of fuzzing at most, plus building and shrinking the corpus.
+    timeout-minutes: 540
+    env:
+      MINUTES: ${{ inputs.minutes }}
+      TARGETS: ${{ inputs.targets }}
+    steps:
+      - name: Check inputs
+        run: |
+          [[ "$MINUTES" =~ ^[0-9]+$ ]] && (( MINUTES >= 1 && MINUTES <= 420 )) \
+            || { echo "minutes must be 1 to 420, got '$MINUTES'"; exit 1; }
+          [[ "$TARGETS" =~ ^[a-z_\ ]*$ ]] \
+            || { echo "targets: lower case names and spaces only"; exit 1; }
+      - name: Restore workspace ownership (before checkout)
+        run: bash -c "$RESTORE_OWNERSHIP"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustup" toolchain install
+      - name: Build the fuzzing image
+        run: cargo xtask builder image --fuzz
+      - name: cargo-deny for fuzz/ (outside the workspace)
+        run: cargo xtask builder run --fuzz cargo deny --manifest-path fuzz/Cargo.toml check all
+      - name: Restore the corpus kept on the host
+        run: |
+          mkdir -p "$NOK_CACHE_DIR/fuzz/corpus" target/fuzz/corpus
+          cp -a "$NOK_CACHE_DIR/fuzz/corpus/." target/fuzz/corpus/
+          du -sh target/fuzz/corpus
+          find target/fuzz/corpus -type f | wc -l
+      - name: Fuzz
+        # $TARGETS is checked above; unquoted on purpose (one word per target).
+        run: cargo xtask builder run --fuzz cargo xtask fuzz run --seconds "$((MINUTES * 60))" $TARGETS
+      - name: Shrink the corpus
+        id: cmin
+        if: always()
+        run: cargo xtask builder run --fuzz cargo xtask fuzz cmin
+      - name: Keep the corpus on the host
+        if: always() && steps.cmin.outcome == 'success'
+        run: |
+          keep="$NOK_CACHE_DIR/fuzz/corpus"
+          rm -rf "$keep.new"
+          cp -a target/fuzz/corpus "$keep.new"
+          rm -rf "$keep"
+          mv "$keep.new" "$keep"
+          du -sh "$keep"
+      - name: Summary
+        if: always()
+        run: |
+          if [ -f target/fuzz/summary.md ]; then
+            cat target/fuzz/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload crashing inputs and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-results
+          path: |
+            fuzz/artifacts/
+            target/fuzz/logs/
+            target/fuzz/summary.md
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Upload the corpus
+        if: always() && steps.cmin.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-corpus
+          path: target/fuzz/corpus/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: Prune dangling images
+        if: always()
+        run: docker image prune -f
+      - name: Restore workspace ownership
+        if: always()
+        run: bash -c "$RESTORE_OWNERSHIP"

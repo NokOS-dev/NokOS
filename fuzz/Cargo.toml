@@ -1,0 +1,95 @@
+# Fuzz targets (WBS 2.7, #77). Outside the main workspace: libFuzzer needs a
+# nightly toolchain (fuzz/rust-toolchain.toml) and none of this ships in the
+# OS. Run it with `cargo xtask fuzz` (docs/development.md).
+[package]
+name = "nok-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+nok-common = { path = "../crates/nok-common" }
+nok-config = { path = "../crates/nok-config" }
+nok-image = { path = "../crates/nok-image" }
+nok-runtime = { path = "../crates/nok-runtime" }
+
+# Compressed layers for the starting corpus (examples/seeds.rs); the same
+# versions and features as the workspace.
+[dev-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+ruzstd = { version = "0.9", default-features = false, features = ["hash", "std"] }
+
+# A workspace of its own, so cargo does not look for the root one.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "reference"
+path = "fuzz_targets/reference.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "manifest"
+path = "fuzz_targets/manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "registry_auth"
+path = "fuzz_targets/registry_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "tar_header"
+path = "fuzz_targets/tar_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unpack"
+path = "fuzz_targets/unpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "init_proto"
+path = "fuzz_targets/init_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cgroup_stats"
+path = "fuzz_targets/cgroup_stats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "machine_config"
+path = "fuzz_targets/machine_config.rs"
+test = false
+doc = false
+bench = false

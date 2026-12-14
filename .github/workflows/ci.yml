@@ -51,6 +51,40 @@ jobs:
         with:
           command: check all
 
+  # The fuzz targets (WBS 2.7, #77) build and survive one minute from their
+  # starting corpus. Long runs are fuzz.yml on the server.
+  fuzz:
+    name: fuzz (1 minute)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - name: Nightly of fuzz/rust-toolchain.toml
+        working-directory: fuzz
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz@0.13.2
+      - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command: check all
+      - run: cargo xtask fuzz run --seconds 60
+      - name: Upload crashing inputs and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-results
+          path: |
+            fuzz/artifacts/
+            target/fuzz/logs/
+          if-no-files-found: ignore
+
   build:
     name: build (${{ matrix.arch }})
     runs-on: ubuntu-24.04

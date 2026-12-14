@@ -12,6 +12,10 @@ on:
         description: "Run the test cluster job (takes ~20 minutes)"
         type: boolean
         default: false
+      fuzz_minutes:
+        description: "Also fuzz for this many minutes with fuzz.yml (0 = no); for trying a branch"
+        type: number
+        default: 0
   push:
     branches: [main]
 
@@ -116,6 +120,19 @@ jobs:
       - name: Restore workspace ownership
         if: always()
         run: bash -c "$RESTORE_OWNERSHIP"
+
+  # fuzz.yml can only be dispatched from main; this tries a branch's copy.
+  fuzz:
+    name: fuzz (short)
+    needs: kernel
+    if: >-
+      github.repository == 'NokOS-dev/NokOS' &&
+      github.event_name == 'workflow_dispatch' && inputs.fuzz_minutes > 0
+    uses: ./.github/workflows/fuzz.yml
+    with:
+      # A dispatch from the CLI may hand the number over as text.
+      minutes: ${{ fromJSON(inputs.fuzz_minutes) }}
+      called: true
 
   cluster:
     name: test cluster (WBS 0.7)

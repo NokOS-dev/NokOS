@@ -8,6 +8,7 @@ mod cc;
 mod cluster;
 mod disk;
 mod e2fsprogs;
+mod fuzz;
 mod kernel;
 mod ovmf;
 mod proto;
@@ -35,6 +36,17 @@ use crate::vm::{Arch, DirectBoot};
 /// ([`rootfs::BINARIES`]) and nokctl.
 const IMAGE_BINARIES: &[&str] = &["nok-init", "nok-state", "nokd", "nokctl"];
 const BUILDER_IMAGE: &str = "nokos-builder:dev";
+/// The builder with the fuzzing toolchain (WBS 2.7).
+const FUZZ_IMAGE: &str = "nokos-builder:fuzz";
+
+/// Dockerfile stage and image tag.
+fn builder_image(fuzz: bool) -> (&'static str, &'static str) {
+    if fuzz {
+        ("fuzz", FUZZ_IMAGE)
+    } else {
+        ("builder", BUILDER_IMAGE)
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "cargo xtask", about = "NokOS build automation")]
@@ -138,6 +150,12 @@ enum Cmd {
         #[command(subcommand)]
         action: cluster::ClusterCmd,
     },
+    /// Fuzz the parsers of outside input (run it in the fuzzing image:
+    /// `cargo xtask builder run --fuzz cargo xtask fuzz ...`).
+    Fuzz {
+        #[command(subcommand)]
+        action: fuzz::FuzzCmd,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -173,9 +191,17 @@ enum TestCmd {
 #[derive(Debug, Subcommand)]
 enum BuilderAction {
     /// Build the builder image from builder/Dockerfile.
-    Image,
+    Image {
+        /// Build the fuzzing image instead: the builder plus the nightly of
+        /// fuzz/rust-toolchain.toml and cargo-fuzz.
+        #[arg(long)]
+        fuzz: bool,
+    },
     /// Run a command inside the builder with the repository mounted at /src.
     Run {
+        /// Run it in the fuzzing image.
+        #[arg(long)]
+        fuzz: bool,
         #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
     },
@@ -261,19 +287,21 @@ fn main() -> Result<()> {
             keep_vars,
         }),
         Cmd::Builder {
-            action: BuilderAction::Image,
+            action: BuilderAction::Image { fuzz },
         } => {
             let root = workspace_root();
+            let (stage, image) = builder_image(fuzz);
             let mut cmd = Command::new("docker");
-            cmd.args(["build", "-t", BUILDER_IMAGE, "-f"])
+            cmd.args(["build", "--target", stage, "-t", image, "-f"])
                 .arg(root.join("builder/Dockerfile"))
                 .arg(&root);
             run(cmd)
         }
         Cmd::Builder {
-            action: BuilderAction::Run { cmd: args },
-        } => builder_run(args),
+            action: BuilderAction::Run { fuzz, cmd: args },
+        } => builder_run(builder_image(fuzz).1, args),
         Cmd::Cluster { action } => cluster::run(action),
+        Cmd::Fuzz { action } => fuzz::run_cmd(action),
     }
 }
 
@@ -289,7 +317,7 @@ struct BuilderUser {
 /// Runs `args` in the builder as the invoking host user, so files written to
 /// the bind-mounted workspace stay owned by that user (a root-owned
 /// `target/builder/` breaks the next CI job's checkout).
-fn builder_run(args: Vec<String>) -> Result<()> {
+fn builder_run(image: &str, args: Vec<String>) -> Result<()> {
     let root = workspace_root();
     let id = |flag: &str| -> Result<u32> {
         let mut cmd = Command::new("id");
@@ -313,6 +341,7 @@ fn builder_run(args: Vec<String>) -> Result<()> {
         &root,
         &user,
         std::io::stdin().is_terminal(),
+        image,
         &args,
     ))
 }
@@ -321,6 +350,7 @@ fn builder_run_command(
     root: &std::path::Path,
     user: &BuilderUser,
     tty: bool,
+    image: &str,
     args: &[String],
 ) -> Command {
     let mut cmd = Command::new("docker");
@@ -345,7 +375,7 @@ fn builder_run_command(
         .args(["-e", "CARGO_HOME=/src/target/builder/cargo-home"])
         .args(["-e", "CARGO_TARGET_DIR=/src/target/builder"])
         .args(["-e", "NOK_CACHE_DIR=/src/target/builder/cache"])
-        .args(["-w", "/src", BUILDER_IMAGE])
+        .args(["-w", "/src", image])
         .args(args);
     cmd
 }
@@ -392,6 +422,7 @@ mod tests {
             std::path::Path::new("/w"),
             &user,
             false,
+            BUILDER_IMAGE,
             &["cargo".into(), "test".into()],
         ));
         assert!(line.contains("--user 1001:1002"), "{line}");
@@ -416,10 +447,18 @@ mod tests {
             std::path::Path::new("/w"),
             &user,
             true,
+            FUZZ_IMAGE,
             &[],
         ));
         assert!(line.contains("--user 501:20 "), "{line}");
         assert!(!line.contains("/dev/kvm"), "{line}");
         assert!(line.contains("-it"), "{line}");
+        assert!(line.ends_with("nokos-builder:fuzz"), "{line}");
+    }
+
+    #[test]
+    fn plain_and_fuzz_images_are_separate_stages() {
+        assert_eq!(builder_image(false), ("builder", BUILDER_IMAGE));
+        assert_eq!(builder_image(true), ("fuzz", FUZZ_IMAGE));
     }
 }

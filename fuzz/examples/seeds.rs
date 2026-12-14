@@ -1,0 +1,288 @@
+//! Writes the starting corpus of every fuzz target to `<dir>/<target>/`:
+//! test fixtures and small valid inputs, so fuzzing starts deep in the
+//! parsers. `cargo xtask fuzz` runs it before fuzzing.
+
+use std::io::Write;
+use std::path::Path;
+use std::{env, fs, io};
+
+use flate2::write::GzEncoder;
+use nok_common::init_proto::{
+    Ended, ErrorCode, ExitRecord, ProcessId, Reply, Request, VERSION, encode_reply, encode_request,
+};
+use ruzstd::encoding::CompressionLevel;
+
+const SHA256: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+fn reference() -> Vec<Vec<u8>> {
+    let mut seeds: Vec<String> = [
+        "nginx",
+        "nginx:1.27",
+        "library/nginx",
+        "bitnami/redis:7",
+        "index.docker.io/nginx",
+        "ghcr.io/org/app:v1",
+        "localhost:5000/a/b:t",
+        "registry.k8s.io/pause:3.10",
+        "my-org/my_app__x.y",
+        SHA256,
+    ]
+    .map(String::from)
+    .to_vec();
+    seeds.push(format!("nginx@{SHA256}"));
+    seeds.push(format!("ghcr.io/a/b:v1@{SHA256}"));
+    seeds.into_iter().map(String::into_bytes).collect()
+}
+
+/// The manifest fixtures of nok-image's tests.
+const MANIFESTS: &[&[u8]] = &[
+    include_bytes!("../../crates/nok-image/tests/fixtures/oci-manifest.json"),
+    include_bytes!("../../crates/nok-image/tests/fixtures/oci-index.json"),
+    include_bytes!("../../crates/nok-image/tests/fixtures/docker-manifest.json"),
+    include_bytes!("../../crates/nok-image/tests/fixtures/docker-list.json"),
+    include_bytes!("../../crates/nok-image/tests/fixtures/schema1.json"),
+];
+
+/// Every fixture with every claimed media type (the first byte, see
+/// `fuzz_targets/manifest.rs`).
+fn manifest() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    for fixture in MANIFESTS {
+        for pick in 0..5u8 {
+            seeds.push([&[pick], *fixture].concat());
+        }
+    }
+    seeds
+}
+
+fn config() -> Vec<Vec<u8>> {
+    let docker = include_bytes!("../../crates/nok-image/tests/fixtures/docker-config.json");
+    let oci = format!(
+        r#"{{"architecture":"amd64","os":"linux","config":{{"User":"1000:1000","Env":["PATH=/bin"],"Entrypoint":["/bin/sh"],"Cmd":null,"WorkingDir":"/","StopSignal":"SIGTERM","Labels":{{"a":"b"}}}},"rootfs":{{"type":"layers","diff_ids":["{SHA256}"]}}}}"#
+    );
+    vec![docker.to_vec(), oci.into_bytes()]
+}
+
+/// First byte: 0 challenge, 1 token response, 2 `Retry-After`.
+fn registry_auth() -> Vec<Vec<u8>> {
+    let seeds: [(u8, &str); 8] = [
+        (
+            0,
+            r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/nginx:pull""#,
+        ),
+        (
+            0,
+            r#"bearer  Realm = "https://r/t" , SCOPE=repository:a:pull,error="insufficient_scope""#,
+        ),
+        (0, r#"Bearer realm="https://r/t?a=\"b\"""#),
+        (0, r#"Basic realm="registry""#),
+        (
+            1,
+            r#"{"token": "abc", "expires_in": 300, "issued_at": "x"}"#,
+        ),
+        (1, r#"{"token": "", "access_token": "g", "expires_in": 5}"#),
+        (2, "30"),
+        (2, " 120 "),
+    ];
+    seeds
+        .iter()
+        .map(|(pick, text)| [&[*pick], text.as_bytes()].concat())
+        .collect()
+}
+
+/// One ustar header block and the data padded to blocks.
+fn tar_entry(name: &[u8], flag: u8, link: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut block = [0u8; 512];
+    block[..name.len()].copy_from_slice(name);
+    let mode: &[u8] = if flag == b'5' {
+        b"0000755\0"
+    } else {
+        b"0000644\0"
+    };
+    block[100..108].copy_from_slice(mode);
+    block[108..116].copy_from_slice(b"0000000\0");
+    block[116..124].copy_from_slice(b"0000000\0");
+    block[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    block[136..148].copy_from_slice(b"14707606400\0");
+    block[148..156].copy_from_slice(b"        ");
+    block[156] = flag;
+    block[157..157 + link.len()].copy_from_slice(link);
+    block[257..263].copy_from_slice(b"ustar\0");
+    block[263..265].copy_from_slice(b"00");
+    let sum: u32 = block.iter().map(|&b| u32::from(b)).sum();
+    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut out = block.to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(512) * 512, 0);
+    out
+}
+
+/// A pax extended header carrying `records`.
+fn pax(records: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for (key, value) in records {
+        // The length counts itself; fine for records under 100 bytes.
+        let len = key.len() + value.len() + 3;
+        let len = len + len.to_string().len();
+        data.extend_from_slice(format!("{len} {key}=").as_bytes());
+        data.extend_from_slice(value);
+        data.push(b'\n');
+    }
+    tar_entry(b"PaxHeaders/x", b'x', b"", &data)
+}
+
+/// Small layers with every kind of entry the unpacker handles.
+fn tars() -> Vec<Vec<u8>> {
+    let end = [0u8; 1024];
+    let every_kind = [
+        tar_entry(b"a/", b'5', b"", b""),
+        tar_entry(b"a/f", b'0', b"", b"hello\n"),
+        tar_entry(b"a/l", b'2', b"f", b""),
+        tar_entry(b"a/h", b'1', b"a/f", b""),
+        tar_entry(b"p", b'6', b"", b""),
+        tar_entry(b"dev/null", b'3', b"", b""),
+        tar_entry(b"a/.wh.gone", b'0', b"", b""),
+        tar_entry(b"b/.wh..wh..opq", b'0', b"", b""),
+        end.to_vec(),
+    ]
+    .concat();
+    let extended = [
+        pax(&[("path", b"long/name/x"), ("SCHILY.xattr.user.k", b"v")]),
+        tar_entry(b"short", b'0', b"", b"x"),
+        tar_entry(b"././@LongLink", b'L', b"", b"gnu/long/name\0"),
+        tar_entry(b"short2", b'0', b"", b""),
+        end.to_vec(),
+    ]
+    .concat();
+    let hostile = [
+        tar_entry(b"../up", b'0', b"", b""),
+        tar_entry(b"/abs", b'0', b"", b""),
+        tar_entry(b"s", b'2', b"/etc", b""),
+        tar_entry(b"s/x", b'0', b"", b"through the link"),
+        end.to_vec(),
+    ]
+    .concat();
+    vec![every_kind, extended, hostile]
+}
+
+/// The layers plain, gzip and zstd (the first byte, see
+/// `fuzz_targets/unpack.rs`).
+fn unpack() -> io::Result<Vec<Vec<u8>>> {
+    let mut seeds = Vec::new();
+    for tar in tars() {
+        let mut gzip = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&tar)?;
+        let gzip = gzip.finish()?;
+        let zstd = ruzstd::encoding::compress_to_vec(&tar[..], CompressionLevel::Fastest);
+        seeds.push([&[0], &tar[..]].concat());
+        seeds.push([&[1], &gzip[..]].concat());
+        seeds.push([&[2], &zstd[..]].concat());
+    }
+    Ok(seeds)
+}
+
+/// One message of every kind, both ways.
+fn init_proto() -> Vec<Vec<u8>> {
+    let process = |pid| ProcessId {
+        pid,
+        start_time: u64::from(pid) << 33,
+    };
+    let record = |pid, ended| ExitRecord {
+        process: process(pid),
+        ended,
+        reaped_ns: 1 << 40,
+    };
+    let requests = [
+        Request::Hello { version: VERSION },
+        Request::Put {
+            key: b"pod/a".to_vec(),
+        },
+        Request::Remove {
+            key: b"pod/a".to_vec(),
+        },
+        Request::List,
+        Request::Exits,
+        Request::AckExits((1..4).map(process).collect()),
+    ];
+    let replies = [
+        Reply::HelloOk {
+            version: VERSION,
+            keys: 4096,
+            exits: 7,
+            dropped: 3,
+        },
+        Reply::Ok,
+        Reply::Err(ErrorCode::Full),
+        Reply::Err(ErrorCode::Other(999)),
+        Reply::Entry { key: b"k".to_vec() },
+        Reply::ExitBatch(vec![record(1, Ended::Code(7)), record(2, Ended::Signal(9))]),
+        Reply::End,
+    ];
+    let mut seeds: Vec<_> = requests
+        .iter()
+        .enumerate()
+        .map(|(i, r)| encode_request(i as u32, r))
+        .collect();
+    seeds.extend(
+        replies
+            .iter()
+            .enumerate()
+            .map(|(i, r)| encode_reply(u32::MAX - i as u32, r)),
+    );
+    seeds
+}
+
+/// Shapes of real cgroup v2 files.
+fn cgroup_stats() -> Vec<Vec<u8>> {
+    [
+        "123456789\n",
+        "max\n",
+        "anon 1048576\nfile 2097152\nkernel 65536\nsock 0\nshmem 0\n",
+        "low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n",
+        "usage_usec 1000\nuser_usec 600\nsystem_usec 400\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n",
+        "some avg10=0.00 avg60=1.50 avg300=100.00 total=12345\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    ]
+    .map(|s| s.as_bytes().to_vec())
+    .to_vec()
+}
+
+/// `config.yaml` as in the tests and the guide.
+fn machine_config() -> Vec<Vec<u8>> {
+    [
+        "version: 1\n",
+        "version: 1\nhostname: node-1\nnetwork:\n  interface: eth0\n  ipv4: dhcp\ntime:\n  servers: [time.example.com]\n",
+        "version: 1\nhostname: node-1.example\nnetwork:\n  interface: eth0\n  ipv4:\n    address: 10.0.2.88/24\n    gateway: 10.0.2.2\n    dns: [10.0.2.3]\ntime:\n  servers: [10.0.2.2:12345, time.example.com]\n",
+        "version: 1\nnetwork:\n  ipv4: { address: 10.0.0.5/24, gateway: 10.0.0.1, dns: [10.0.0.2] }\n",
+        "a: &x [1, 2]\nb: *x\nversion: 1\n",
+    ]
+    .map(|s| s.as_bytes().to_vec())
+    .to_vec()
+}
+
+fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
+    let dir = dir.join(target);
+    fs::create_dir_all(&dir)?;
+    for (i, seed) in seeds.iter().enumerate() {
+        fs::write(dir.join(format!("seed-{i:03}")), seed)?;
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let Some(dir) = env::args_os().nth(1) else {
+        eprintln!("usage: seeds <dir>");
+        std::process::exit(2);
+    };
+    let dir = Path::new(&dir);
+    write(dir, "reference", reference())?;
+    write(dir, "manifest", manifest())?;
+    write(dir, "config", config())?;
+    write(dir, "registry_auth", registry_auth())?;
+    write(dir, "tar_header", tars())?;
+    write(dir, "unpack", unpack()?)?;
+    write(dir, "init_proto", init_proto())?;
+    write(dir, "cgroup_stats", cgroup_stats())?;
+    write(dir, "machine_config", machine_config())?;
+    Ok(())
+}

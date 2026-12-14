@@ -1,0 +1,7 @@
+# Fuzzing only (#52 decision 8, #77): libFuzzer and the sanitizers need
+# nightly. The OS itself builds with the stable toolchain in the root
+# rust-toolchain.toml. Bump the date on purpose; the builder image installs it.
+[toolchain]
+channel = "nightly-2026-12-01"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

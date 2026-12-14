@@ -84,7 +84,8 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 | `cargo xtask ovmf` | 동작 (WBS 1.9): 빌더 이미지의 고정 OVMF를 `target/ovmf`로 복사(시험 전용). 빌더 안에서 실행 | - |
 | `cargo xtask e2fsprogs` | 동작 (WBS 1.8): 빌더 이미지의 mke2fs, e2fsck, resize2fs를 `target/e2fsprogs`로 복사. 빌더 안에서 실행 | - |
 | `cargo xtask proto` | 동작: 관리 API의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
-| `cargo xtask builder image / run` | 동작 | - |
+| `cargo xtask builder image / run` | 동작. `--fuzz`는 퍼징 이미지 | - |
+| `cargo xtask fuzz build / run / cmin` | 동작 (WBS 2.7): 퍼징 이미지 안에서 실행 | - |
 | `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7) | **필수** |
 | `uki`, `bench` | Phase 4, 5 | |
 
@@ -356,7 +357,7 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
 
 - **OOM:** 항상 `memory.oom.group = 1`(`unified`로 끌 수 있음)이라 OOM이면 컨테이너 전체가 죽습니다. `wait`가 SIGKILL 종료를 보면 `memory.events`의 `oom_kill`을 읽어 `Container::oom_killed()`를 정합니다. cgroup을 지우기 전에 읽어야 합니다.
 - **API:** `Runtime::update`(실행 중 제한 바꾸기, Phase 3 `UpdateContainerResources`), `Runtime::stats`(`memory.*`, `cpu.stat`, `pids.*`, PSI).
-- **해석기:** `cgroup::parse`의 세 함수(값 하나, "키 값" 줄, PSI)는 바이트를 받아 `Result`만 돌려줍니다. 입력 64KiB, 512줄 한도. 퍼징 대상입니다(2.7). 그 전에는 `tests/noise.rs`가 무작위 입력을 넣습니다.
+- **해석기:** `cgroup::parse`의 세 함수(값 하나, "키 값" 줄, PSI)는 바이트를 받아 `Result`만 돌려줍니다. 입력 64KiB, 512줄 한도. 퍼징 대상 `cgroup_stats`입니다(2.7). 일반 시험에서는 `tests/noise.rs`가 무작위 입력을 넣습니다.
 - **뒤로 미룬 것:** `io.*`(2.2의 BLK_DEV_THROTTLING 뒤), hugetlb, devices, 남은 cgroup 정리(2.11, 목록 함수 `cgroup::children`만 있음), OOM 실시간 알림(2.11).
 - **시험:** 파일을 읽고 쓰는 부분도 일반 파일 연산이라, 단위 시험이 cgroup처럼 만든 임시 디렉터리에서 돕니다. VM `runtime` 사례는 제한 파일, `update`, 통계, 메모리 32MiB 초과 시 OOM 종료, CPU 20%에서 사용량 약 0.2초와 throttle, `pids.max` 8에서 fork `EAGAIN`을 확인합니다.
 
@@ -567,6 +568,39 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
 
   - 노트북(Mac)에서는 Linux 시험을 빌더 컨테이너로 돌립니다: `cargo xtask builder run cargo test -p nok-image`
 
+### 퍼징 (WBS 2.7)
+
+외부 입력을 읽는 해석기를 cargo-fuzz(libFuzzer)로 퍼징합니다(#77).
+
+- **위치:** `fuzz/`는 워크스페이스 밖의 별도 크레이트입니다(자기 `Cargo.lock`). OS 바이너리에는 들어가지 않습니다.
+- **툴체인:** `fuzz/rust-toolchain.toml`의 날짜 고정 nightly입니다. 루트 툴체인(stable)은 그대로입니다. 노트북에 nightly를 설치하지 않고 퍼징 이미지(`nokos-builder:fuzz`)에서 돌립니다.
+
+| 대상 | 진입 함수 | 확인하는 것(충돌 말고도) |
+|---|---|---|
+| `reference` | `Reference::parse`, `Digest::parse` | 다시 찍은 값이 같은 값으로 읽힘 |
+| `manifest` | `parse_manifest` (첫 바이트로 미디어 형식) | 레이어·인덱스·크기 한도 |
+| `config` | `parse_config` | 레이어 수, 목록 항목 수·길이 한도 |
+| `registry_auth` | `parse_challenge`, `parse_token`, `parse_retry_after` | realm 있음, 토큰 수명·대기 시간 범위 |
+| `tar_header` | `Archive`(헤더, pax, GNU 긴 이름), `path::classify` | 경로가 레이어 안, 길이 한도 |
+| `unpack` | `decode` + `apply` (첫 바이트로 압축), 입력마다 새 임시 디렉터리 | 레이어 디렉터리 밖에 아무것도 생기지 않음. 리눅스 전용 |
+| `init_proto` | `decode_request`, `decode_reply` | 다시 인코딩해도 크기 한도 안, 같은 메시지 |
+| `cgroup_stats` | `cgroup::parse::{value, keyed, pressure}` | 입력·줄 수 한도 |
+| `machine_config` | `nok_config::schema::parse` | 호스트 이름 규칙, 시간 서버 3개 이하 |
+
+```sh
+cargo xtask builder image --fuzz                                        # 퍼징 이미지
+cargo xtask builder run --fuzz cargo xtask fuzz run --seconds 60        # 전체, 1분
+cargo xtask builder run --fuzz cargo xtask fuzz run --seconds 30 unpack # 대상 하나
+cargo xtask builder run --fuzz cargo xtask fuzz cmin                    # 말뭉치 줄이기
+```
+
+- **동시 실행:** `run`은 대상을 7칸으로 나눠 동시에 돌립니다. 이미지 파서 6개(`reference`~`unpack`)는 칸 하나씩, 나머지 셋은 한 칸에서 시간을 나눕니다. 프로세스마다 메모리 1 GiB, 입력 하나 30초, 입력 길이는 `unpack` 1 MiB, 나머지 64 KiB까지입니다.
+- **초기 말뭉치:** `fuzz/examples/seeds.rs`가 시험 fixture와 작은 예(tar는 세 가지 압축)를 `target/fuzz/seeds/`에 만듭니다.
+- **결과:** `target/fuzz/corpus/`(쌓인 말뭉치), `target/fuzz/logs/`, `target/fuzz/summary.md`. 충돌한 입력은 `fuzz/artifacts/<대상>/`에 남습니다.
+- **재현:** `cargo xtask builder run --fuzz bash`로 들어가 `cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz <대상> fuzz/artifacts/<대상>/crash-…` (날짜는 `fuzz/rust-toolchain.toml`의 것)
+- **서버:** `fuzz.yml`(6장). 완료 기준 "이미지 파서 퍼징 24시간 무충돌"은 main에서 6시간 × 4회로 채우고 2.14에서 판정합니다(#52 결정 8).
+- **대상 추가:** `fuzz/fuzz_targets/`에 파일, `fuzz/Cargo.toml`에 `[[bin]]`, `xtask/src/fuzz.rs`의 `LANES`에 이름, `seeds.rs`에 초기 입력. xtask 시험이 `LANES`와 `[[bin]]`이 맞는지 확인합니다.
+
 ### 커널 빌드 (WBS 1.1)
 
 ```sh
@@ -596,8 +630,9 @@ KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 c
 
 | 워크플로 | 러너 | 실행 시점 | 내용 |
 |---|---|---|---|
-| `ci.yml` | GitHub 기본 (`ubuntu-24.04`) | 모든 PR, `main` 푸시 | fmt, clippy, nextest, cargo-deny, musl 빌드 |
-| `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, NokOS 커널 빌드와 부팅 테스트. 테스트 클러스터는 수동 실행에서 선택할 때만 |
+| `ci.yml` | GitHub 기본 (`ubuntu-24.04`) | 모든 PR, `main` 푸시 | fmt, clippy, nextest, cargo-deny, musl 빌드, 퍼징 1분(`fuzz/`의 fmt·clippy·deny 포함) |
+| `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, NokOS 커널 빌드와 부팅 테스트. 테스트 클러스터와 짧은 퍼징(`fuzz_minutes`)은 수동 실행에서 선택할 때만 |
+| `fuzz.yml` | 자체 호스팅 `nokos-ci` | 수동 실행(기본 360분), `kvm.yml`에서 호출 | 퍼징(WBS 2.7). 말뭉치는 서버 `$NOK_CACHE_DIR/fuzz/corpus`에 이어 쌓음. 충돌 입력·로그는 artifact `fuzz-results`. `kvm.yml`과 같은 동시 실행 그룹 |
 | `boot-loop.yml` | 자체 호스팅 `nokos-ci` | 수동 실행만 | 디스크 이미지 부팅 반복 시험(WBS 1.13). `kvm.yml`과 같은 동시 실행 그룹이라 함께 돌지 않음 |
 
 클러스터 테스트(약 10분)는 수동으로만 돌립니다. 지금은 Ubuntu 노드만 쓰므로 NokOS를 시험하지 않기 때문입니다. `tests/cluster/`나 `xtask/src/cluster.rs`를 고치면 직접 돌려 확인합니다. Phase 3에서 NokOS 워커를 추가할 때 자동 실행을 다시 정합니다.
@@ -607,6 +642,8 @@ KVM 작업은 서버에 접속하지 않고 워크플로로 실행합니다.
 ```sh
 gh workflow run kvm.yml --ref <브랜치>                  # 클러스터 제외
 gh workflow run kvm.yml --ref <브랜치> -f cluster=true  # 클러스터 포함
+gh workflow run kvm.yml --ref <브랜치> -f fuzz_minutes=5  # 브랜치의 fuzz.yml을 5분
+gh workflow run fuzz.yml                                # main에서 6시간 (24시간 = 4회)
 gh run watch
 ```
 
@@ -617,7 +654,8 @@ gh run watch
 ```text
 crates/         # nok-init, nokd, nokctl과 라이브러리 크레이트
 xtask/          # 빌드·이미지·VM·클러스터 자동화
-builder/        # 빌더 컨테이너 정의
+builder/        # 빌더 컨테이너 정의 (퍼징 이미지 단계 포함)
+fuzz/           # 퍼징 대상 (워크스페이스 밖, nightly)
 tests/cluster/  # 테스트 클러스터 템플릿 (cloud-init, kubeadm, 스모크 테스트)
 scripts/        # 서버 준비 스크립트 (사람이 직접 실행)
 docs/           # 계획서, ADR, 가이드
