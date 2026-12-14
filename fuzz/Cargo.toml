@@ -14,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4.13"
 nok-common = { path = "../crates/nok-common" }
+nok-config = { path = "../crates/nok-config" }
 nok-image = { path = "../crates/nok-image" }
 nok-runtime = { path = "../crates/nok-runtime" }
 
@@ -82,6 +83,13 @@ bench = false
 [[bin]]
 name = "cgroup_stats"
 path = "fuzz_targets/cgroup_stats.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "machine_config"
+path = "fuzz_targets/machine_config.rs"
 test = false
 doc = false
 bench = false

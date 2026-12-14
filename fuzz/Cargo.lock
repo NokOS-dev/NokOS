@@ -539,6 +539,7 @@ dependencies = [
  "flate2",
  "libfuzzer-sys",
  "nok-common",
+ "nok-config",
  "nok-image",
  "nok-runtime",
  "ruzstd",
