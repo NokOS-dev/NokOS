@@ -28,16 +28,20 @@ on:
       targets:
         type: string
         default: ""
+      # Only for callers: they already hold kvm-host.
+      called:
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 # The same group as kvm.yml: fuzzing takes 7 of the 8 cores and up to 7 GB,
 # so it never runs next to a VM job. Called from kvm.yml, the caller already
-# holds kvm-host (github.workflow is then the caller's name); taking the
-# group again would deadlock.
+# holds kvm-host and taking it again would deadlock, so a call uses a group
+# of its own (the dispatch form has no `called` input).
 concurrency:
-  group: ${{ github.workflow == 'Fuzz' && 'kvm-host' || format('fuzz-called-{0}', github.run_id) }}
+  group: ${{ inputs.called && format('fuzz-called-{0}', github.run_id) || 'kvm-host' }}
   cancel-in-progress: false
 
 env:
