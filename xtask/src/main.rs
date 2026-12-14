@@ -8,6 +8,7 @@ mod cc;
 mod cluster;
 mod disk;
 mod e2fsprogs;
+mod fuzz;
 mod kernel;
 mod ovmf;
 mod proto;
@@ -148,6 +149,12 @@ enum Cmd {
     Cluster {
         #[command(subcommand)]
         action: cluster::ClusterCmd,
+    },
+    /// Fuzz the parsers of outside input (run it in the fuzzing image:
+    /// `cargo xtask builder run --fuzz cargo xtask fuzz ...`).
+    Fuzz {
+        #[command(subcommand)]
+        action: fuzz::FuzzCmd,
     },
 }
 
@@ -294,6 +301,7 @@ fn main() -> Result<()> {
             action: BuilderAction::Run { fuzz, cmd: args },
         } => builder_run(builder_image(fuzz).1, args),
         Cmd::Cluster { action } => cluster::run(action),
+        Cmd::Fuzz { action } => fuzz::run_cmd(action),
     }
 }
 
