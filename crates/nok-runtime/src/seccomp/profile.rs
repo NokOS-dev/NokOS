@@ -179,3 +179,100 @@ pub fn runtime_default(caps: &Capabilities, arch: Arch) -> Seccomp {
         syscalls,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowed(profile: &Seccomp, name: &str) -> bool {
+        profile
+            .syscalls
+            .iter()
+            .any(|s| s.action == SeccompAction::Allow && s.names.iter().any(|n| n == name))
+    }
+
+    #[test]
+    fn the_default_denies_with_eperm_and_clone3_with_enosys() {
+        let p = runtime_default(&Capabilities::default_set(), Arch::X86_64);
+        assert_eq!(p.default_action, SeccompAction::Errno);
+        assert_eq!(p.default_errno_ret, None, "EPERM");
+        let clone3 = p.syscalls.last().unwrap();
+        assert_eq!(clone3.names, ["clone3"]);
+        assert_eq!(clone3.errno_ret, Some(ENOSYS));
+        for blocked in [
+            "mount", "unshare", "setns", "keyctl", "bpf", "reboot", "clone3",
+        ] {
+            assert!(!allowed(&p, blocked), "{blocked}");
+        }
+        for open in [
+            "read",
+            "execve",
+            "futex_wait",
+            "arch_prctl",
+            "chroot",
+            "ptrace",
+        ] {
+            assert!(allowed(&p, open), "{open}");
+        }
+    }
+
+    #[test]
+    fn capabilities_open_more_calls() {
+        let mut caps = Capabilities::default_set();
+        caps.bounding.push("CAP_SYS_ADMIN".to_owned());
+        let p = runtime_default(&caps, Arch::Aarch64);
+        assert!(allowed(&p, "mount") && allowed(&p, "unshare") && allowed(&p, "clone3"));
+        assert!(p.syscalls.iter().all(|s| s.action == SeccompAction::Allow));
+        assert!(!allowed(&p, "arch_prctl"), "x86 only");
+        assert!(allowed(&p, "set_tls"));
+        assert_eq!(p.architectures, ["SCMP_ARCH_ARM", "SCMP_ARCH_AARCH64"]);
+
+        let none = runtime_default(&Capabilities::default(), Arch::X86_64);
+        assert!(
+            !allowed(&none, "chroot"),
+            "CAP_SYS_CHROOT is not in the set"
+        );
+    }
+
+    #[test]
+    fn names_missing_on_an_architecture_are_the_32_bit_ones() {
+        let p = runtime_default(&Capabilities::default_set(), Arch::X86_64);
+        let base = &p.syscalls[0].names;
+        assert_eq!(base.len(), 363);
+        for (arch, missing) in [(Arch::X86_64, 60), (Arch::Aarch64, 100)] {
+            let gone: Vec<_> = base.iter().filter(|n| arch.syscall(n).is_none()).collect();
+            assert_eq!(gone.len(), missing, "{arch:?}: {gone:?}");
+        }
+    }
+
+    #[test]
+    fn the_profile_is_a_valid_configuration() {
+        use crate::config::{Config, Linux, OCI_VERSION, Process, Root, User};
+        let caps = Capabilities::default_set();
+        let config = Config {
+            oci_version: OCI_VERSION.to_owned(),
+            process: Process {
+                args: vec!["/bin/sh".to_owned()],
+                env: Vec::new(),
+                cwd: "/".to_owned(),
+                user: User::default(),
+                capabilities: Some(caps.clone()),
+                no_new_privileges: true,
+            },
+            root: Root {
+                path: "/run/rootfs".to_owned(),
+                readonly: true,
+            },
+            hostname: None,
+            mounts: Vec::new(),
+            linux: Linux {
+                namespaces: vec![crate::config::Namespace {
+                    typ: crate::config::NamespaceType::Mount,
+                }],
+                seccomp: Some(runtime_default(&caps, Arch::X86_64)),
+                ..Linux::default()
+            },
+        };
+        assert_eq!(config.validate(), Ok(()));
+    }
+}
