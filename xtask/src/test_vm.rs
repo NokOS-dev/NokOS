@@ -380,6 +380,41 @@ const CASES: &[Case] = &[
         rdinit: Some("/tmpfs-root"),
         absent: &["unpack-check: FAILED"],
     },
+    // Supervision across a nokd restart (WBS 2.11): `recover-check` leaves
+    // containers and state files and kills itself; the real nokd started in
+    // its place finds them again.
+    Case {
+        name: "recover",
+        var: IN_MEMORY,
+        service: &[],
+        messages: &[
+            "recover-check: before kill ok",
+            "nokd was killed by signal 9, restarting in 200 ms",
+            "nokd started",
+            "container alive: got back ctr/alive/stdout (1 descriptors)",
+            "container alive: adopted (running), pid ",
+            // Ended while no nokd ran: the code comes from nok-init.
+            "container ends: ended while nokd was down, exit code 7",
+            "container waiting: adopted (created), pid ",
+            // No state file: nokd died between creating it and writing one.
+            "supervision: removed cgroup /nok/stray (no state file)",
+            "supervision: removed dir /run/nok/containers/stray (no state file)",
+            "supervision: 3 containers found, 2 adopted, 1 ended while nokd was down",
+            // Not a child of this nokd: seen through the pidfd, code from
+            // the vault.
+            "container alive: ended, exit code 9",
+        ],
+        end: None,
+        outside: None,
+        state: None,
+        image: None,
+        rdinit: Some("/tmpfs-root"),
+        absent: &[
+            "recover-check: FAILED",
+            "supervision: recovery failed",
+            "unknown exit",
+        ],
+    },
     Case {
         name: "state-new",
         var: &[
@@ -666,6 +701,8 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         "nok-runtime",
         "--example",
         "vm-check",
+        "--example",
+        "recover-check",
         "--package",
         "nok-image",
         "--example",
@@ -702,6 +739,11 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             "usr/bin/unpack-check",
             0o755,
             read(&examples.join("unpack-check"))?,
+        ),
+        (
+            "usr/bin/recover-check",
+            0o755,
+            read(&examples.join("recover-check"))?,
         ),
         (
             "usr/bin/nokd-real",
