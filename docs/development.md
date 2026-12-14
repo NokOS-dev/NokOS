@@ -483,6 +483,64 @@ nokd가 죽었다 다시 떠도 컨테이너의 출력 파이프와 종료 코�
   - 확인하는 것: 익명·Bearer·Basic, CDN 리다이렉트, 미러 대체, 재시도, 멈춘 본문, 크기 한도, 다이제스트 불일치
   - 실제 이미지를 서버 VM에서 받는 시험(다이제스트 고정 이미지 + 러너 캐시 + xtask 레지스트리)은 2.14에서 합니다.
 
+### 레이어 해제와 overlayfs 스냅샷 (WBS 2.6)
+
+`nok_image::unpack`이 레이어 blob을 디렉터리로 풀고, `nok_image::snapshot`이 그것을 컨테이너 루트로 마운트합니다(#73, ADR-005 1단계). 풀기·마운트는 Linux 전용입니다.
+
+- **흐름:** blob → 압축 해제(`stream`) → tar 읽기(`tar`, `archive`) → 경로 판단(`path`) → 쓰기(`apply`) → 레이어 저장(`layers`) → overlay 마운트(`snapshot`)
+- **압축:**
+  - gzip은 `flate2`(순수 Rust 백엔드), zstd는 `ruzstd`(해제 전용)입니다. C 빌드가 없습니다(#73 결정 4).
+  - gzip 멤버 여러 개, zstd 프레임 여러 개와 skippable 프레임을 받습니다.
+- **tar 형식:**
+  - ustar, pax 확장 헤더(`path`·`linkpath`·`size`·`uid`·`gid`·`mtime`·`SCHILY.xattr.*`), GNU long name·long link, base-256 숫자를 읽습니다.
+  - 희소 파일과 다중 볼륨은 거부합니다.
+  - 헤더 해석기는 직접 짰습니다. 새 크레이트가 없고, 퍼징하기 쉽습니다.
+- **항목 처리:**
+
+  | 항목 | 처리 |
+  |---|---|
+  | 파일·디렉터리·심볼릭 링크·FIFO | 소유자(root일 때)·권한(setuid 포함)·mtime과 함께 만듦 |
+  | 하드링크 | 같은 레이어의 앞선 항목만 |
+  | 문자·블록 장치 | 건너뜀(`/dev`는 런타임이 만듦) |
+  | `dir/.wh.name` | `dir/name`에 문자 장치 0/0 (overlayfs 화이트아웃) |
+  | `dir/.wh..wh..opq` | `dir`에 `trusted.overlay.opaque=y` |
+  | 그 밖의 `.wh.` 이름 | 거부 |
+  | xattr | `user.*`와 `security.capability`(root일 때)만. `trusted.*`는 버림 |
+
+- **방어(#73 결정 2):**
+  - **경로:** `..`, NUL, 255바이트 넘는 이름은 거부합니다. 앞의 `/`는 떼어 레이어 안으로 넣습니다.
+  - **링크:** 모든 디렉터리를 레이어 루트 기준 `openat2(RESOLVE_BENEATH | NO_SYMLINKS | NO_MAGICLINKS | NO_XDEV)`로 엽니다. 앞 항목이 만든 심볼릭 링크를 따라 밖에 쓸 수 없습니다. 마지막 이름은 `O_NOFOLLOW`·`O_EXCL`로 만듭니다.
+  - **크기:** 레이어당 풀린 크기 64 GiB, 헤더 100만 개, pax 헤더 1 MiB, 경로 4096바이트까지입니다. 풀린 바이트를 디스크에 쓰기 전에 셉니다.
+  - **diff_id:** 풀린 tar 전체의 sha256이 config의 `diff_ids`와 다르면 그 레이어를 버립니다.
+  - **퍼징 진입점(2.7):** `parse_header`, `parse_pax`, `path::clean`, `path::classify`
+- **저장 배치:**
+
+  ```
+  /var/lib/nok/images/layers/sha256/<diff_id>/fs     풀린 레이어 (overlay lowerdir)
+  /var/lib/nok/images/layers/sha256/<diff_id>/done   다 풀렸다는 표시
+  /var/lib/nok/images/layers/tmp/                    푸는 중
+  /var/lib/nok/containers/<id>/{upper,work,rootfs}   컨테이너별 쓰기 계층과 마운트 지점
+  ```
+
+  - 열쇠는 diff_id입니다. 압축 방식이 달라도 같은 레이어는 한 번만 풀고 이미지끼리 공유합니다.
+  - `tmp/`에 풀고 확인한 뒤 syncfs → rename → `done` 순서로 씁니다. `done`이 없으면 충돌 뒤 남은 것으로 보고 다시 풉니다.
+  - 레이어 삭제·GC는 Phase 3입니다.
+- **overlay 마운트:**
+  - `fsopen("overlay")`에 `lowerdir+`로 레이어를 하나씩(위가 먼저) 더합니다. 레이어가 많아도 옵션 길이 한도(한 페이지)에 걸리지 않습니다(Linux 6.8+).
+  - `fsmount`·`move_mount`로 `rootfs`에 붙입니다. 그 경로를 OCI `root.path`로 쓰며, 런타임(2.8)은 바뀌지 않습니다.
+  - `remove`는 detach unmount 뒤 컨테이너 디렉터리를 지웁니다. 여러 번 해도 됩니다.
+  - nokd·`nokctl run`과의 연결은 2.13입니다.
+- **시험:**
+
+  | 시험 | 어디서 | 내용 |
+  |---|---|---|
+  | `tests/unpack_tar.rs` | 모든 플랫폼 | 형식, 확장, 깨진 헤더, 무작위 입력 2만 번 |
+  | `tests/unpack_hostile.rs` | Linux, 사용자 권한 | 경로 탈출, 링크 너머 쓰기, 하드링크 탈출, 압축 폭탄 |
+  | `tests/unpack_layers.rs` | Linux, 사용자 권한 | 압축별, diff_id 불일치, 충돌 흔적, 이미지의 lowerdir 순서 |
+  | VM `unpack` 사례 (`examples/unpack-check`) | 서버 VM, root | 소유자, 화이트아웃 장치와 opaque xattr, overlay 마운트, 그 위 컨테이너 실행, 삭제 |
+
+  - 노트북(Mac)에서는 Linux 시험을 빌더 컨테이너로 돌립니다: `cargo xtask builder run cargo test -p nok-image`
+
 ### 커널 빌드 (WBS 1.1)
 
 ```sh

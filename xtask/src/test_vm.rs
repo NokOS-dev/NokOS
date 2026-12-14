@@ -357,6 +357,29 @@ const CASES: &[Case] = &[
         rdinit: Some("/tmpfs-root"),
         absent: &["runtime-check: FAILED"],
     },
+    // Layers unpacked as root, overlayfs and a container on it (WBS 2.6).
+    // The tmpfs root takes trusted xattrs and whiteout devices.
+    Case {
+        name: "unpack",
+        var: IN_MEMORY,
+        service: &[],
+        messages: &[
+            "unpack-check: unpack ok",
+            "unpack-check: owners and modes ok",
+            "unpack-check: whiteouts ok",
+            "unpack-check: overlay mount ok",
+            "unpack-check: merged view ok",
+            "unpack-check: container ok",
+            "unpack-check: remove ok",
+            "unpack-check: all passed",
+        ],
+        end: None,
+        outside: None,
+        state: None,
+        image: None,
+        rdinit: Some("/tmpfs-root"),
+        absent: &["unpack-check: FAILED"],
+    },
     Case {
         name: "state-new",
         var: &[
@@ -643,6 +666,10 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         "nok-runtime",
         "--example",
         "vm-check",
+        "--package",
+        "nok-image",
+        "--example",
+        "unpack-check",
         "--target",
         Arch::X86_64.musl_target(),
     ]);
@@ -670,6 +697,11 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             "usr/bin/runtime-check",
             0o755,
             read(&examples.join("vm-check"))?,
+        ),
+        (
+            "usr/bin/unpack-check",
+            0o755,
+            read(&examples.join("unpack-check"))?,
         ),
         (
             "usr/bin/nokd-real",

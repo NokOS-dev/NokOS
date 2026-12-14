@@ -11,6 +11,7 @@ publish.workspace = true
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -19,7 +20,9 @@ nok-common.workspace = true
 nok-config.workspace = true
 percent-encoding.workspace = true
 ring.workspace = true
+ruzstd.workspace = true
 rustls.workspace = true
+rustix.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,6 +34,10 @@ tracing.workspace = true
 [dev-dependencies]
 hyper = { workspace = true, features = ["server"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+# The VM check (examples/unpack-check) runs a container on the snapshot.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nok-runtime.workspace = true
 
 [lints]
 workspace = true
