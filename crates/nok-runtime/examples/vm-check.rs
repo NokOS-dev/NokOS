@@ -36,9 +36,10 @@ mod linux {
     use nok_common::init_proto::{self as proto, Ended, ErrorCode, ProcessId, Reply, Request};
     use nok_common::proc_stat;
     use nok_runtime::config::{
-        Config, Cpu, Linux, Memory, Mount, Namespace, NamespaceType, OCI_VERSION, Pids, Process,
-        Resources, Root, User,
+        Capabilities, Config, Cpu, DEFAULT_READONLY_PATHS, Linux, Memory, Mount, Namespace,
+        NamespaceType, OCI_VERSION, Pids, Process, Resources, Root, User, masked_paths,
     };
+    use nok_runtime::seccomp;
     use nok_runtime::vault::VaultClient;
     use nok_runtime::{Container, Error, Exit, Helper, Runtime, Status, Stdio};
     use rustix::process::Signal;
@@ -141,6 +142,8 @@ mod linux {
             + report("oom kill", oom_kill(&runtime))
             + report("cpu quota", cpu_quota(&runtime))
             + report("pids limit", pids_limit(&runtime))
+            + report("security root", security(&runtime, 0))
+            + report("security user", security(&runtime, 1000))
     }
 
     fn limited(id: &str, mode: &str, resources: Resources) -> Config {
@@ -482,6 +485,8 @@ mod linux {
                     gid: 1000,
                     additional_gids: vec![2000],
                 },
+                capabilities: None,
+                no_new_privileges: false,
             },
             root: Root {
                 path: ROOTFS.to_owned(),
@@ -516,6 +521,9 @@ mod linux {
                 .collect(),
                 cgroups_path: None,
                 resources: None,
+                seccomp: None,
+                masked_paths: Vec::new(),
+                readonly_paths: Vec::new(),
             },
         }
     }
@@ -549,6 +557,16 @@ mod linux {
         mode: &str,
         input: Option<OwnedFd>,
     ) -> Result<(Exit, String), String> {
+        run_with(runtime, id, &config(id, mode), input)
+    }
+
+    /// Runs `config` to the end and returns its exit and standard output.
+    fn run_with(
+        runtime: &Runtime,
+        id: &str,
+        config: &Config,
+        input: Option<OwnedFd>,
+    ) -> Result<(Exit, String), String> {
         let (read, write) = pipe()?;
         let stdio = Stdio {
             stdin: input,
@@ -556,7 +574,7 @@ mod linux {
             stderr: None,
         };
         let mut container = runtime
-            .create(id, &config(id, mode), stdio)
+            .create(id, config, stdio)
             .map_err(|e| format!("create: {e}"))?;
         runtime
             .start(&mut container)
@@ -570,6 +588,56 @@ mod linux {
             .map_err(|e| e.to_string())?;
         finish(runtime, container)?;
         Ok((exit, out))
+    }
+
+    /// `config` with the defaults nokd gives (WBS 2.10, #74): containerd's
+    /// capabilities, no_new_privs, RuntimeDefault seccomp, masked and
+    /// read-only paths; running as `uid`.
+    fn secured(id: &str, uid: u32) -> Result<Config, String> {
+        let mut config = config(id, "secure");
+        config.process.user = User {
+            uid,
+            gid: uid,
+            additional_gids: Vec::new(),
+        };
+        let caps = Capabilities::default_set();
+        let arch = seccomp::Arch::NATIVE.ok_or("no seccomp architecture")?;
+        config.linux.seccomp = Some(seccomp::runtime_default(&caps, arch));
+        config.process.capabilities = Some(caps);
+        config.process.no_new_privileges = true;
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        config.linux.masked_paths = masked_paths(cpus);
+        config.linux.readonly_paths = DEFAULT_READONLY_PATHS.map(str::to_owned).to_vec();
+        config.validate().map_err(|e| e.to_string())?;
+        Ok(config)
+    }
+
+    /// The `secure` payload's report for `uid`: seccomp with two filters,
+    /// no_new_privs, the 14 capabilities only for root, AF_ALG and mount
+    /// refused by seccomp (EPERM), /proc/interrupts and /proc/acpi empty,
+    /// /proc/sys read-only (root) or not writable (others), threads and
+    /// fork+exec working.
+    fn secure_expected(uid: u32) -> String {
+        let (eff, sysctl) = if uid == 0 {
+            ("00000000a80425fb", 30)
+        } else {
+            ("0000000000000000", 13)
+        };
+        format!(
+            "seccomp=2 filters=2 nnp=1 eff={eff} prm={eff} inh=0000000000000000 \
+             bnd=00000000a80425fb amb=0000000000000000 alg=1 mount=1 \
+             interrupts=0 acpi=0 sysctl={sysctl} thread=ok fork=7"
+        )
+    }
+
+    fn security(runtime: &Runtime, uid: u32) -> Result<(), String> {
+        let id = format!("secure-{uid}");
+        let (exit, out) = run_with(runtime, &id, &secured(&id, uid)?, None)?;
+        let want = secure_expected(uid);
+        if exit != Exit::Code(0) || out.trim() != want {
+            return Err(format!("{exit:?}, got {:?}, want {want:?}", out.trim()));
+        }
+        Ok(())
     }
 
     fn inspect(runtime: &Runtime) -> Result<(), String> {
@@ -742,8 +810,71 @@ mod linux {
                 println!("forks={} error={error}", children.len());
                 0
             }
+            "secure" => {
+                println!("{}", secure_report());
+                0
+            }
             _ => 2,
         }
+    }
+
+    /// What the container sees of its security settings (WBS 2.10).
+    fn secure_report() -> String {
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let field = |name: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(name))
+                .map_or("?", str::trim)
+                .to_owned()
+        };
+        let errno = |r: rustix::io::Result<()>| match r {
+            Ok(()) => 0,
+            Err(e) => e.raw_os_error(),
+        };
+        let alg = errno(
+            rustix::net::socket(
+                // AF_ALG.
+                rustix::net::AddressFamily::from_raw(38),
+                rustix::net::SocketType::SEQPACKET,
+                None,
+            )
+            .map(drop),
+        );
+        let mount = errno(rustix::mount::mount(
+            "tmpfs",
+            "/tmp",
+            "tmpfs",
+            rustix::mount::MountFlags::empty(),
+            None,
+        ));
+        let interrupts = fs::read("/proc/interrupts").map_or(-1, |b| b.len() as i64);
+        let acpi = fs::read_dir("/proc/acpi").map_or(-1, |d| d.count() as i64);
+        let sysctl = match fs::OpenOptions::new()
+            .write(true)
+            .open("/proc/sys/kernel/hostname")
+        {
+            Ok(_) => 0,
+            Err(e) => e.raw_os_error().unwrap_or(-1),
+        };
+        let thread = std::thread::spawn(|| "ok").join().unwrap_or("panicked");
+        let fork = std::process::Command::new("/proc/self/exe")
+            .args(["payload", "exit7"])
+            .status()
+            .map_or(-1, |s| s.code().unwrap_or(-2));
+        format!(
+            "seccomp={} filters={} nnp={} eff={} prm={} inh={} bnd={} amb={} alg={alg} \
+             mount={mount} interrupts={interrupts} acpi={acpi} sysctl={sysctl} \
+             thread={thread} fork={fork}",
+            field("Seccomp:"),
+            field("Seccomp_filters:"),
+            field("NoNewPrivs:"),
+            field("CapEff:"),
+            field("CapPrm:"),
+            field("CapInh:"),
+            field("CapBnd:"),
+            field("CapAmb:"),
+        )
     }
 
     fn describe() -> String {
