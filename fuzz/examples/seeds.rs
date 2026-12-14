@@ -48,6 +48,14 @@ fn manifest() -> Vec<Vec<u8>> {
     seeds
 }
 
+fn config() -> Vec<Vec<u8>> {
+    let docker = include_bytes!("../../crates/nok-image/tests/fixtures/docker-config.json");
+    let oci = format!(
+        r#"{{"architecture":"amd64","os":"linux","config":{{"User":"1000:1000","Env":["PATH=/bin"],"Entrypoint":["/bin/sh"],"Cmd":null,"WorkingDir":"/","StopSignal":"SIGTERM","Labels":{{"a":"b"}}}},"rootfs":{{"type":"layers","diff_ids":["{SHA256}"]}}}}"#
+    );
+    vec![docker.to_vec(), oci.into_bytes()]
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -65,5 +73,6 @@ fn main() -> io::Result<()> {
     let dir = Path::new(&dir);
     write(dir, "reference", reference())?;
     write(dir, "manifest", manifest())?;
+    write(dir, "config", config())?;
     Ok(())
 }
