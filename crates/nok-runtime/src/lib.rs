@@ -20,7 +20,7 @@ pub mod vault;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    CGROUP_ROOT, Container, Error, Helper, Runtime, STATE_DIR, Stdio, helper_main, key_container,
-    vault_key,
+    CGROUP_ROOT, Container, Error, Helper, Recovered, Recovery, Runtime, STATE_DIR, Stdio,
+    helper_main, key_container, vault_key,
 };
 pub use state::{Exit, Status};

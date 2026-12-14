@@ -21,7 +21,7 @@ use crate::vault::VaultClient;
 /// How long to ask nok-init again for the record of a process that just
 /// ended: it reaps right away, so this is only a safety margin.
 pub(super) const RECORD_WAIT: Duration = Duration::from_secs(2);
-const RECORD_RETRY: Duration = Duration::from_millis(50);
+pub(super) const RECORD_RETRY: Duration = Duration::from_millis(50);
 /// Longest name after `ctr/<id>/`.
 const MAX_NAME: usize = 16;
 

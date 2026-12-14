@@ -18,6 +18,7 @@
 
 mod helper;
 mod init;
+mod recovery;
 mod supervise;
 
 use std::fs;
@@ -33,6 +34,7 @@ use rustix::fs::{FileType, Mode, OFlags};
 use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
 pub use helper::helper_main;
+pub use recovery::{Recovered, Recovery};
 pub use supervise::{key_container, vault_key};
 
 use crate::cgroup::{self, Stats};
