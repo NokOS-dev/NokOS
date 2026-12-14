@@ -35,5 +35,9 @@ tracing.workspace = true
 hyper = { workspace = true, features = ["server"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
+# The VM check (examples/unpack-check) runs a container on the snapshot.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nok-runtime.workspace = true
+
 [lints]
 workspace = true
