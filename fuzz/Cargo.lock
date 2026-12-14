@@ -524,8 +524,10 @@ dependencies = [
 name = "nok-fuzz"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "libfuzzer-sys",
  "nok-image",
+ "ruzstd",
 ]
 
 [[package]]

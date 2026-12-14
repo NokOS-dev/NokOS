@@ -15,6 +15,12 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 nok-image = { path = "../crates/nok-image" }
 
+# Compressed layers for the starting corpus (examples/seeds.rs); the same
+# versions and features as the workspace.
+[dev-dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+ruzstd = { version = "0.9", default-features = false, features = ["hash", "std"] }
+
 # A workspace of its own, so cargo does not look for the root one.
 [workspace]
 members = ["."]
@@ -53,6 +59,13 @@ bench = false
 [[bin]]
 name = "tar_header"
 path = "fuzz_targets/tar_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "unpack"
+path = "fuzz_targets/unpack.rs"
 test = false
 doc = false
 bench = false

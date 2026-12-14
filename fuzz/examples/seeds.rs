@@ -2,8 +2,12 @@
 //! test fixtures and small valid inputs, so fuzzing starts deep in the
 //! parsers. `cargo xtask fuzz` runs it before fuzzing.
 
+use std::io::Write;
 use std::path::Path;
 use std::{env, fs, io};
+
+use flate2::write::GzEncoder;
+use ruzstd::encoding::CompressionLevel;
 
 const SHA256: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -158,6 +162,22 @@ fn tars() -> Vec<Vec<u8>> {
     vec![every_kind, extended, hostile]
 }
 
+/// The layers plain, gzip and zstd (the first byte, see
+/// `fuzz_targets/unpack.rs`).
+fn unpack() -> io::Result<Vec<Vec<u8>>> {
+    let mut seeds = Vec::new();
+    for tar in tars() {
+        let mut gzip = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(&tar)?;
+        let gzip = gzip.finish()?;
+        let zstd = ruzstd::encoding::compress_to_vec(&tar[..], CompressionLevel::Fastest);
+        seeds.push([&[0], &tar[..]].concat());
+        seeds.push([&[1], &gzip[..]].concat());
+        seeds.push([&[2], &zstd[..]].concat());
+    }
+    Ok(seeds)
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -178,5 +198,6 @@ fn main() -> io::Result<()> {
     write(dir, "config", config())?;
     write(dir, "registry_auth", registry_auth())?;
     write(dir, "tar_header", tars())?;
+    write(dir, "unpack", unpack()?)?;
     Ok(())
 }
