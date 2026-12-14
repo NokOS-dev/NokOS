@@ -20,6 +20,8 @@ allow = [
     "ISC",
     "Unicode-3.0",
     "Zlib",
+    # libfuzzer-sys bundles LLVM's libFuzzer; fuzz/ only, not shipped (#77).
+    "NCSA",
 ]
 
 [bans]
