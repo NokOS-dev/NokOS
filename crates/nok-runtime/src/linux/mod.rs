@@ -134,7 +134,9 @@ pub struct Container {
     pid: Pid,
     /// With `pid`, tells the process from a later one with its number.
     start_time: u64,
-    pidfd: OwnedFd,
+    /// `None` only for a container found after a restart already ended,
+    /// whose `exit` is then set.
+    pidfd: Option<OwnedFd>,
     started: bool,
     exit: Option<Exit>,
     oom_killed: bool,
@@ -187,8 +189,15 @@ impl Container {
         }
     }
 
-    pub fn pidfd(&self) -> BorrowedFd<'_> {
-        self.pidfd.as_fd()
+    /// `None` if the container had already ended when a restarted process
+    /// found it.
+    pub fn pidfd(&self) -> Option<BorrowedFd<'_>> {
+        self.pidfd.as_ref().map(AsFd::as_fd)
+    }
+
+    /// The pidfd of a container that has not ended.
+    fn live_pidfd(&self) -> Result<BorrowedFd<'_>, Error> {
+        self.pidfd().ok_or_else(|| Error::Ended(self.id.clone()))
     }
 
     pub fn cgroup(&self) -> &Path {
@@ -364,7 +373,7 @@ impl Runtime {
             cgroup: cgroup.to_owned(),
             pid,
             start_time: start_time.unwrap_or_default(),
-            pidfd,
+            pidfd: Some(pidfd),
             started: false,
             exit: None,
             oom_killed: false,
@@ -380,9 +389,10 @@ impl Runtime {
         };
         if let Err(e) = persisted {
             // A child of this process: kill and reap it, or it stays a zombie.
-            let _ = rustix::process::pidfd_send_signal(container.pidfd(), Signal::KILL);
-            let _ =
-                rustix::process::waitid(WaitId::PidFd(container.pidfd()), WaitIdOptions::EXITED);
+            if let Some(pidfd) = container.pidfd() {
+                let _ = rustix::process::pidfd_send_signal(pidfd, Signal::KILL);
+                let _ = rustix::process::waitid(WaitId::PidFd(pidfd), WaitIdOptions::EXITED);
+            }
             return Err(e);
         }
         Ok(container)
@@ -432,7 +442,8 @@ impl Runtime {
     }
 
     pub fn status(&self, container: &Container) -> Status {
-        if container.exit.is_some() || readable(container.pidfd(), Some(Duration::ZERO)) {
+        let ended = |fd| readable(fd, Some(Duration::ZERO));
+        if container.exit.is_some() || container.pidfd().is_none_or(ended) {
             Status::Stopped
         } else if container.started {
             Status::Running
@@ -445,7 +456,7 @@ impl Runtime {
         if container.exit.is_some() {
             return Err(Error::Ended(container.id.clone()));
         }
-        rustix::process::pidfd_send_signal(container.pidfd(), signal).map_err(|e| match e {
+        rustix::process::pidfd_send_signal(container.live_pidfd()?, signal).map_err(|e| match e {
             rustix::io::Errno::SRCH => Error::Ended(container.id.clone()),
             e => errno("pidfd_send_signal")(e),
         })
@@ -460,7 +471,8 @@ impl Runtime {
             return self.wait_adopted(container);
         }
         let status = loop {
-            match rustix::process::waitid(WaitId::PidFd(container.pidfd()), WaitIdOptions::EXITED) {
+            let pidfd = container.live_pidfd()?;
+            match rustix::process::waitid(WaitId::PidFd(pidfd), WaitIdOptions::EXITED) {
                 Ok(Some(status)) => break status,
                 Ok(None) | Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(errno(format!("wait for container {}", container.id))(e)),
@@ -499,7 +511,7 @@ impl Runtime {
             Ok(()) | Err(Error::Ended(_)) => {}
             Err(e) => return Err(e),
         }
-        if !readable(container.pidfd(), Some(timeout)) {
+        if !readable(container.live_pidfd()?, Some(timeout)) {
             match self.kill(container, Signal::KILL) {
                 Ok(()) | Err(Error::Ended(_)) => {}
                 Err(e) => return Err(e),
@@ -512,7 +524,7 @@ impl Runtime {
     /// must have ended.
     pub fn delete(&self, mut container: Container) -> Result<(), Error> {
         if container.exit.is_none() {
-            if !readable(container.pidfd(), Some(Duration::ZERO)) {
+            if !readable(container.live_pidfd()?, Some(Duration::ZERO)) {
                 return Err(Error::Running(container.id.clone()));
             }
             self.wait(&mut container)?;

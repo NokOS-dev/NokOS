@@ -134,7 +134,7 @@ impl Runtime {
     /// Waits for an adopted container to end, then takes its record from
     /// the vault (or [`Exit::Unknown`]) and writes its state.
     pub(super) fn wait_adopted(&self, container: &mut Container) -> Result<Exit, Error> {
-        super::readable(container.pidfd(), None);
+        super::readable(container.live_pidfd()?, None);
         let process = container.process();
         let deadline = Instant::now() + RECORD_WAIT;
         loop {
