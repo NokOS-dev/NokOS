@@ -24,5 +24,7 @@ pub mod manifest;
 pub mod platform;
 pub mod reference;
 pub mod registry;
+#[cfg(target_os = "linux")]
+pub mod snapshot;
 pub mod store;
 pub mod unpack;
