@@ -24,8 +24,9 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio as StdStdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nok_common::proc_stat;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{FileType, Mode, OFlags};
 use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
@@ -34,7 +35,7 @@ pub use helper::helper_main;
 
 use crate::cgroup::{self, Stats};
 use crate::config::{Config, ConfigError, Resources, check_id};
-use crate::state::{Exit, Status};
+use crate::state::{self, ContainerState, Exit, Status, Store, StoreError};
 
 /// Where nokd keeps container directories.
 pub const STATE_DIR: &str = "/run/nok/containers";
@@ -97,6 +98,8 @@ pub enum Error {
     Started(String),
     #[error("container {0} has ended")]
     Ended(String),
+    #[error("container state: {0}")]
+    State(#[from] StoreError),
 }
 
 fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> Error {
@@ -117,12 +120,21 @@ fn errno(context: impl Into<String>) -> impl FnOnce(rustix::io::Errno) -> Error 
 pub struct Container {
     id: String,
     dir: PathBuf,
+    /// Path in the hierarchy, such as `/nok/<id>`.
+    cgroup_path: String,
+    /// `cgroup_path` below the hierarchy's mount.
     cgroup: PathBuf,
     pid: Pid,
+    /// With `pid`, tells the process from a later one with its number.
+    start_time: u64,
     pidfd: OwnedFd,
     started: bool,
     exit: Option<Exit>,
     oom_killed: bool,
+    /// Unix times in seconds.
+    created: u64,
+    started_at: Option<u64>,
+    finished: Option<u64>,
 }
 
 impl Container {
@@ -133,6 +145,36 @@ impl Container {
     /// The container's first process, as seen from the host.
     pub fn pid(&self) -> Pid {
         self.pid
+    }
+
+    /// Field 22 of `/proc/<pid>/stat` when it was created.
+    pub fn start_time(&self) -> u64 {
+        self.start_time
+    }
+
+    /// What [`Runtime`] writes to the container's state file.
+    pub fn state(&self) -> ContainerState {
+        let status = if self.exit.is_some() {
+            Status::Stopped
+        } else if self.started {
+            Status::Running
+        } else {
+            Status::Created
+        };
+        ContainerState {
+            version: state::VERSION,
+            id: self.id.clone(),
+            pid: self.pid.as_raw_nonzero().get().unsigned_abs(),
+            start_time: self.start_time,
+            created: self.created,
+            started: self.started_at,
+            finished: self.finished,
+            cgroup: self.cgroup_path.clone(),
+            status,
+            exit: self.exit,
+            oom_killed: self.oom_killed,
+            vault_keys: Vec::new(),
+        }
     }
 
     pub fn pidfd(&self) -> BorrowedFd<'_> {
@@ -162,20 +204,39 @@ pub struct Runtime {
     root: PathBuf,
     cgroups: PathBuf,
     helper: Helper,
+    store: Option<Store>,
 }
 
 impl Runtime {
+    /// A runtime that keeps no state files.
     pub fn new(root: impl Into<PathBuf>, cgroups: impl Into<PathBuf>, helper: Helper) -> Self {
         Self {
             root: root.into(),
             cgroups: cgroups.into(),
             helper,
+            store: None,
         }
     }
 
-    /// nokd's runtime: [`STATE_DIR`], [`CGROUP_ROOT`] and [`Helper::nokd`].
+    /// Keeps a state file for each container in `store`, so that a restarted
+    /// process finds them again (WBS 2.11).
+    pub fn with_store(mut self, store: Store) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// nokd's runtime: [`STATE_DIR`], [`CGROUP_ROOT`], [`Helper::nokd`] and
+    /// state files in [`state::DIR`].
     pub fn system() -> Self {
-        Self::new(STATE_DIR, CGROUP_ROOT, Helper::nokd())
+        Self::new(STATE_DIR, CGROUP_ROOT, Helper::nokd()).with_store(Store::new(state::DIR))
+    }
+
+    /// Writes the container's state file, if this runtime keeps them.
+    fn persist(&self, container: &Container) -> Result<(), Error> {
+        match &self.store {
+            Some(store) => Ok(store.write(&container.state())?),
+            None => Ok(()),
+        }
     }
 
     /// Prepares the container up to the point of running its process, which
@@ -207,21 +268,26 @@ impl Runtime {
             .unwrap_or(&default_cgroup);
         let cgroup = self.cgroups.join(cgroup_path.trim_start_matches('/'));
         let limits = cgroup::limit_files(config.linux.resources.as_ref())?;
-        let result = self.create_in(id, config, stdio, &dir, &cgroup, &limits);
+        let paths = (dir.as_path(), cgroup_path, cgroup.as_path());
+        let result = self.create_in(id, config, stdio, paths, &limits);
         if result.is_err() {
             remove_cgroup(&cgroup);
             let _ = fs::remove_dir_all(&dir);
+            if let Some(store) = &self.store {
+                let _ = store.remove(id);
+            }
         }
         result
     }
 
+    /// `paths`: the container's directory, its cgroup path in the hierarchy
+    /// and that cgroup's directory.
     fn create_in(
         &self,
         id: &str,
         config: &Config,
         stdio: Stdio,
-        dir: &Path,
-        cgroup: &Path,
+        (dir, cgroup_path, cgroup): (&Path, &str, &Path),
         limits: &[(String, String)],
     ) -> Result<Container, Error> {
         let json = serde_json::to_vec(config)
@@ -278,16 +344,34 @@ impl Runtime {
             .ok_or_else(|| Error::Setup("the helper left no pid".to_owned()))?;
         let pidfd = rustix::process::pidfd_open(pid, PidfdFlags::empty())
             .map_err(errno(format!("pidfd_open {pid}")))?;
-        Ok(Container {
+        let start_time = proc_stat::read_start_time(pid.as_raw_nonzero().get().unsigned_abs());
+        let container = Container {
             id: id.to_owned(),
             dir: dir.to_owned(),
+            cgroup_path: cgroup_path.to_owned(),
             cgroup: cgroup.to_owned(),
             pid,
+            start_time: start_time.unwrap_or_default(),
             pidfd,
             started: false,
             exit: None,
             oom_killed: false,
-        })
+            created: unix_now(),
+            started_at: None,
+            finished: None,
+        };
+        let persisted = match start_time {
+            Some(_) => self.persist(&container),
+            None => Err(Error::Setup(format!("cannot read the start time of {pid}"))),
+        };
+        if let Err(e) = persisted {
+            // A child of this process: kill and reap it, or it stays a zombie.
+            let _ = rustix::process::pidfd_send_signal(container.pidfd(), Signal::KILL);
+            let _ =
+                rustix::process::waitid(WaitId::PidFd(container.pidfd()), WaitIdOptions::EXITED);
+            return Err(e);
+        }
+        Ok(container)
     }
 
     /// Writes new limits to a container's cgroup (CRI
@@ -329,7 +413,8 @@ impl Runtime {
         })?;
         rustix::io::write(&fifo, b"s").map_err(errno("write exec.fifo"))?;
         container.started = true;
-        Ok(())
+        container.started_at = Some(unix_now());
+        self.persist(container)
     }
 
     pub fn status(&self, container: &Container) -> Status {
@@ -371,11 +456,19 @@ impl Runtime {
         } else {
             Exit::Code(-1)
         };
+        self.record_exit(container, exit)
+    }
+
+    /// Keeps how the container ended and writes its state. If writing fails,
+    /// the exit is still kept: [`Runtime::wait`] returns it next time.
+    fn record_exit(&self, container: &mut Container, exit: Exit) -> Result<Exit, Error> {
         // Read before `delete` removes the cgroup. With memory.oom.group the
         // kernel counts the kill before the process ends.
         container.oom_killed = exit == Exit::Signal(Signal::KILL.as_raw())
             && cgroup::read_events(&container.cgroup).is_ok_and(|e| e.oom_killed());
         container.exit = Some(exit);
+        container.finished = Some(unix_now());
+        self.persist(container)?;
         Ok(exit)
     }
 
@@ -398,8 +491,8 @@ impl Runtime {
         self.wait(container)
     }
 
-    /// Removes the container's cgroup and directory. Its process must have
-    /// ended.
+    /// Removes the container's cgroup, directory and state file. Its process
+    /// must have ended.
     pub fn delete(&self, mut container: Container) -> Result<(), Error> {
         if container.exit.is_none() {
             if !readable(container.pidfd(), Some(Duration::ZERO)) {
@@ -415,8 +508,20 @@ impl Runtime {
             )));
         }
         fs::remove_dir_all(&container.dir)
-            .map_err(io_error(format!("remove {}", container.dir.display())))
+            .map_err(io_error(format!("remove {}", container.dir.display())))?;
+        // Last: until here a restarted nokd could still find what is left.
+        if let Some(store) = &self.store {
+            store.remove(&container.id)?;
+        }
+        Ok(())
     }
+}
+
+/// Seconds since 1970; 0 if the clock is before that.
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Whether `fd` polls readable within `timeout` (`None`: no limit).
