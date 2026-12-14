@@ -42,3 +42,10 @@ path = "fuzz_targets/config.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "registry_auth"
+path = "fuzz_targets/registry_auth.rs"
+test = false
+doc = false
+bench = false

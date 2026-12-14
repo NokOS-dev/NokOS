@@ -56,6 +56,33 @@ fn config() -> Vec<Vec<u8>> {
     vec![docker.to_vec(), oci.into_bytes()]
 }
 
+/// First byte: 0 challenge, 1 token response, 2 `Retry-After`.
+fn registry_auth() -> Vec<Vec<u8>> {
+    let seeds: [(u8, &str); 8] = [
+        (
+            0,
+            r#"Bearer realm="https://auth.docker.io/token",service="registry.docker.io",scope="repository:library/nginx:pull""#,
+        ),
+        (
+            0,
+            r#"bearer  Realm = "https://r/t" , SCOPE=repository:a:pull,error="insufficient_scope""#,
+        ),
+        (0, r#"Bearer realm="https://r/t?a=\"b\"""#),
+        (0, r#"Basic realm="registry""#),
+        (
+            1,
+            r#"{"token": "abc", "expires_in": 300, "issued_at": "x"}"#,
+        ),
+        (1, r#"{"token": "", "access_token": "g", "expires_in": 5}"#),
+        (2, "30"),
+        (2, " 120 "),
+    ];
+    seeds
+        .iter()
+        .map(|(pick, text)| [&[*pick], text.as_bytes()].concat())
+        .collect()
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -74,5 +101,6 @@ fn main() -> io::Result<()> {
     write(dir, "reference", reference())?;
     write(dir, "manifest", manifest())?;
     write(dir, "config", config())?;
+    write(dir, "registry_auth", registry_auth())?;
     Ok(())
 }
