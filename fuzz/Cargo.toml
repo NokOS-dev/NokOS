@@ -49,3 +49,10 @@ path = "fuzz_targets/registry_auth.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "tar_header"
+path = "fuzz_targets/tar_header.rs"
+test = false
+doc = false
+bench = false

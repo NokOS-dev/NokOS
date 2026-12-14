@@ -83,6 +83,81 @@ fn registry_auth() -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// One ustar header block and the data padded to blocks.
+fn tar_entry(name: &[u8], flag: u8, link: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut block = [0u8; 512];
+    block[..name.len()].copy_from_slice(name);
+    let mode: &[u8] = if flag == b'5' {
+        b"0000755\0"
+    } else {
+        b"0000644\0"
+    };
+    block[100..108].copy_from_slice(mode);
+    block[108..116].copy_from_slice(b"0000000\0");
+    block[116..124].copy_from_slice(b"0000000\0");
+    block[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+    block[136..148].copy_from_slice(b"14707606400\0");
+    block[148..156].copy_from_slice(b"        ");
+    block[156] = flag;
+    block[157..157 + link.len()].copy_from_slice(link);
+    block[257..263].copy_from_slice(b"ustar\0");
+    block[263..265].copy_from_slice(b"00");
+    let sum: u32 = block.iter().map(|&b| u32::from(b)).sum();
+    block[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    let mut out = block.to_vec();
+    out.extend_from_slice(data);
+    out.resize(out.len().div_ceil(512) * 512, 0);
+    out
+}
+
+/// A pax extended header carrying `records`.
+fn pax(records: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut data = Vec::new();
+    for (key, value) in records {
+        // The length counts itself; fine for records under 100 bytes.
+        let len = key.len() + value.len() + 3;
+        let len = len + len.to_string().len();
+        data.extend_from_slice(format!("{len} {key}=").as_bytes());
+        data.extend_from_slice(value);
+        data.push(b'\n');
+    }
+    tar_entry(b"PaxHeaders/x", b'x', b"", &data)
+}
+
+/// Small layers with every kind of entry the unpacker handles.
+fn tars() -> Vec<Vec<u8>> {
+    let end = [0u8; 1024];
+    let every_kind = [
+        tar_entry(b"a/", b'5', b"", b""),
+        tar_entry(b"a/f", b'0', b"", b"hello\n"),
+        tar_entry(b"a/l", b'2', b"f", b""),
+        tar_entry(b"a/h", b'1', b"a/f", b""),
+        tar_entry(b"p", b'6', b"", b""),
+        tar_entry(b"dev/null", b'3', b"", b""),
+        tar_entry(b"a/.wh.gone", b'0', b"", b""),
+        tar_entry(b"b/.wh..wh..opq", b'0', b"", b""),
+        end.to_vec(),
+    ]
+    .concat();
+    let extended = [
+        pax(&[("path", b"long/name/x"), ("SCHILY.xattr.user.k", b"v")]),
+        tar_entry(b"short", b'0', b"", b"x"),
+        tar_entry(b"././@LongLink", b'L', b"", b"gnu/long/name\0"),
+        tar_entry(b"short2", b'0', b"", b""),
+        end.to_vec(),
+    ]
+    .concat();
+    let hostile = [
+        tar_entry(b"../up", b'0', b"", b""),
+        tar_entry(b"/abs", b'0', b"", b""),
+        tar_entry(b"s", b'2', b"/etc", b""),
+        tar_entry(b"s/x", b'0', b"", b"through the link"),
+        end.to_vec(),
+    ]
+    .concat();
+    vec![every_kind, extended, hostile]
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -102,5 +177,6 @@ fn main() -> io::Result<()> {
     write(dir, "manifest", manifest())?;
     write(dir, "config", config())?;
     write(dir, "registry_auth", registry_auth())?;
+    write(dir, "tar_header", tars())?;
     Ok(())
 }
