@@ -5,10 +5,15 @@
 //! the container changes. A restarted nokd reads them back to find its
 //! containers. A file comes from an earlier process and may be damaged, so
 //! [`decode`] checks every field and never panics: it is a fuzz target.
+//! [`Store`] reads and writes the directory.
+
+mod store;
 
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
+
+pub use store::{Broken, Loaded, Store, StoreError};
 
 use crate::config::check_id;
 
