@@ -24,6 +24,10 @@
 //! With `nok.test=runtime` it becomes `runtime-check` (the `vm-check` example of
 //! nok-runtime), which creates and runs containers (WBS 2.8).
 //!
+//! With `nok.test=unpack` it becomes `unpack-check` (an example of
+//! nok-image), which unpacks layers and runs a container on overlayfs
+//! (WBS 2.6).
+//!
 //! With `nok.test=net-dhcp` or `nok.test=net-static` it also becomes the real nokd. A
 //! helper then prints the network settings and how far the clock was set, and, for
 //! DHCP, kills nokd once to test a restart. The test reboots the machine from
@@ -106,6 +110,10 @@ fn main() {
         // Keeps the PID, so it runs as the supervised service.
         let error = Command::new("/usr/bin/runtime-check").exec();
         panic!("cannot run runtime-check: {error}");
+    }
+    if words.contains(&"nok.test=unpack") {
+        let error = Command::new("/usr/bin/unpack-check").exec();
+        panic!("cannot run unpack-check: {error}");
     }
     if words.contains(&"nok.test=nokd") {
         become_nokd(Some("reboot-later"), &[]);
