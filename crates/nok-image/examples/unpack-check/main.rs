@@ -192,6 +192,8 @@ mod linux {
                     gid: 1000,
                     additional_gids: Vec::new(),
                 },
+                capabilities: None,
+                no_new_privileges: true,
             },
             root: Root {
                 path: rootfs.display().to_string(),
@@ -212,6 +214,9 @@ mod linux {
                 .collect(),
                 cgroups_path: None,
                 resources: None,
+                seccomp: None,
+                masked_paths: Vec::new(),
+                readonly_paths: Vec::new(),
             },
         };
         let mut c = runtime
