@@ -1,10 +1,15 @@
-//! seccomp: system call numbers per architecture.
+//! seccomp: the RuntimeDefault profile and system call numbers per
+//! architecture.
 //!
 //! The tables come from the kernel NokOS builds (Linux v6.18), not from libc,
 //! which lacks calls added since 6.5 (`cachestat`, `futex_wait`, ...). A name
 //! a table does not have does not exist on that architecture.
 
 /// An architecture a filter can be built for.
+mod profile;
+
+pub use profile::runtime_default;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     X86_64,
