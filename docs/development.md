@@ -296,13 +296,38 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
 - **API:** `create`, `start`, `kill`, `wait`, `stop`, `delete`, `status`. 모두 동기 함수라 nokd는 `spawn_blocking`으로 부릅니다.
 - **`stop`:** SIGTERM을 보내고, 제한 시간이 지나면 SIGKILL을 보냅니다. namespace의 PID 1은 처리기가 없으면 SIGTERM을 무시합니다.
 - **아직 없는 것:**
-  - capability 축소, no_new_privs, seccomp(2.10): 그전까지 컨테이너는 root 권한을 그대로 가집니다. 2.13 전에는 바깥에서 컨테이너를 만들 길이 없습니다.
   - 상태 저장과 nokd 재시작 복구(2.11)
   - 기존 namespace에 들어가기(Phase 3)
 - **시험:** `cargo xtask test vm`의 `runtime` 사례에서 확인합니다.
   - `pivot_root`는 initramfs 위에서 동작하지 않으므로, 시험용 `/init`(nok-init example `tmpfs-root`)이 루트를 tmpfs로 옮긴 뒤 nok-init을 실행합니다.
   - nok-runtime example `vm-check`가 nokd 대신 돌며, 컨테이너 안 상태와 각 동작을 확인합니다.
 - **fd 정리:** 컨테이너 init은 exec 직전에 3번 이상 fd에 CLOEXEC를 겁니다(`close_range`). 그래서 호출자가 무엇을 흘렸든 컨테이너는 표준 입출력만 받습니다.
+
+### 보안 기본값 (WBS 2.10)
+
+결정과 이유는 이슈 #74에 있습니다. 설정은 OCI 필드(`process.capabilities`, `process.noNewPrivileges`, `linux.seccomp`, `linux.maskedPaths`, `linux.readonlyPaths`)이고, 지원하지 않는 값은 거부합니다.
+
+- **기본값:** 호출자(nokd)가 채웁니다. 필드가 없으면 가장 엄격하게 동작합니다(capability 없음).
+
+  | 항목 | 기본값 | 출처 |
+  |---|---|---|
+  | capability | 14개 (`Capabilities::default_set`): bounding = effective = permitted | containerd v2.4.3 `defaultUnixCaps` |
+  | no_new_privs | 켬 | |
+  | seccomp | `seccomp::runtime_default(caps, arch)`: 기본 EPERM, `clone3`는 ENOSYS | containerd v2.4.3 `seccomp_default.go` (Apache-2.0) |
+  | 가린 경로 | `config::masked_paths(cpus)`: 12개 + CPU별 `thermal_throttle` | containerd v2.4.3 |
+  | 읽기 전용 경로 | `DEFAULT_READONLY_PATHS` 5개 | containerd v2.4.3 |
+
+- **순서 (컨테이너 init):**
+  1. 설정의 마운트 뒤, `pivot_root` 전: 가린 경로(디렉터리는 빈 읽기 전용 tmpfs, 파일은 `/dev/null`), 읽기 전용 경로(자기 자신에 bind 뒤 `ro`). 없는 경로는 건너뜁니다.
+  2. exec 직전: seccomp 필터를 먼저 만들어 둡니다 → bounding 집합 축소 → keepcaps를 켜고 사용자 전환 → capset → ambient → no_new_privs → seccomp 설치 → exec.
+- **seccomp 필터:** seccompiler 필터는 일치·불일치 동작이 하나씩입니다. 그래서 기본 동작 필터 하나와 다른 동작마다 필터 하나를 쌓습니다. 커널은 모든 필터 중 가장 엄격한 결과를 고르므로, 규칙이 이름 붙인 호출은 그 규칙의 동작을 받고 나머지는 기본 동작을 받습니다. RuntimeDefault는 필터 2개입니다.
+- **syscall 번호:** `src/seccomp/{x86_64,aarch64}.txt`. Linux v6.18 syscall 표에서 옮겼습니다(libc에는 6.5 이후 호출이 없음). 커널을 올릴 때 새 syscall이 있으면 표에 더합니다. 표에 없는 이름은 그 아키텍처에 없는 호출로 보고 건너뜁니다(runc와 같음).
+- **알려진 차이 (#74 결정 3):** seccompiler의 `apply_filter`는 no_new_privs를 항상 켭니다. 그래서 seccomp가 있는데 `noNewPrivileges: false`인 설정은 거부합니다. containerd는 "allowPrivilegeEscalation: true + RuntimeDefault"에서 no_new_privs를 끄지만, NokOS는 켜므로 setuid 프로그램(ping, sudo 등)이 권한을 얻지 못합니다. Phase 3에서 문제가 되면 새 ADR로 설치를 직접 하는 방법(unsafe 1곳)으로 바꿉니다.
+- **unsafe:** 없음. capability는 rustix, seccomp 설치는 seccompiler가 맡습니다.
+- **시험:**
+  - 단위: capability 번호, 프로필 규칙, syscall 표(리눅스에서는 libc와 대조), BPF 해석기로 필터 결과 계산.
+  - VM `runtime` 사례: uid 0과 uid 1000 컨테이너에서 `Seccomp: 2`·필터 2개, `NoNewPrivs: 1`, capability 집합, AF_ALG socket과 mount가 EPERM, `/proc/interrupts`·`/proc/acpi`가 빔, `/proc/sys` 쓰기 실패, 스레드와 fork+exec 동작.
+  - runc와의 대조는 2.14에서 합니다.
 
 ### cgroup 제한과 통계 (WBS 2.9)
 

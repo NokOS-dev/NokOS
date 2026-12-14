@@ -18,7 +18,9 @@ use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 
 use super::{ERROR, FIFO};
-use crate::config::{Config, Mount, MountOptions, resolve_executable};
+use crate::capability;
+use crate::config::{Capabilities, Config, Mount, MountOptions, resolve_executable};
+use crate::seccomp;
 
 /// Host devices bound into the container's `/dev`.
 const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
@@ -47,7 +49,7 @@ pub fn run(dir: &Path, config: &Config, ready: OwnedFd) -> ! {
     if let Err(reason) = close_others_on_exec() {
         fail(reason, 1);
     }
-    if let Err(reason) = switch_user(config) {
+    if let Err(reason) = lock_down(config) {
         fail(reason, 1);
     }
     let args = &config.process.args;
@@ -110,6 +112,13 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
     dev(&root_fd)?;
     for mount in &config.mounts {
         mount_one(&root_fd, mount).map_err(|e| format!("mount {}: {e}", mount.destination))?;
+    }
+    // After the mounts they hide parts of (/proc, /sys).
+    for path in &config.linux.masked_paths {
+        mask(&root_fd, path).map_err(|e| format!("mask {path}: {e}"))?;
+    }
+    for path in &config.linux.readonly_paths {
+        read_only(&root_fd, path).map_err(|e| format!("make {path} read-only: {e}"))?;
     }
 
     rustix::process::fchdir(&root_fd).map_err(|e| format!("chdir to the root: {e}"))?;
@@ -269,6 +278,58 @@ fn flags(o: &MountOptions) -> MountFlags {
     flags
 }
 
+/// Opens an existing `path` inside the root; `None` if it is not there.
+fn existing(root: &OwnedFd, path: &str) -> rustix::io::Result<Option<OwnedFd>> {
+    match open_in(root, path, OFlags::PATH) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Hides `path` as runc does: a directory under an empty read-only tmpfs, a
+/// file under `/dev/null`. Missing paths are skipped (#74).
+fn mask(root: &OwnedFd, path: &str) -> rustix::io::Result<()> {
+    let Some(at) = existing(root, path)? else {
+        return Ok(());
+    };
+    let mode = rustix::fs::fstat(&at)?.st_mode;
+    if rustix::fs::FileType::from_raw_mode(mode).is_dir() {
+        rustix::mount::mount(
+            "tmpfs",
+            fd_path(&at),
+            "tmpfs",
+            MountFlags::RDONLY | MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
+            c"size=0",
+        )
+    } else {
+        // The host's, as in dev(): pivot_root has not happened yet.
+        rustix::mount::mount_bind("/dev/null", fd_path(&at))
+    }
+}
+
+/// Binds `path` on itself and remounts it read-only (runc's
+/// `readonlyPath`). Missing paths are skipped.
+fn read_only(root: &OwnedFd, path: &str) -> rustix::io::Result<()> {
+    let Some(at) = existing(root, path)? else {
+        return Ok(());
+    };
+    rustix::mount::mount_bind_recursive(fd_path(&at), fd_path(&at))?;
+    // The fd still names what is under the new mount.
+    let Some(mounted) = existing(root, path)? else {
+        return Err(rustix::io::Errno::NOENT);
+    };
+    rustix::mount::mount_remount(
+        fd_path(&mounted),
+        MountFlags::BIND
+            | MountFlags::RDONLY
+            | MountFlags::NOSUID
+            | MountFlags::NODEV
+            | MountFlags::NOEXEC,
+        "",
+    )
+}
+
 fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
     let o = mount.options().map_err(|e| e.to_string())?;
     let flags = flags(&o);
@@ -299,6 +360,65 @@ fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
         let data = (!o.data.is_empty()).then_some(data.as_c_str());
         rustix::mount::mount(source, fd_path(&at), typ, flags, data).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+/// The last steps before exec, in the order of ADR-004 and runc (#74):
+/// bounding set, user, capability sets, ambient set, no_new_privs, seccomp.
+fn lock_down(config: &Config) -> Result<(), String> {
+    use rustix::thread::{CapabilitySet, CapabilitySets};
+    // Built first: allocation and errors before anything is dropped.
+    let filters = match &config.linux.seccomp {
+        Some(profile) => {
+            let arch = seccomp::Arch::NATIVE.ok_or("seccomp: unsupported architecture")?;
+            seccomp::compile(profile, arch).map_err(|e| format!("seccomp: {e}"))?
+        }
+        None => Vec::new(),
+    };
+    let none = Capabilities::default();
+    let caps = config.process.capabilities.as_ref().unwrap_or(&none);
+    let set = |names: &[String]| {
+        capability::bits(names)
+            .map(CapabilitySet::from_bits_retain)
+            .map_err(|name| format!("unknown capability {name}"))
+    };
+    // Needs CAP_SETPCAP, so before anything else is dropped. Numbers past
+    // the kernel's last capability fail with EINVAL; there is nothing to drop.
+    let bounding = set(&caps.bounding)?;
+    for number in 0..64 {
+        let cap = CapabilitySet::from_bits_retain(1u64 << number);
+        if bounding.contains(cap) {
+            continue;
+        }
+        match rustix::thread::remove_capability_from_bounding_set(cap) {
+            Ok(()) | Err(rustix::io::Errno::INVAL) => {}
+            Err(e) => {
+                return Err(format!(
+                    "drop capability {number} from the bounding set: {e}"
+                ));
+            }
+        }
+    }
+    // Keep the permitted set across setuid, then cut it to what is asked.
+    rustix::thread::set_keep_capabilities(true).map_err(|e| format!("keepcaps: {e}"))?;
+    switch_user(config)?;
+    rustix::thread::set_keep_capabilities(false).map_err(|e| format!("keepcaps: {e}"))?;
+    let sets = CapabilitySets {
+        effective: set(&caps.effective)?,
+        permitted: set(&caps.permitted)?,
+        inheritable: set(&caps.inheritable)?,
+    };
+    rustix::thread::set_capabilities(None, sets).map_err(|e| format!("capset: {e}"))?;
+    for name in &caps.ambient {
+        let cap = set(std::slice::from_ref(name))?;
+        rustix::thread::configure_capability_in_ambient_set(cap, true)
+            .map_err(|e| format!("ambient {name} (needs permitted and inheritable): {e}"))?;
+    }
+    if config.process.no_new_privileges {
+        rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
+    }
+    // Last: from here on only the calls the profile allows, up to exec.
+    seccomp::install(&filters)?;
     Ok(())
 }
 

@@ -17,6 +17,7 @@ thiserror.workspace = true
 nix.workspace = true
 nok-common.workspace = true
 rustix = { workspace = true, features = ["net", "pipe", "thread"] }
+seccompiler.workspace = true
 
 [lints]
 workspace = true

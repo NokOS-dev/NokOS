@@ -1,14 +1,17 @@
 //! Container creation, supervision and cgroup v2 management.
 //!
 //! [`config`] is the container configuration (a subset of the OCI runtime
-//! spec) and [`cgroup`] its limits and statistics. On Linux, [`Runtime`]
+//! spec), [`cgroup`] its limits and statistics [`capability`] and
+//! [`seccomp`] the security defaults. On Linux, [`Runtime`]
 //! creates and controls containers (ADR-004), and [`vault`] talks to
 //! nok-init's vault (ADR-016).
 
+pub mod capability;
 pub mod cgroup;
 pub mod config;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod seccomp;
 #[cfg(target_os = "linux")]
 pub mod vault;
 
