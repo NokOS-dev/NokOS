@@ -28,6 +28,10 @@
 //! nok-image), which unpacks layers and runs a container on overlayfs
 //! (WBS 2.6).
 //!
+//! With `nok.test=recover` it becomes `recover-check` (an example of
+//! nok-runtime), which leaves containers behind, kills itself and then
+//! becomes the real nokd, which finds them again (WBS 2.11).
+//!
 //! With `nok.test=net-dhcp` or `nok.test=net-static` it also becomes the real nokd. A
 //! helper then prints the network settings and how far the clock was set, and, for
 //! DHCP, kills nokd once to test a restart. The test reboots the machine from
@@ -114,6 +118,10 @@ fn main() {
     if words.contains(&"nok.test=unpack") {
         let error = Command::new("/usr/bin/unpack-check").exec();
         panic!("cannot run unpack-check: {error}");
+    }
+    if words.contains(&"nok.test=recover") {
+        let error = Command::new("/usr/bin/recover-check").exec();
+        panic!("cannot run recover-check: {error}");
     }
     if words.contains(&"nok.test=nokd") {
         become_nokd(Some("reboot-later"), &[]);
