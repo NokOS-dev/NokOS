@@ -20,6 +20,7 @@ use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 use super::{ERROR, FIFO};
 use crate::capability;
 use crate::config::{Capabilities, Config, Mount, MountOptions, resolve_executable};
+use crate::seccomp;
 
 /// Host devices bound into the container's `/dev`.
 const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
@@ -363,9 +364,17 @@ fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
 }
 
 /// The last steps before exec, in the order of ADR-004 and runc (#74):
-/// bounding set, user, capability sets, ambient set, no_new_privs.
+/// bounding set, user, capability sets, ambient set, no_new_privs, seccomp.
 fn lock_down(config: &Config) -> Result<(), String> {
     use rustix::thread::{CapabilitySet, CapabilitySets};
+    // Built first: allocation and errors before anything is dropped.
+    let filters = match &config.linux.seccomp {
+        Some(profile) => {
+            let arch = seccomp::Arch::NATIVE.ok_or("seccomp: unsupported architecture")?;
+            seccomp::compile(profile, arch).map_err(|e| format!("seccomp: {e}"))?
+        }
+        None => Vec::new(),
+    };
     let none = Capabilities::default();
     let caps = config.process.capabilities.as_ref().unwrap_or(&none);
     let set = |names: &[String]| {
@@ -408,6 +417,8 @@ fn lock_down(config: &Config) -> Result<(), String> {
     if config.process.no_new_privileges {
         rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
     }
+    // Last: from here on only the calls the profile allows, up to exec.
+    seccomp::install(&filters)?;
     Ok(())
 }
 

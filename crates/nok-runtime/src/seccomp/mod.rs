@@ -6,7 +6,12 @@
 //! a table does not have does not exist on that architecture.
 
 /// An architecture a filter can be built for.
+#[cfg(target_os = "linux")]
+mod filter;
 mod profile;
+
+#[cfg(target_os = "linux")]
+pub(crate) use filter::{compile, install};
 
 pub use profile::runtime_default;
 
