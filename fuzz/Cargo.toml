@@ -13,6 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+nok-common = { path = "../crates/nok-common" }
 nok-image = { path = "../crates/nok-image" }
 
 # Compressed layers for the starting corpus (examples/seeds.rs); the same
@@ -66,6 +67,13 @@ bench = false
 [[bin]]
 name = "unpack"
 path = "fuzz_targets/unpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "init_proto"
+path = "fuzz_targets/init_proto.rs"
 test = false
 doc = false
 bench = false

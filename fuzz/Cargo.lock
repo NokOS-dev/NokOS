@@ -526,6 +526,7 @@ version = "0.0.0"
 dependencies = [
  "flate2",
  "libfuzzer-sys",
+ "nok-common",
  "nok-image",
  "ruzstd",
 ]

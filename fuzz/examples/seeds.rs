@@ -7,6 +7,9 @@ use std::path::Path;
 use std::{env, fs, io};
 
 use flate2::write::GzEncoder;
+use nok_common::init_proto::{
+    Ended, ErrorCode, ExitRecord, ProcessId, Reply, Request, VERSION, encode_reply, encode_request,
+};
 use ruzstd::encoding::CompressionLevel;
 
 const SHA256: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -178,6 +181,57 @@ fn unpack() -> io::Result<Vec<Vec<u8>>> {
     Ok(seeds)
 }
 
+/// One message of every kind, both ways.
+fn init_proto() -> Vec<Vec<u8>> {
+    let process = |pid| ProcessId {
+        pid,
+        start_time: u64::from(pid) << 33,
+    };
+    let record = |pid, ended| ExitRecord {
+        process: process(pid),
+        ended,
+        reaped_ns: 1 << 40,
+    };
+    let requests = [
+        Request::Hello { version: VERSION },
+        Request::Put {
+            key: b"pod/a".to_vec(),
+        },
+        Request::Remove {
+            key: b"pod/a".to_vec(),
+        },
+        Request::List,
+        Request::Exits,
+        Request::AckExits((1..4).map(process).collect()),
+    ];
+    let replies = [
+        Reply::HelloOk {
+            version: VERSION,
+            keys: 4096,
+            exits: 7,
+            dropped: 3,
+        },
+        Reply::Ok,
+        Reply::Err(ErrorCode::Full),
+        Reply::Err(ErrorCode::Other(999)),
+        Reply::Entry { key: b"k".to_vec() },
+        Reply::ExitBatch(vec![record(1, Ended::Code(7)), record(2, Ended::Signal(9))]),
+        Reply::End,
+    ];
+    let mut seeds: Vec<_> = requests
+        .iter()
+        .enumerate()
+        .map(|(i, r)| encode_request(i as u32, r))
+        .collect();
+    seeds.extend(
+        replies
+            .iter()
+            .enumerate()
+            .map(|(i, r)| encode_reply(u32::MAX - i as u32, r)),
+    );
+    seeds
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -199,5 +253,6 @@ fn main() -> io::Result<()> {
     write(dir, "registry_auth", registry_auth())?;
     write(dir, "tar_header", tars())?;
     write(dir, "unpack", unpack()?)?;
+    write(dir, "init_proto", init_proto())?;
     Ok(())
 }
