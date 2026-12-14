@@ -34,6 +34,7 @@ pub use helper::helper_main;
 
 use crate::cgroup::{self, Stats};
 use crate::config::{Config, ConfigError, Resources, check_id};
+use crate::state::{Exit, Status};
 
 /// Where nokd keeps container directories.
 pub const STATE_DIR: &str = "/run/nok/containers";
@@ -72,21 +73,6 @@ pub struct Stdio {
     pub stdin: Option<OwnedFd>,
     pub stdout: Option<OwnedFd>,
     pub stderr: Option<OwnedFd>,
-}
-
-/// How a container's process ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exit {
-    Code(i32),
-    Signal(i32),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Status {
-    /// Ready, waiting for [`Runtime::start`].
-    Created,
-    Running,
-    Stopped,
 }
 
 #[derive(Debug, thiserror::Error)]
