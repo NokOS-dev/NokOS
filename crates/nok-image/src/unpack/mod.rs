@@ -5,6 +5,8 @@ pub mod apply;
 pub mod archive;
 #[cfg(target_os = "linux")]
 mod fsops;
+#[cfg(target_os = "linux")]
+pub mod layers;
 pub mod path;
 pub mod stream;
 pub mod tar;
