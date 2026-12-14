@@ -172,3 +172,49 @@ impl Runtime {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::VERSION;
+
+    #[test]
+    fn keys_name_their_container() {
+        let key = vault_key("web-1", "stdout");
+        assert_eq!(key, "ctr/web-1/stdout");
+        assert_eq!(key_container(key.as_bytes()), Some("web-1"));
+        for other in [&b"ctr/"[..], b"ctr/x", b"pod/x/net", b"", b"ctr\xff/x/y"] {
+            assert_eq!(key_container(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn only_records_of_containers_still_running_are_kept() {
+        let state = |id: &str, pid, status| ContainerState {
+            version: VERSION,
+            id: id.to_owned(),
+            pid,
+            start_time: 50,
+            created: 0,
+            started: None,
+            finished: None,
+            cgroup: format!("/nok/{id}"),
+            status,
+            exit: (status == Status::Stopped).then_some(Exit::Code(0)),
+            oom_killed: false,
+            vault_keys: Vec::new(),
+        };
+        let states = [
+            state("running", 10, Status::Running),
+            state("created", 11, Status::Created),
+            state("stopped", 12, Status::Stopped),
+        ];
+        let id = |pid, start_time| ProcessId { pid, start_time };
+        assert!(pending(&states, id(10, 50)));
+        assert!(pending(&states, id(11, 50)));
+        // Recorded already, a later process with the same pid, a stranger.
+        assert!(!pending(&states, id(12, 50)));
+        assert!(!pending(&states, id(10, 51)));
+        assert!(!pending(&states, id(99, 50)));
+    }
+}
