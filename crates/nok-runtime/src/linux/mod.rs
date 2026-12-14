@@ -18,6 +18,7 @@
 
 mod helper;
 mod init;
+mod supervise;
 
 use std::fs;
 use std::io;
@@ -32,10 +33,12 @@ use rustix::fs::{FileType, Mode, OFlags};
 use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
 pub use helper::helper_main;
+pub use supervise::{key_container, vault_key};
 
 use crate::cgroup::{self, Stats};
 use crate::config::{Config, ConfigError, Resources, check_id};
 use crate::state::{self, ContainerState, Exit, Status, Store, StoreError};
+use crate::vault::VaultError;
 
 /// Where nokd keeps container directories.
 pub const STATE_DIR: &str = "/run/nok/containers";
@@ -100,6 +103,10 @@ pub enum Error {
     Ended(String),
     #[error("container state: {0}")]
     State(#[from] StoreError),
+    #[error("not started by nok-init: there is no vault")]
+    NoVault,
+    #[error(transparent)]
+    Vault(#[from] VaultError),
 }
 
 fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> Error {
@@ -135,6 +142,9 @@ pub struct Container {
     created: u64,
     started_at: Option<u64>,
     finished: Option<u64>,
+    /// Found after a restart: not a child of this process.
+    adopted: bool,
+    vault_keys: Vec<String>,
 }
 
 impl Container {
@@ -173,7 +183,7 @@ impl Container {
             status,
             exit: self.exit,
             oom_killed: self.oom_killed,
-            vault_keys: Vec::new(),
+            vault_keys: self.vault_keys.clone(),
         }
     }
 
@@ -205,6 +215,7 @@ pub struct Runtime {
     cgroups: PathBuf,
     helper: Helper,
     store: Option<Store>,
+    vault: Option<supervise::SharedVault>,
 }
 
 impl Runtime {
@@ -215,6 +226,7 @@ impl Runtime {
             cgroups: cgroups.into(),
             helper,
             store: None,
+            vault: None,
         }
     }
 
@@ -359,6 +371,8 @@ impl Runtime {
             created: unix_now(),
             started_at: None,
             finished: None,
+            adopted: false,
+            vault_keys: Vec::new(),
         };
         let persisted = match start_time {
             Some(_) => self.persist(&container),
@@ -442,6 +456,9 @@ impl Runtime {
         if let Some(exit) = container.exit {
             return Ok(exit);
         }
+        if container.adopted {
+            return self.wait_adopted(container);
+        }
         let status = loop {
             match rustix::process::waitid(WaitId::PidFd(container.pidfd()), WaitIdOptions::EXITED) {
                 Ok(Some(status)) => break status,
@@ -509,6 +526,7 @@ impl Runtime {
         }
         fs::remove_dir_all(&container.dir)
             .map_err(io_error(format!("remove {}", container.dir.display())))?;
+        self.release(&mut container)?;
         // Last: until here a restarted nokd could still find what is left.
         if let Some(store) = &self.store {
             store.remove(&container.id)?;
