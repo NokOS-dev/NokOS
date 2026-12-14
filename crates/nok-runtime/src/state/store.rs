@@ -171,3 +171,7 @@ fn same_id(state: &ContainerState, id: &str) -> Result<(), StateError> {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "store_tests.rs"]
+mod tests;
