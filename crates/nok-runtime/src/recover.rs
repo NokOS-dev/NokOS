@@ -71,3 +71,138 @@ pub fn decide(
         (Probe::Exited | Probe::Gone, None) => Decision::Ended(Exit::Unknown),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::VERSION;
+
+    fn state(status: Status) -> ContainerState {
+        let stopped = status == Status::Stopped;
+        ContainerState {
+            version: VERSION,
+            id: "c".to_owned(),
+            pid: 10,
+            start_time: 500,
+            created: 1,
+            started: (status != Status::Created).then_some(2),
+            finished: None,
+            cgroup: "/nok/c".to_owned(),
+            status,
+            exit: stopped.then_some(Exit::Code(3)),
+            oom_killed: false,
+            vault_keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn observing_a_process() {
+        let cases = [
+            // opened, start time now, ended => probe
+            (true, Some(500), false, Probe::Alive),
+            (true, Some(500), true, Probe::Exited),
+            // The pid was taken by a later process.
+            (true, Some(501), false, Probe::Gone),
+            (true, Some(501), true, Probe::Gone),
+            // Reaped between pidfd_open and reading /proc.
+            (true, None, true, Probe::Gone),
+            (true, None, false, Probe::Gone),
+            // ESRCH.
+            (false, Some(500), false, Probe::Gone),
+            (false, None, false, Probe::Gone),
+        ];
+        for (opened, now, ended, want) in cases {
+            assert_eq!(
+                Probe::observe(opened, now, 500, ended),
+                want,
+                "{opened} {now:?} {ended}"
+            );
+        }
+    }
+
+    /// The table of the issue (#78, part 3), every cell.
+    #[test]
+    fn the_whole_table() {
+        use Decision::*;
+        let code = Some(Exit::Code(7));
+        let killed = Some(Exit::Signal(9));
+        let cases = [
+            // status, probe, record, gave up => decision
+            (Status::Stopped, Probe::Gone, None, false, Keep),
+            (Status::Stopped, Probe::Alive, None, false, Keep),
+            (Status::Stopped, Probe::Gone, code, false, Keep),
+            (Status::Running, Probe::Alive, None, false, Adopt),
+            (Status::Created, Probe::Alive, None, false, Adopt),
+            (Status::Running, Probe::Exited, None, false, AskAgain),
+            (Status::Created, Probe::Exited, None, false, AskAgain),
+            (
+                Status::Running,
+                Probe::Exited,
+                None,
+                true,
+                Ended(Exit::Unknown),
+            ),
+            (
+                Status::Running,
+                Probe::Exited,
+                code,
+                false,
+                Ended(Exit::Code(7)),
+            ),
+            (
+                Status::Running,
+                Probe::Gone,
+                code,
+                false,
+                Ended(Exit::Code(7)),
+            ),
+            (
+                Status::Running,
+                Probe::Gone,
+                killed,
+                false,
+                Ended(Exit::Signal(9)),
+            ),
+            (
+                Status::Created,
+                Probe::Gone,
+                killed,
+                false,
+                Ended(Exit::Signal(9)),
+            ),
+            (
+                Status::Running,
+                Probe::Gone,
+                None,
+                false,
+                Ended(Exit::Unknown),
+            ),
+            (
+                Status::Created,
+                Probe::Gone,
+                None,
+                true,
+                Ended(Exit::Unknown),
+            ),
+        ];
+        for (status, probe, record, gave_up, want) in cases {
+            assert_eq!(
+                decide(&state(status), probe, record, gave_up),
+                want,
+                "{status:?} {probe:?} {record:?} {gave_up}"
+            );
+        }
+    }
+
+    #[test]
+    fn asking_again_always_ends() {
+        for status in [Status::Created, Status::Running] {
+            for probe in [Probe::Exited, Probe::Gone] {
+                assert_ne!(
+                    decide(&state(status), probe, None, true),
+                    Decision::AskAgain
+                );
+            }
+        }
+    }
+}
