@@ -27,6 +27,27 @@ fn reference() -> Vec<Vec<u8>> {
     seeds.into_iter().map(String::into_bytes).collect()
 }
 
+/// The manifest fixtures of nok-image's tests.
+const MANIFESTS: &[&[u8]] = &[
+    include_bytes!("../../crates/nok-image/tests/fixtures/oci-manifest.json"),
+    include_bytes!("../../crates/nok-image/tests/fixtures/oci-index.json"),
+    include_bytes!("../../crates/nok-image/tests/fixtures/docker-manifest.json"),
+    include_bytes!("../../crates/nok-image/tests/fixtures/docker-list.json"),
+    include_bytes!("../../crates/nok-image/tests/fixtures/schema1.json"),
+];
+
+/// Every fixture with every claimed media type (the first byte, see
+/// `fuzz_targets/manifest.rs`).
+fn manifest() -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    for fixture in MANIFESTS {
+        for pick in 0..5u8 {
+            seeds.push([&[pick], *fixture].concat());
+        }
+    }
+    seeds
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -43,5 +64,6 @@ fn main() -> io::Result<()> {
     };
     let dir = Path::new(&dir);
     write(dir, "reference", reference())?;
+    write(dir, "manifest", manifest())?;
     Ok(())
 }
