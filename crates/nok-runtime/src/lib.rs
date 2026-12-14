@@ -12,6 +12,7 @@ pub mod cgroup;
 pub mod config;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod recover;
 pub mod seccomp;
 pub mod state;
 #[cfg(target_os = "linux")]
