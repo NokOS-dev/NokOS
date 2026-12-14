@@ -76,7 +76,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅. `--config-drive`, `--api-port`) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서(열여덟 번 부팅). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서, nokd 강제 종료 뒤 컨테이너 복구. 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask test boot-loop` | 동작: 디스크 이미지를 UEFI로 100번 부팅하고(매번 전원 차단), 디스크를 키운 뒤 5번 더 부팅. STATE 유지 확인, 부팅 단계별 통계(WBS 1.13). e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 필요 (서버에서만) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask rootfs` | 동작 (WBS 1.9): 읽기 전용 루트 파일시스템(erofs)을 `target/image/x86_64`에 만듦. 빌더 안에서 실행 | - |
@@ -378,7 +378,7 @@ nokd가 죽었다 다시 떠도 컨테이너의 출력 파이프와 종료 코�
 - **종료 기록:** 서비스가 아닌 자식을 회수할 때 `WNOWAIT`로 먼저 들여다보고 `/proc/<pid>/stat`의 시작 시각을 읽습니다(`nok_common::proc_stat`). nokd는 (pid, 시작 시각)이 둘 다 같을 때만 자기 컨테이너로 보고, 받은 기록은 모두 ACK합니다.
 - **nokd (`nok_runtime::vault`):**
   - 시작하자마자 소켓을 가져가 CLOEXEC를 켜고, HELLO로 보관량을 로그에 남깁니다.
-  - 이것으로 컨테이너를 되찾는 일은 2.11에서 합니다.
+  - 이것으로 컨테이너를 되찾는 일은 아래 [컨테이너 감독](#컨테이너-감독-wbs-211)에서 합니다.
 - **unsafe (사람 리뷰어 1명 승인 + 다른 AI 리뷰 1회, CLAUDE.md):**
   - `nok_runtime::vault::VaultClient::from_env`: 받은 번호를 `OwnedFd`로 바꿈. 그 전에 `/proc/self/fd`로 열린 소켓인지 확인하고, 한 번만 가져갑니다.
   - nok-runtime init의 `close_range`
@@ -386,6 +386,32 @@ nokd가 죽었다 다시 떠도 컨테이너의 출력 파이프와 종료 코�
   - 단위: 메시지와 `/proc` 해석기, 보관소 상태
   - 소켓 시험: Linux에서만 돕니다.
   - VM `runtime` 사례: `runtime-check`가 컨테이너 파이프를 보관소에 넣고 스스로 SIGKILL합니다. 다시 뜬 뒤 그 파이프와 종료 코드 7을 되찾는지, 잘못된 사용에도 nok-init이 fd를 남기지 않는지 확인합니다.
+
+### 컨테이너 감독 (WBS 2.11)
+
+nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 nokd가 그 컨테이너를 다시 찾습니다. 결정과 이유는 이슈 #78, 바탕은 [ADR-007](adr/007-컨테이너-감독.md)과 [ADR-016](adr/016-nok-init-보관소-프로토콜.md)입니다.
+
+| 단계 | 컨테이너의 부모 | 종료 코드를 얻는 곳 |
+|---|---|---|
+| nokd가 만든 컨테이너 | nokd (시작할 때 child subreaper가 됨) | `waitid(P_PIDFD)` |
+| nokd가 죽은 동안 | nok-init | nok-init가 회수하며 기록 |
+| 새 nokd가 입양한 컨테이너 | 여전히 nok-init | pidfd로 끝을 보고, 보관소 `EXITS`에서 (pid, 시작 시각)으로 찾음 |
+
+- **상태 파일:** `/run/nok/state/containers/<id>.json` (`nok_runtime::state`).
+  - JSON, `version: 1`. id, pid, 시작 시각, 만든·시작한·끝난 시각, cgroup 경로, 상태, 종료(`{"code":n}`, `{"signal":n}`, `"unknown"`), OOM 여부, 보관소 키.
+  - 만들 때·시작할 때·끝날 때 원자적으로 쓰고, 삭제할 때 맨 마지막에 지웁니다.
+  - 해석기는 64KiB 한도, 버전, 필드 모순을 확인하고 panic이 없습니다. 퍼징 대상 등록은 2.7입니다.
+- **복구 (`Runtime::recover`, nokd 시작 때 한 번):**
+  1. 상태 파일을 읽고, 보관소에서 종료 기록과 맡긴 fd를 받습니다.
+  2. 컨테이너마다 `pidfd_open`을 **먼저** 하고 시작 시각을 비교합니다. 맞으면 그 pidfd는 기록된 바로 그 프로세스입니다.
+  3. 판단 표(`nok_runtime::recover::decide`): 살아 있으면 입양, 기록이 있으면 그 종료 코드, 막 끝났는데 기록이 없으면 2초까지 다시 묻고, 그래도 없으면 `unknown`(CRI에서는 255).
+  4. 상태 파일 없는 `/nok/<id>` cgroup, `/run/nok/containers/<id>`, 보관소 키 `ctr/<id>/…`는 지웁니다. 깨진 상태 파일의 컨테이너는 건드리지 않습니다.
+- **종료 기록 ACK:** 상태 파일에 반영한 뒤에 ACK합니다. 아직 끝나지 않은 다른 컨테이너의 기록만 남기고, 나머지(컨테이너가 아닌 고아 프로세스)는 지웁니다.
+- **보관소 키:** `Runtime::keep`이 fd를 `ctr/<id>/<이름>`으로 맡기고 상태에 적습니다. 복구 때 되찾은 fd는 `Recovered::kept`로 돌려줍니다. 파이프를 만들고 읽는 일은 2.12입니다.
+- **nokd:** 입양한 컨테이너마다 블로킹 스레드 하나가 pidfd를 `poll`로 기다립니다. tokio `AsyncFd` 등록은 1.54부터 unsafe라서 쓰지 않습니다. nokd가 컨테이너를 직접 만들게 되면(2.13) 스레드 하나가 모든 pidfd를 보는 방식으로 바꿉니다.
+- **시험:**
+  - 단위: 상태 파일 왕복·고정 형식·깨진 입력, 저장소, 판단 표의 모든 칸, 남겨 둘 종료 기록
+  - VM `recover` 사례: `recover-check`가 컨테이너 넷(계속 도는 것, 곧 코드 7로 끝나는 것, 시작하지 않은 것, 상태 파일 없는 것)을 남기고 스스로 SIGKILL합니다. 다시 뜬 진짜 nokd가 둘을 입양하고, 코드 7을 보관소에서 받고, 남은 cgroup·디렉터리를 지우고, 입양한 컨테이너가 끝나면 코드 9를 기록하는지 확인합니다.
 
 ### 이미지 해석과 콘텐츠 저장소 (WBS 2.4)
 
