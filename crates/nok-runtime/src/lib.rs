@@ -2,20 +2,25 @@
 //!
 //! [`config`] is the container configuration (a subset of the OCI runtime
 //! spec), [`cgroup`] its limits and statistics [`capability`] and
-//! [`seccomp`] the security defaults. On Linux, [`Runtime`]
-//! creates and controls containers (ADR-004), and [`vault`] talks to
-//! nok-init's vault (ADR-016).
+//! [`seccomp`] the security defaults. [`state`] is what nokd writes about each
+//! container to find it again after a restart (WBS 2.11). On Linux,
+//! [`Runtime`] creates and controls containers (ADR-004), and [`vault`] talks
+//! to nok-init's vault (ADR-016).
 
 pub mod capability;
 pub mod cgroup;
 pub mod config;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod recover;
 pub mod seccomp;
+pub mod state;
 #[cfg(target_os = "linux")]
 pub mod vault;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    CGROUP_ROOT, Container, Error, Exit, Helper, Runtime, STATE_DIR, Status, Stdio, helper_main,
+    CGROUP_ROOT, Container, Error, Helper, Recovered, Recovery, Runtime, STATE_DIR, Stdio,
+    helper_main, key_container, vault_key,
 };
+pub use state::{Exit, Status};
