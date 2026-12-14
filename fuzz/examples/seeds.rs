@@ -232,6 +232,21 @@ fn init_proto() -> Vec<Vec<u8>> {
     seeds
 }
 
+/// Shapes of real cgroup v2 files.
+fn cgroup_stats() -> Vec<Vec<u8>> {
+    [
+        "123456789\n",
+        "max\n",
+        "anon 1048576\nfile 2097152\nkernel 65536\nsock 0\nshmem 0\n",
+        "low 0\nhigh 0\nmax 3\noom 1\noom_kill 1\noom_group_kill 0\n",
+        "usage_usec 1000\nuser_usec 600\nsystem_usec 400\nnr_periods 0\nnr_throttled 0\nthrottled_usec 0\n",
+        "some avg10=0.00 avg60=1.50 avg300=100.00 total=12345\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+    ]
+    .map(|s| s.as_bytes().to_vec())
+    .to_vec()
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -254,5 +269,6 @@ fn main() -> io::Result<()> {
     write(dir, "tar_header", tars())?;
     write(dir, "unpack", unpack()?)?;
     write(dir, "init_proto", init_proto())?;
+    write(dir, "cgroup_stats", cgroup_stats())?;
     Ok(())
 }

@@ -15,6 +15,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 nok-common = { path = "../crates/nok-common" }
 nok-image = { path = "../crates/nok-image" }
+nok-runtime = { path = "../crates/nok-runtime" }
 
 # Compressed layers for the starting corpus (examples/seeds.rs); the same
 # versions and features as the workspace.
@@ -74,6 +75,13 @@ bench = false
 [[bin]]
 name = "init_proto"
 path = "fuzz_targets/init_proto.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cgroup_stats"
+path = "fuzz_targets/cgroup_stats.rs"
 test = false
 doc = false
 bench = false
