@@ -21,7 +21,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 
-use crate::util::{render, run, workspace_root};
+use crate::util::{output, render, run, workspace_root};
 
 /// Targets that run side by side; a lane runs its targets one after another
 /// and splits the time between them. Six image parsers get a lane each (the
@@ -137,11 +137,28 @@ fn cargo(root: &Path) -> Result<Command> {
     Ok(cmd)
 }
 
+/// `cargo fuzz <sub>` for the host triple of the nightly. Without
+/// `--target`, cargo-fuzz uses the triple it was itself built for, which is
+/// musl for prebuilt binaries, and ASan does not work with static libc.
+fn cargo_fuzz(root: &Path, sub: &str) -> Result<Command> {
+    let mut rustc = Command::new("rustc");
+    rustc.env("RUSTUP_TOOLCHAIN", toolchain(root)?).arg("-vV");
+    let host = host_triple(&output(rustc)?).context("no host in rustc -vV")?;
+    let mut cmd = cargo(root)?;
+    cmd.args(["fuzz", sub, "--fuzz-dir", "fuzz", "--target", &host]);
+    Ok(cmd)
+}
+
+fn host_triple(rustc_version: &str) -> Option<String> {
+    rustc_version
+        .lines()
+        .find_map(|l| l.strip_prefix("host: "))
+        .map(|h| h.trim().to_owned())
+}
+
 fn build() -> Result<()> {
     let root = workspace_root();
-    let mut cmd = cargo(&root)?;
-    cmd.args(["fuzz", "build", "--fuzz-dir", "fuzz"]);
-    run(cmd)?;
+    run(cargo_fuzz(&root, "build")?)?;
     seeds(&root)
 }
 
@@ -235,8 +252,8 @@ fn fuzz_one(target: &str, seconds: u64) -> Result<Outcome> {
     fs::create_dir_all(out.join("scratch"))?;
     let log_path = out.join("logs").join(format!("{target}.log"));
     let log = File::create(&log_path)?;
-    let mut cmd = cargo(&root)?;
-    cmd.args(["fuzz", "run", "--fuzz-dir", "fuzz", target])
+    let mut cmd = cargo_fuzz(&root, "run")?;
+    cmd.arg(target)
         .arg(&corpus)
         .arg(out.join("seeds").join(target))
         .arg("--")
@@ -296,8 +313,8 @@ fn cmin(target: &str) -> Result<()> {
         eprintln!("{target}: no corpus to shrink");
         return Ok(());
     }
-    let mut cmd = cargo(&root)?;
-    cmd.args(["fuzz", "cmin", "--fuzz-dir", "fuzz", target])
+    let mut cmd = cargo_fuzz(&root, "cmin")?;
+    cmd.arg(target)
         .arg(&corpus)
         .arg("--")
         .args(libfuzzer_flags(target));
@@ -346,6 +363,16 @@ mod tests {
                 .unwrap()
                 .starts_with("nightly-")
         );
+    }
+
+    #[test]
+    fn host_triple_from_rustc() {
+        let text = "rustc 1.102.0-nightly\nbinary: rustc\nhost: x86_64-unknown-linux-gnu\nrelease: 1.102.0\n";
+        assert_eq!(
+            host_triple(text).as_deref(),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(host_triple("rustc 1.0\n"), None);
     }
 
     #[test]
