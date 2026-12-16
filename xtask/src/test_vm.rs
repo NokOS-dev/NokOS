@@ -341,6 +341,8 @@ const CASES: &[Case] = &[
             // Security defaults (WBS 2.10).
             "runtime-check: security root ok",
             "runtime-check: security user ok",
+            // Output to a CRI log with rotation (WBS 2.12).
+            "runtime-check: logs ok",
             // The vault of nok-init (WBS 2.3): the checker kills itself and
             // gets the container's pipe and exit code back after the restart.
             "runtime-check: vault misuse ok",
