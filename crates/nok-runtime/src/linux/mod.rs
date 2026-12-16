@@ -18,6 +18,7 @@
 
 mod helper;
 mod init;
+mod logs;
 mod recovery;
 mod supervise;
 
@@ -149,6 +150,8 @@ pub struct Container {
     /// Found after a restart: not a child of this process.
     adopted: bool,
     vault_keys: Vec<String>,
+    /// The log its output goes to (WBS 2.12).
+    log_path: Option<String>,
 }
 
 impl Container {
@@ -188,7 +191,13 @@ impl Container {
             exit: self.exit,
             oom_killed: self.oom_killed,
             vault_keys: self.vault_keys.clone(),
+            log_path: self.log_path.clone(),
         }
+    }
+
+    /// The log file its output goes to, if any.
+    pub fn log_path(&self) -> Option<&Path> {
+        self.log_path.as_deref().map(Path::new)
     }
 
     /// `None` if the container had already ended when a restarted process
@@ -384,6 +393,7 @@ impl Runtime {
             finished: None,
             adopted: false,
             vault_keys: Vec::new(),
+            log_path: None,
         };
         let persisted = match start_time {
             Some(_) => self.persist(&container),

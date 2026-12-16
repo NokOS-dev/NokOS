@@ -14,6 +14,7 @@ fn running() -> ContainerState {
         exit: None,
         oom_killed: false,
         vault_keys: vec!["ctr/web-1/stdout".to_owned(), "ctr/web-1/stderr".to_owned()],
+        log_path: Some("/var/log/pods/nok-debug_web-1_web-1/web-1/0.log".to_owned()),
     }
 }
 
@@ -59,6 +60,7 @@ fn the_format_is_stable() {
     let state = ContainerState {
         oom_killed: true,
         vault_keys: Vec::new(),
+        log_path: None,
         ..stopped(Exit::Signal(9))
     };
     let expected = serde_json::json!({
@@ -75,6 +77,10 @@ fn the_format_is_stable() {
         "oom_killed": true,
     });
     assert_eq!(json(&state), expected);
+    assert_eq!(
+        json(&running())["log_path"],
+        "/var/log/pods/nok-debug_web-1_web-1/web-1/0.log"
+    );
     assert_eq!(json(&stopped(Exit::Unknown))["exit"], "unknown");
     assert_eq!(
         json(&stopped(Exit::Code(0)))["exit"],
@@ -89,6 +95,8 @@ fn optional_fields_may_be_left_out_and_unknown_ones_are_ignored() {
     let state = decode(bytes).unwrap();
     assert_eq!(state.started, None);
     assert!(state.vault_keys.is_empty() && !state.oom_killed);
+    // Files of nokd before WBS 2.12 have no log.
+    assert_eq!(state.log_path, None);
 }
 
 #[test]
@@ -139,6 +147,12 @@ fn bad_fields_are_refused() {
         ("vault_keys", serde_json::json!([""])),
         ("vault_keys", serde_json::json!(["k".repeat(MAX_KEY + 1)])),
         ("vault_keys", serde_json::json!(vec!["k"; MAX_KEYS + 1])),
+        ("log_path", "".into()),
+        ("log_path", "/".into()),
+        ("log_path", "var/log/pods/a/0.log".into()),
+        ("log_path", "/var/log/pods/../../etc/passwd".into()),
+        ("log_path", format!("/{}", "l".repeat(MAX_LOG_PATH)).into()),
+        ("log_path", 7.into()),
     ];
     for (key, value) in cases {
         let bytes = with(&state, key, value.clone());
@@ -174,6 +188,7 @@ fn the_longest_allowed_values_pass() {
         pid: i32::MAX as u32,
         start_time: u64::MAX,
         vault_keys: vec!["k".repeat(MAX_KEY); MAX_KEYS],
+        log_path: Some(format!("/{}", "l".repeat(MAX_LOG_PATH - 1))),
         ..running()
     };
     assert_eq!(decode(&encode(&state).unwrap()), Ok(state));
