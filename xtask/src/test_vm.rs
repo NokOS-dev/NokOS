@@ -37,7 +37,7 @@ use nok_state::gpt::{self, Guid, NewPartition};
 
 use crate::kernel::Profile;
 use crate::vm::{self, Arch, DirectBoot, Forward};
-use crate::{disk, e2fsprogs, ovmf, rootfs, test_net, test_ntp, test_registry, util};
+use crate::{disk, e2fsprogs, ovmf, rootfs, test_images, test_net, test_ntp, test_registry, util};
 
 /// Messages nok-init prints on startup, in order.
 const EXPECTED: &[&str] = &[
@@ -837,7 +837,12 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         nokctl: &nokctl,
         pki: &pki,
         ntp_port: test_ntp::start()?,
-        registry_port: test_registry::start(&work.join("registry"), &examples.join("vm-check"))?,
+        registry_port: test_registry::start(
+            &work.join("registry"),
+            &examples.join("vm-check"),
+            // Fetched once into the cache of the runner, then only verified.
+            &test_images::prepare(&util::cache_dir()?.join("test-images"))?,
+        )?,
         image: &image,
         firmware: (&firmware.0, &firmware.1),
     };

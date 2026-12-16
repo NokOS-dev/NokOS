@@ -5,16 +5,19 @@
 //!
 //! It serves [`REPOSITORY`]:[`TAG`]: one plain tar layer with the `vm-check`
 //! example of nok-runtime as `/bin/check`, whose `payload` modes the test
-//! runs (`sleep` by default).
+//! runs (`sleep` by default). Besides it, the public images of
+//! [`crate::test_images`] (WBS 2.14) under their Docker Hub paths, from the
+//! cache.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
+use crate::test_images::CachedImage;
 use crate::util;
 
 /// The registry name the VM uses; its mirror is this server.
@@ -25,13 +28,20 @@ const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
 
+/// Where a blob's bytes are.
+enum Content {
+    Bytes(Vec<u8>),
+    /// A blob of the cache of [`crate::test_images`], streamed from its file.
+    File(PathBuf),
+}
+
 /// One content-addressed blob.
 struct Blob {
     digest: String,
     /// Sent as the `Content-Type`; empty for blobs that are not manifests.
     media_type: String,
     size: u64,
-    bytes: Vec<u8>,
+    content: Content,
 }
 
 impl Blob {
@@ -43,7 +53,7 @@ impl Blob {
             digest,
             media_type: media_type.to_owned(),
             size: bytes.len() as u64,
-            bytes,
+            content: Content::Bytes(bytes),
         })
     }
 
@@ -100,10 +110,7 @@ fn check_image(work: &Path, check: &[u8]) -> Result<Repository> {
     let config = Blob::new(work, CONFIG, config.into_bytes())?;
     let manifest = format!(
         r#"{{"schemaVersion":2,"mediaType":"{MANIFEST}","config":{{"mediaType":"{CONFIG}","digest":"{}","size":{}}},"layers":[{{"mediaType":"{LAYER}","digest":"{}","size":{}}}]}}"#,
-        config.digest,
-        config.bytes.len(),
-        layer.digest,
-        layer.bytes.len()
+        config.digest, config.size, layer.digest, layer.size
     );
     let manifest = Blob::new(work, MANIFEST, manifest.into_bytes())?;
     Ok(Repository {
@@ -113,12 +120,33 @@ fn check_image(work: &Path, check: &[u8]) -> Result<Repository> {
     })
 }
 
+/// A public image of the cache, by its pinned tag and index digest.
+fn cached(image: &CachedImage) -> Repository {
+    let pinned = image.pinned;
+    Repository {
+        name: pinned.repository.to_owned(),
+        tags: vec![(pinned.tag.to_owned(), pinned.index.to_owned())],
+        blobs: image
+            .blobs
+            .iter()
+            .map(|blob| Blob {
+                digest: blob.digest.clone(),
+                media_type: blob.media_type.clone(),
+                size: blob.size,
+                content: Content::File(blob.path.clone()),
+            })
+            .collect(),
+    }
+}
+
 /// Builds the image from `check` (a static x86_64 binary) and starts the
-/// server; returns its port. It runs until xtask ends.
-pub fn start(work: &Path, check: &Path) -> Result<u16> {
+/// server with it and `images`; returns its port. It runs until xtask ends.
+pub fn start(work: &Path, check: &Path, images: &[CachedImage]) -> Result<u16> {
     fs::create_dir_all(work)?;
     let check = fs::read(check).with_context(|| format!("read {}", check.display()))?;
-    let repositories = Arc::new(vec![check_image(work, &check)?]);
+    let mut repositories = vec![check_image(work, &check)?];
+    repositories.extend(images.iter().map(cached));
+    let repositories = Arc::new(repositories);
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     std::thread::spawn(move || {
@@ -185,7 +213,13 @@ fn serve(mut stream: TcpStream, repositories: &[Repository]) -> Result<()> {
             );
             stream.write_all(head("200 OK", blob.size, &extra).as_bytes())?;
             if method != "HEAD" {
-                stream.write_all(&blob.bytes)?;
+                match &blob.content {
+                    Content::Bytes(bytes) => stream.write_all(bytes)?,
+                    Content::File(path) => {
+                        let mut file = fs::File::open(path)?;
+                        std::io::copy(&mut file, &mut stream)?;
+                    }
+                }
             }
         }
         Some(None) => stream.write_all(head("200 OK", 0, "").as_bytes())?,
@@ -215,7 +249,21 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         let check = work.join("check");
         fs::write(&check, b"\x7fELF not really").unwrap();
-        let port = start(&work, &check).unwrap();
+        let layer = work.join("cached-layer");
+        fs::write(&layer, b"from the cache").unwrap();
+        let cached = CachedImage {
+            pinned: &crate::test_images::NGINX,
+            blobs: vec![crate::test_images::CachedBlob {
+                digest: "sha256:abc".to_owned(),
+                media_type: String::new(),
+                path: layer,
+                size: 14,
+            }],
+        };
+        let port = start(&work, &check, &[cached]).unwrap();
+        let blob = get(port, "/v2/library/nginx/blobs/sha256:abc");
+        assert!(blob.starts_with("HTTP/1.1 200"), "{blob}");
+        assert!(blob.ends_with("\r\n\r\nfrom the cache"), "{blob}");
         assert!(get(port, "/v2/").starts_with("HTTP/1.1 200"));
         let manifest = get(port, &format!("/v2/{REPOSITORY}/manifests/{TAG}"));
         assert!(manifest.starts_with("HTTP/1.1 200"), "{manifest}");
@@ -241,7 +289,7 @@ mod tests {
             digest: digest.to_owned(),
             media_type: media_type.to_owned(),
             size: 0,
-            bytes: Vec::new(),
+            content: Content::Bytes(Vec::new()),
         };
         let repositories = [Repository {
             name: "library/x".to_owned(),
