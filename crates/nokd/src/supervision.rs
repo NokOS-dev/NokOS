@@ -3,9 +3,10 @@
 //! nokd is a child subreaper: a container's init becomes its child once the
 //! helper exits. When nokd dies, the containers go to nok-init and keep
 //! running. At start, nokd finds the containers an earlier nokd left
-//! ([`Runtime::recover`]) and watches the adopted ones through their pidfd;
-//! their exit comes from nok-init's vault. Their output pipes, kept in the
-//! vault, are copied on into the same log files (WBS 2.12), also those of
+//! ([`Runtime::recover`]); the containers of the node
+//! (`crate::containers::node`) watch the adopted ones through their pidfd,
+//! and their exit comes from nok-init's vault. Their output pipes, kept in
+//! the vault, are copied on into the same log files (WBS 2.12), also those of
 //! containers that ended while nokd was down: their pipes still hold output.
 
 use std::path::{Path, PathBuf};
@@ -24,44 +25,43 @@ pub fn become_subreaper() -> std::io::Result<()> {
     Ok(())
 }
 
-/// The runtime of nokd. When `recover` is set, finds the containers an
-/// earlier nokd left and watches the adopted ones until they end.
-pub async fn start(vault: Option<VaultClient>, recover: bool) -> Runtime {
+/// The runtime of nokd. When `recover` is set, also the containers an
+/// earlier nokd left: adopted ones that still run or wait to start, and
+/// ended ones with their exit.
+pub async fn start(vault: Option<VaultClient>, recover: bool) -> (Runtime, Vec<Container>) {
     let mut runtime = Runtime::system();
     if let Some(vault) = vault {
         runtime = runtime.with_vault(vault);
     }
     if !recover {
-        return runtime;
+        return (runtime, Vec::new());
     }
     let recovering = runtime.clone();
     let recovery = match tokio::task::spawn_blocking(move || recovering.recover()).await {
         Ok(Ok(recovery)) => recovery,
         Ok(Err(e)) => {
             tracing::error!("supervision: recovery failed: {e}");
-            return runtime;
+            return (runtime, Vec::new());
         }
         Err(e) => {
             tracing::error!("supervision: recovery failed: {e}");
-            return runtime;
+            return (runtime, Vec::new());
         }
     };
-    let (adopted, copies) = report(recovery);
+    let (containers, copies) = report(recovery);
     for (id, path, output) in copies {
         tokio::task::spawn_blocking(move || copy_output(&id, &path, output));
     }
-    for container in adopted {
-        tokio::spawn(watch(runtime.clone(), container));
-    }
-    runtime
+    (runtime, containers)
 }
 
-/// Logs what recovery found; returns the adopted containers and the outputs
-/// to copy on.
+/// Logs what recovery found; returns the containers and the outputs to copy
+/// on.
 fn report(recovery: Recovery) -> (Vec<Container>, Vec<Copy>) {
     let found = recovery.containers.len();
-    let mut adopted = Vec::new();
+    let mut containers = Vec::new();
     let mut copies = Vec::new();
+    let mut adopted = 0;
     let mut ended = 0;
     for recovered in recovery.containers {
         let container = recovered.container;
@@ -83,7 +83,7 @@ fn report(recovery: Recovery) -> (Vec<Container>, Vec<Copy>) {
                 };
                 let pid = container.pid().as_raw_nonzero();
                 tracing::info!("container {id}: adopted ({status}), pid {pid}");
-                adopted.push(container);
+                adopted += 1;
             }
             (Decision::Ended(_), Some(exit)) => {
                 ended += 1;
@@ -92,6 +92,7 @@ fn report(recovery: Recovery) -> (Vec<Container>, Vec<Copy>) {
             (_, Some(exit)) => tracing::info!("container {id}: stopped earlier, {exit}"),
             (decision, None) => tracing::warn!("container {id}: {decision:?} without an exit"),
         }
+        containers.push(container);
     }
     for broken in &recovery.broken {
         tracing::error!("supervision: {}: {}; left alone", broken.name, broken.error);
@@ -103,10 +104,9 @@ fn report(recovery: Recovery) -> (Vec<Container>, Vec<Copy>) {
         tracing::info!("supervision: removed {what} (no state file)");
     }
     tracing::info!(
-        "supervision: {found} containers found, {} adopted, {ended} ended while nokd was down",
-        adopted.len()
+        "supervision: {found} containers found, {adopted} adopted, {ended} ended while nokd was down"
     );
-    (adopted, copies)
+    (containers, copies)
 }
 
 /// Copies a container's output into its log at `path` until the container
@@ -140,21 +140,5 @@ pub fn copy_output(id: &str, path: &Path, output: Output) {
             copied.dropped
         ),
         Err(e) => tracing::error!("container {id}: copying its output: {e}"),
-    }
-}
-
-/// Waits for an adopted container to end and records its exit.
-///
-/// [`Runtime::wait`] polls the pidfd in a blocking thread, one per adopted
-/// container. Registering the pidfd with tokio (`AsyncFd`) would need
-/// `unsafe` since tokio 1.54; one thread polling all pidfds can replace this
-/// when nokd starts its own containers (WBS 2.13).
-async fn watch(runtime: Runtime, mut container: Container) {
-    let id = container.id().to_owned();
-    let waited = tokio::task::spawn_blocking(move || runtime.wait(&mut container)).await;
-    match waited {
-        Ok(Ok(exit)) => tracing::info!("container {id}: ended, {exit}"),
-        Ok(Err(e)) => tracing::error!("container {id}: {e}"),
-        Err(e) => tracing::error!("container {id}: {e}"),
     }
 }

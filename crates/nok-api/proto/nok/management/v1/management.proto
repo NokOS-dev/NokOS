@@ -15,6 +15,23 @@ service ManagementService {
   rpc PowerOff(PowerOffRequest) returns (PowerOffResponse);
   // Role: reader. The boot stages of the current boot so far.
   rpc GetBootTimeline(GetBootTimelineRequest) returns (GetBootTimelineResponse);
+
+  // Debug containers (WBS 2.13). Every change is in the audit log.
+
+  // Role: admin. Downloads an image and unpacks its layers. The one message
+  // comes when the image is ready, however long that takes.
+  rpc PullImage(PullImageRequest) returns (stream PullImageResponse);
+  // Role: admin. Creates and starts a container from a pulled image.
+  rpc RunContainer(RunContainerRequest) returns (RunContainerResponse);
+  // Role: reader.
+  rpc ListContainers(ListContainersRequest) returns (ListContainersResponse);
+  // Role: admin. Sends SIGTERM and returns; SIGKILL follows after the
+  // timeout. ListContainers tells when it has stopped.
+  rpc StopContainer(StopContainerRequest) returns (StopContainerResponse);
+  // Role: admin. Only a stopped container; also removes its root filesystem.
+  rpc RemoveContainer(RemoveContainerRequest) returns (RemoveContainerResponse);
+  // Role: reader. Standard output and error of a container.
+  rpc ContainerLogs(ContainerLogsRequest) returns (stream ContainerLogsResponse);
 }
 
 message GetVersionRequest {}
@@ -79,4 +96,110 @@ message GetBootTimelineResponse {
   // When the kernel started, in nanoseconds since 1970-01-01 UTC by the node
   // clock.
   int64 boot_unix_ns = 4;
+}
+
+message PullImageRequest {
+  // Such as "docker.io/library/busybox:1.37" or "busybox@sha256:...".
+  string image = 1;
+}
+
+message PullImageResponse {
+  // The normalized name.
+  string image = 1;
+  // Digest of the manifest chosen for this node.
+  string digest = 2;
+}
+
+enum Network {
+  // No network: only the loopback interface.
+  NETWORK_NONE = 0;
+  // The node's network.
+  NETWORK_HOST = 1;
+}
+
+message RunContainerRequest {
+  // The container ID: 1 to 64 of A-Z a-z 0-9 _ . -
+  string id = 1;
+  // A pulled image.
+  string image = 2;
+  // Replaces the image's Cmd; its Entrypoint stays.
+  repeated string args = 3;
+  // KEY=VALUE, over the image's Env.
+  repeated string env = 4;
+  // "uid" or "uid:gid"; empty takes the image's User, else 0.
+  string user = 5;
+  // 0 means no limit.
+  uint64 memory_bytes = 6;
+  // CPU time in thousandths of a CPU; 0 means no limit.
+  uint32 cpu_millis = 7;
+  // Most processes at once; 0 means no limit.
+  uint32 pids = 8;
+  Network network = 9;
+}
+
+message RunContainerResponse {
+  // Of the container's first process, as seen by the node.
+  uint32 pid = 1;
+}
+
+message ListContainersRequest {}
+
+enum ContainerStatus {
+  CONTAINER_STATUS_UNSPECIFIED = 0;
+  CONTAINER_STATUS_CREATED = 1;
+  CONTAINER_STATUS_RUNNING = 2;
+  CONTAINER_STATUS_EXITED = 3;
+}
+
+message Container {
+  string id = 1;
+  // Empty for a container not made through this API.
+  string image = 2;
+  ContainerStatus status = 3;
+  uint32 pid = 4;
+  // Unix times in seconds; 0 if it has not happened.
+  uint64 created = 5;
+  uint64 started = 6;
+  uint64 finished = 7;
+  // How it ended, once exited: one of these.
+  oneof exit {
+    int32 exit_code = 8;
+    int32 signal = 9;
+    // It ended while no nokd watched and its status was lost.
+    bool unknown = 10;
+  }
+  bool oom_killed = 11;
+  repeated string command = 12;
+  Network network = 13;
+}
+
+message ListContainersResponse {
+  // By ID.
+  repeated Container containers = 1;
+}
+
+message StopContainerRequest {
+  string id = 1;
+  // Seconds between SIGTERM and SIGKILL, at most 300; 0 means 10.
+  uint32 timeout_seconds = 2;
+}
+
+message StopContainerResponse {}
+
+message RemoveContainerRequest {
+  string id = 1;
+}
+
+message RemoveContainerResponse {}
+
+message ContainerLogsRequest {
+  string id = 1;
+  // How many past lines to send first, at most 10000. 0 means 100.
+  uint32 tail_lines = 2;
+  // Keep sending new lines. The server ends the stream after one hour.
+  bool follow = 3;
+}
+
+message ContainerLogsResponse {
+  string line = 1;
 }

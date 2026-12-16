@@ -99,6 +99,12 @@ network:
   # ipv4: { address: 10.0.0.5/24, gateway: 10.0.0.1, dns: [10.0.0.2] }
 time:
   servers: [time.example.com]    # 세 개까지
+registries:                      # 이미지 받기 (WBS 2.13)
+  mirrors:                       # 레지스트리별로 먼저 시도할 곳, 적힌 순서대로
+    docker.io: ["https://mirror.example.com"]
+  insecure: ["10.0.0.9:5000"]    # 평문 HTTP를 허용할 호스트 (http:// 미러는 여기 있어야 함)
+  auth:                          # 호스트나 레지스트리 이름별 로그인
+    ghcr.io: { username: bot, password: "..." }
 ```
 
 ```sh
@@ -260,6 +266,27 @@ nokctl --node 127.0.0.1 reboot                   # 노드 주소를 입력해야
 nokctl --node 127.0.0.1 poweroff --yes           # 묻지 않고 실행 (자동화용)
 ```
 
+디버그 컨테이너(WBS 2.13)는 바꾸는 명령에 admin 인증서가 필요합니다. `ps`와 `logs`는 reader로 됩니다. 모든 요청은 노드의 감사 로그(`logs nokd`)에 남습니다.
+
+```sh
+nokctl --node 127.0.0.1 pull busybox:1.37                        # 받고 레이어까지 풂
+nokctl --node 127.0.0.1 run --name dbg busybox:1.37 sleep 3600   # 시작하고 ID를 출력
+nokctl --node 127.0.0.1 run --network host --memory 256m --cpus 0.5 -e A=1 busybox:1.37 ip addr
+nokctl --node 127.0.0.1 ps                                       # CONTAINER IMAGE STATUS PID COMMAND
+nokctl --node 127.0.0.1 stop dbg --timeout 5                     # SIGTERM, 5초 뒤 SIGKILL, 멈출 때까지 기다림
+nokctl --node 127.0.0.1 rm dbg                                   # 끝난 컨테이너와 그 파일을 지움
+nokctl --node 127.0.0.1 logs dbg --tail 20 -f                   # 마지막 20줄, 그다음 새 줄을 컨테이너가 끝날 때까지
+```
+
+| 항목 | 내용 |
+|---|---|
+| 이미지 | 먼저 `pull`해야 `run`이 됩니다. 레지스트리·미러·인증 정보는 머신 설정 `registries:`([4절](#4-설정-드라이브)) |
+| 네트워크 | `none`(기본, lo만) 또는 `host`(노드 네트워크) |
+| 사용자 | `-u uid[:gid]` 숫자만. 없으면 이미지의 `User`(숫자일 때) 또는 root |
+| 보안 | containerd 기본 capability, no_new_privs, RuntimeDefault seccomp, `/proc`·`/sys` 가림 |
+| 이름 | 1~64자 `A-Z a-z 0-9 _ . -`. `kernel`, `nok-init`, `nokd`는 노드 로그 이름이라 쓸 수 없음. 노드당 32개까지 |
+| 출력 | 표준 출력·오류가 CRI 로그 `/var/log/pods/nok-debug_<이름>_<이름>/<이름>/0.log`에 쌓임(WBS 2.12, 크기 회전). `rm`이 함께 지움 |
+
 | 옵션 | 기본값 |
 |---|---|
 | `--node` | 없음. `host`, `host:port`, `IPv6`, `[IPv6]:port`. 기본 포트 50443 |
@@ -294,7 +321,7 @@ booted 2026-12-10 04:20:11 UTC by the node clock, boot id 3f2a…
 
 (값은 `disk-pki` 시험의 한 예입니다.) 단계의 뜻은 [개발 가이드](development.md#부팅-타임라인-wbs-112)에 있습니다.
 
-**시험:** `test vm`의 `net-dhcp`, `disk-pki`, `disk-pki-kept`가 nokctl로 `version`, `logs`, `boot-timeline`, 권한 거부, `reboot`를 확인합니다.
+**시험:** `test vm`의 `net-dhcp`, `disk-pki`, `disk-pki-kept`가 nokctl로 `version`, `logs`, `boot-timeline`, 권한 거부, `reboot`를 확인합니다. `ctr`은 시험용 레지스트리에서 `pull` → `run` → `ps` → `stop` → `rm`과 reader·operator의 거부를 확인합니다.
 
 ## 9. 시험
 
@@ -303,7 +330,7 @@ VM 시험은 KVM이 있는 빌드 서버(`nokos-ci`)에서 GitHub Actions로만 
 | 워크플로 | 실행 | 내용 | 시간 |
 |---|---|---|---|
 | `ci.yml` | 모든 PR, `main` 푸시 | fmt, clippy, 단위 시험, cargo-deny, musl 빌드 | 몇 분 |
-| `kvm.yml` | `main` 푸시, 수동 | 빌드 전체, 재현 빌드 확인, `test vm`(18번 부팅) | 약 13분 |
+| `kvm.yml` | `main` 푸시, 수동 | 빌드 전체, 재현 빌드 확인, `test vm`(22번 부팅) | 약 13분 |
 | `boot-loop.yml` | 수동만 | 디스크 이미지를 100번 부팅, 디스크를 키우고 5번 더 | 약 30분 |
 
 ```sh

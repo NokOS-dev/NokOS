@@ -27,6 +27,8 @@ use crate::server;
 use crate::service::{Management, StreamSlots};
 use crate::test_pki::{client_san, make_ca, make_cert};
 
+mod containers;
+
 const DEADLINE: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Default)]
@@ -49,6 +51,7 @@ struct Node {
     dir: PathBuf,
     port: u16,
     power: FakePower,
+    containers: Arc<containers::FakeContainers>,
     logs: LogBuffer,
     stop: watch::Sender<bool>,
     server: tokio::task::JoinHandle<()>,
@@ -78,6 +81,7 @@ impl Node {
             900_000_000
         });
         boot.record(stage::NOKD_START, "test");
+        let fake = Arc::new(containers::FakeContainers::default());
         let service = Management {
             power: power.clone(),
             logs: logs.clone(),
@@ -85,6 +89,7 @@ impl Node {
             stopping: stopping.clone(),
             streams: StreamSlots::default(),
             boot: Arc::new(boot),
+            containers: fake.clone(),
         };
         let server = tokio::spawn(async move {
             server::serve(listener, tls, service, stopping)
@@ -95,6 +100,7 @@ impl Node {
             dir,
             port,
             power,
+            containers: fake,
             logs,
             stop,
             server,

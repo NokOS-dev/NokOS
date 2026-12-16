@@ -37,7 +37,7 @@ use nok_state::gpt::{self, Guid, NewPartition};
 
 use crate::kernel::Profile;
 use crate::vm::{self, Arch, DirectBoot, Forward};
-use crate::{disk, e2fsprogs, ovmf, rootfs, test_net, test_ntp, util};
+use crate::{disk, e2fsprogs, ovmf, rootfs, test_net, test_ntp, test_registry, util};
 
 /// Messages nok-init prints on startup, in order.
 const EXPECTED: &[&str] = &[
@@ -427,6 +427,31 @@ const CASES: &[Case] = &[
             "copying its output",
         ],
     },
+    // Debug containers through the management API (WBS 2.13): nokctl from
+    // outside pulls from the registry of the test (a mirror in the machine
+    // configuration), runs, lists, stops and removes containers.
+    Case {
+        name: "ctr",
+        var: IN_MEMORY,
+        service: &["nokd started", "management API listening"],
+        messages: &[
+            "container seven: ended, exit code 7",
+            "container hostnet: ended, exit code 7",
+            "container talk: ended, exit code 7",
+            "container sleeper: did not stop in time, killing it",
+            "container sleeper: ended, signal 9",
+        ],
+        end: None,
+        outside: Some("10.0.2.15/24"),
+        state: None,
+        image: None,
+        rdinit: Some("/tmpfs-root"),
+        absent: &[
+            "containers: ",
+            "cannot watch it",
+            "registry settings are not used",
+        ],
+    },
     Case {
         name: "state-new",
         var: &[
@@ -662,6 +687,14 @@ const DRIVES: &[Drive] = &[
         pki: true,
     },
     Drive {
+        name: "ctr",
+        config: "version: 1\n\
+         time:\n  servers: [\"10.0.2.2:@NTP@\"]\n\
+         registries:\n  mirrors:\n    test.local: [\"http://10.0.2.2:@REG@\"]\n\
+         \x20 insecure: [\"10.0.2.2:@REG@\"]\n",
+        pki: false,
+    },
+    Drive {
         name: "disk-pki-kept",
         config: TEST_TIME,
         pki: false,
@@ -804,6 +837,7 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         nokctl: &nokctl,
         pki: &pki,
         ntp_port: test_ntp::start()?,
+        registry_port: test_registry::start(&work.join("registry"), &examples.join("vm-check"))?,
         image: &image,
         firmware: (&firmware.0, &firmware.1),
     };
@@ -835,6 +869,8 @@ struct Files<'a> {
     pki: &'a Path,
     /// Of [`test_ntp`], which every boot may use.
     ntp_port: u16,
+    /// Of [`test_registry`], for the `ctr` boot.
+    registry_port: u16,
     /// Disk image of `cargo xtask disk`, only read.
     image: &'a Path,
     /// OVMF code and the template of its variable store.
@@ -868,7 +904,10 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         .iter()
         .find(|drive| drive.name == case.name)
         .map(|drive| {
-            let config = drive.config.replace("@NTP@", &files.ntp_port.to_string());
+            let config = drive
+                .config
+                .replace("@NTP@", &files.ntp_port.to_string())
+                .replace("@REG@", &files.registry_port.to_string());
             config_drive(
                 files.work,
                 case.name,
@@ -933,7 +972,11 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             && missing_of(&[EXPECTED, case.service], &read_lossy(&log)).is_none()
         {
             to_check = None;
-            checked = outside.check(address);
+            checked = if case.name == "ctr" {
+                outside.containers()
+            } else {
+                outside.check(address)
+            };
             if checked.is_err() {
                 let _ = child.kill();
             }

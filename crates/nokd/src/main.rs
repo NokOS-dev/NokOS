@@ -14,6 +14,7 @@ use clap::Parser;
 use nok_common::boot::stage;
 use nok_config::MachineConfig;
 use nok_telemetry::LogBuffer;
+use nokd::containers::{Containers, Unsupported};
 use nokd::network::NetworkArgs;
 use nokd::{boot, machine, pki, power, server, service};
 use tokio::net::TcpListener;
@@ -80,7 +81,7 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     boot.record(stage::NOKD_START, env!("CARGO_PKG_VERSION"));
     // The runtime keeps the vault open while nokd runs: nok-init closes its
     // end when this one closes.
-    let _runtime = containers(vault_hello(vault).await).await;
+    let (_runtime, node) = containers(vault_hello(vault).await).await;
 
     let given = pki::Paths {
         ca: args.ca.clone(),
@@ -90,6 +91,8 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     // The configuration drive is read once, before the management API opens,
     // so that its certificates are used from the start.
     let (config, pki_paths) = prepare(given).await;
+    let registries = config.as_ref().and_then(|c| c.registries.clone());
+    let containers = node.open(registries).await;
 
     let (stop, stopping) = watch::channel(false);
     let network = tokio::spawn(network(
@@ -98,7 +101,16 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
         boot.clone(),
         stopping.clone(),
     ));
-    let api = tokio::spawn(management_api(args.listen, pki_paths, logs, boot, stopping));
+    let api = tokio::spawn(management_api(
+        args.listen,
+        pki_paths,
+        ApiParts {
+            logs,
+            boot,
+            containers,
+        },
+        stopping,
+    ));
     tokio::select! {
         _ = term.recv() => {}
         _ = int.recv() => {}
@@ -179,9 +191,12 @@ async fn vault_hello(_vault: VaultStart) -> Option<()> {
 }
 
 /// Becomes the containers' subreaper and, when started by nok-init, finds
-/// the containers an earlier nokd left (WBS 2.11).
+/// the containers an earlier nokd left (WBS 2.11). Returns the runtime and
+/// what opens the node's containers once the machine configuration is read.
 #[cfg(target_os = "linux")]
-async fn containers(vault: Option<nok_runtime::vault::VaultClient>) -> nok_runtime::Runtime {
+async fn containers(
+    vault: Option<nok_runtime::vault::VaultClient>,
+) -> (nok_runtime::Runtime, NodeStart) {
     if let Err(e) = nokd::supervision::become_subreaper() {
         tracing::error!("supervision: cannot become a child subreaper: {e}");
     }
@@ -189,12 +204,66 @@ async fn containers(vault: Option<nok_runtime::vault::VaultClient>) -> nok_runti
     if !by_init {
         tracing::info!("supervision: not started by nok-init: no containers to recover");
     }
-    nokd::supervision::start(vault, by_init).await
+    let (runtime, found) = nokd::supervision::start(vault, by_init).await;
+    let start = NodeStart {
+        runtime: by_init.then(|| runtime.clone()),
+        found,
+    };
+    (runtime, start)
 }
 
 /// No containers outside Linux.
 #[cfg(not(target_os = "linux"))]
-async fn containers(_vault: Option<()>) {}
+async fn containers(_vault: Option<()>) -> ((), NodeStart) {
+    ((), NodeStart)
+}
+
+/// The debug containers of the management API, once opened (WBS 2.13).
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct NodeStart {
+    /// `None` when not started by nok-init: a nokd started by hand leaves
+    /// `/var/lib/nok` alone.
+    runtime: Option<nok_runtime::Runtime>,
+    found: Vec<nok_runtime::Container>,
+}
+
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct NodeStart;
+
+impl NodeStart {
+    #[cfg(target_os = "linux")]
+    async fn open(self, registries: Option<nok_config::Registries>) -> Arc<dyn Containers> {
+        use nokd::containers::node::{Node, Shared};
+        let Some(runtime) = self.runtime else {
+            tracing::info!("containers: not started by nok-init: the management API runs none");
+            return Arc::new(Unsupported);
+        };
+        let settings =
+            nokd::containers::registry::settings(registries.as_ref()).unwrap_or_else(|e| {
+                tracing::error!("{e}; the registry settings are not used");
+                Default::default()
+            });
+        let found = self.found;
+        match tokio::task::spawn_blocking(move || Node::start(runtime, found, settings)).await {
+            Ok(Ok(node)) => Arc::new(Shared(node)),
+            Ok(Err(e)) => {
+                tracing::error!("containers: {e}");
+                Arc::new(Unsupported)
+            }
+            Err(e) => {
+                tracing::error!("containers: {e}");
+                Arc::new(Unsupported)
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn open(self, _registries: Option<nok_config::Registries>) -> Arc<dyn Containers> {
+        Arc::new(Unsupported)
+    }
+}
 
 /// The machine configuration and the certificates of the management API. Only
 /// nokd started by nok-init reads the configuration drive.
@@ -298,13 +367,12 @@ async fn record_time_sync(mut synced: watch::Receiver<bool>, boot: &boot::Record
 async fn management_api(
     listen: SocketAddr,
     paths: pki::Paths,
-    logs: LogBuffer,
-    boot: Arc<boot::Recorder>,
+    parts: ApiParts,
     mut stopping: watch::Receiver<bool>,
 ) {
     let mut last_error = String::new();
     while !*stopping.borrow() {
-        if let Err(e) = open_api(listen, &paths, &logs, &boot, &stopping).await {
+        if let Err(e) = open_api(listen, &paths, &parts, &stopping).await {
             let error = format!("{e:#}");
             // Logged once for each new problem, not at every retry.
             if error != last_error {
@@ -316,25 +384,33 @@ async fn management_api(
     }
 }
 
+/// What the management API serves besides power requests.
+#[derive(Debug)]
+struct ApiParts {
+    logs: LogBuffer,
+    boot: Arc<boot::Recorder>,
+    containers: Arc<dyn Containers>,
+}
+
 async fn open_api(
     listen: SocketAddr,
     paths: &pki::Paths,
-    logs: &LogBuffer,
-    boot: &Arc<boot::Recorder>,
+    parts: &ApiParts,
     stopping: &watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let tls = pki::load(paths)?;
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("listen on {listen}"))?;
-    boot.record(stage::API_OPEN, &listen.to_string());
+    parts.boot.record(stage::API_OPEN, &listen.to_string());
     let service = service::Management {
         power: power::NokInit,
-        logs: logs.clone(),
+        logs: parts.logs.clone(),
         kmsg: PathBuf::from("/dev/kmsg"),
         stopping: stopping.clone(),
         streams: service::StreamSlots::default(),
-        boot: boot.clone(),
+        boot: parts.boot.clone(),
+        containers: Arc::clone(&parts.containers),
     };
     server::serve(listener, tls, service, stopping.clone())
         .await
