@@ -6,6 +6,7 @@
 //! (`crate::service`) talks to a [`Containers`]: on Linux the node itself
 //! (`node`), elsewhere [`Unsupported`], and a fake in tests.
 
+pub mod record;
 pub mod registry;
 pub mod request;
 pub mod spec;
