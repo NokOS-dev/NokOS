@@ -7,11 +7,13 @@
 
 pub mod entry;
 mod file;
+mod read;
 pub mod time;
 
 use std::path::PathBuf;
 
 pub use file::{LogFile, MAX_ROTATED, Rotation, rotated};
+pub use read::{Follow, Line, MAX_JOINED, tail};
 
 /// Where kubelet and nokd keep container logs.
 pub const PODS_DIR: &str = "/var/log/pods";
