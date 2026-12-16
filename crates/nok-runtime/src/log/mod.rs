@@ -6,9 +6,12 @@
 //! default `/var/log/pods/<namespace>_<pod>_<uid>/<container>/<n>.log`.
 
 pub mod entry;
+mod file;
 pub mod time;
 
 use std::path::PathBuf;
+
+pub use file::{LogFile, MAX_ROTATED, Rotation, rotated};
 
 /// Where kubelet and nokd keep container logs.
 pub const PODS_DIR: &str = "/var/log/pods";
@@ -37,6 +40,26 @@ pub fn debug_log_path(id: &str) -> PathBuf {
         .join(format!("nok-debug_{id}_{id}"))
         .join(id)
         .join("0.log")
+}
+
+/// A directory for one test, removed afterwards.
+#[cfg(test)]
+pub(crate) struct TempDir(pub PathBuf);
+
+#[cfg(test)]
+impl TempDir {
+    pub fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("nok-log-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 #[cfg(test)]
