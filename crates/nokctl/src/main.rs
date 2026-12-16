@@ -87,7 +87,8 @@ enum Command {
         /// How many past lines to print.
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_TAIL)))]
         tail: u32,
-        /// Keep printing new lines. The node ends this after one hour.
+        /// Keep printing new lines. The node ends this after one hour, and
+        /// for a container also once it has ended.
         #[arg(long, short)]
         follow: bool,
     },
@@ -199,7 +200,23 @@ async fn run(cli: Cli) -> Result<(), Error> {
             follow,
         } => {
             let mut client = connect(target.node()?, &target.paths()?).await?;
-            containers::logs(&mut client, id, tail, follow, print).await
+            let mut count = 0;
+            let printing = containers::logs(&mut client, id, tail, follow, |line| {
+                count += 1;
+                if !follow && count > tail {
+                    return Err(Error::TooManyLines);
+                }
+                print(line)
+            });
+            if follow {
+                printing.await?;
+                let _ = writeln!(io::stderr(), "nokctl: the container's log ended");
+                return Ok(());
+            }
+            match tokio::time::timeout(PAST_LOGS_TIMEOUT, printing).await {
+                Ok(result) => result,
+                Err(_) => Err(Error::Timeout(PAST_LOGS_TIMEOUT)),
+            }
         }
         Command::Logs {
             source: Target::Node(source),

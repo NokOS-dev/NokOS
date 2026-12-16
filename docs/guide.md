@@ -275,7 +275,7 @@ nokctl --node 127.0.0.1 run --network host --memory 256m --cpus 0.5 -e A=1 busyb
 nokctl --node 127.0.0.1 ps                                       # CONTAINER IMAGE STATUS PID COMMAND
 nokctl --node 127.0.0.1 stop dbg --timeout 5                     # SIGTERM, 5초 뒤 SIGKILL, 멈출 때까지 기다림
 nokctl --node 127.0.0.1 rm dbg                                   # 끝난 컨테이너와 그 파일을 지움
-nokctl --node 127.0.0.1 logs dbg                                 # 컨테이너 로그 (WBS 2.12와 함께)
+nokctl --node 127.0.0.1 logs dbg --tail 20 -f                   # 마지막 20줄, 그다음 새 줄을 컨테이너가 끝날 때까지
 ```
 
 | 항목 | 내용 |
@@ -285,7 +285,7 @@ nokctl --node 127.0.0.1 logs dbg                                 # 컨테이너 
 | 사용자 | `-u uid[:gid]` 숫자만. 없으면 이미지의 `User`(숫자일 때) 또는 root |
 | 보안 | containerd 기본 capability, no_new_privs, RuntimeDefault seccomp, `/proc`·`/sys` 가림 |
 | 이름 | 1~64자 `A-Z a-z 0-9 _ . -`. `kernel`, `nok-init`, `nokd`는 노드 로그 이름이라 쓸 수 없음. 노드당 32개까지 |
-| 출력 | WBS 2.12 전까지는 버려지고, `logs <이름>`은 아직 지원하지 않는다고 답함 |
+| 출력 | 표준 출력·오류가 CRI 로그 `/var/log/pods/nok-debug_<이름>_<이름>/<이름>/0.log`에 쌓임(WBS 2.12, 크기 회전). `rm`이 함께 지움 |
 
 | 옵션 | 기본값 |
 |---|---|

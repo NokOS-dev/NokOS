@@ -610,7 +610,7 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
 | `ListContainers` | reader | 표의 모든 컨테이너(재시작 뒤 입양한 것 포함) |
 | `StopContainer` | admin | SIGTERM을 보내고 바로 답함. 시간(기본 10초, 최대 300초)이 지나도 같은 프로세스(pid + 시작 시각)가 돌면 SIGKILL |
 | `RemoveContainer` | admin | 끝난 것만. `Runtime::delete` → rootfs 지움 → 기록 지움 |
-| `ContainerLogs` | reader | WBS 2.12 전까지 `UNIMPLEMENTED` |
+| `ContainerLogs` | reader | 2.12의 `nok_runtime::log::Follow`로 마지막 N줄(기본 100, 최대 10,000). follow면 500ms마다 읽고, 컨테이너가 끝나면 한 번 더 읽은 뒤 끝냄. 스트림 수 한도는 노드 로그와 함께 셈 |
 
 - **코드:** `nokd::containers`
   - `request`: 요청 검사(이슈 #82 1절 표). 잘못된 요청은 노드에 닿지 않음
@@ -618,7 +618,7 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
   - `node`(Linux): 위 표의 흐름. 단계마다 실패하면 앞에서 만든 것(rootfs, 기록, 컨테이너)을 되돌림
   - `watch`(Linux): 감시 스레드 하나가 모든 pidfd와 깨우기용 eventfd를 `poll`. 새 unsafe 없음
   - `record`: `/run/nok/debug/<id>.json`(이미지, 명령, 네트워크). 런타임 상태 파일에 없는 것만, 원자적 쓰기
-  - `logs`(Linux): 컨테이너 표준 입출력의 경계. 2.12가 이 파일과 `ContainerLogs`만 바꿈. 그전까지 출력은 `/dev/null`(읽지 않는 파이프가 차서 컨테이너가 멈추지 않게)
+  - `logs`(Linux): 2.12의 `log::pipes` → `Runtime::log_to`(보관소에 맡김) → 복사 스레드(`supervision::copy_output`)로 `/var/log/pods/nok-debug_<id>_<id>/<id>/0.log`에 씀. 같은 ID의 남은 로그는 run 전에, 로그 디렉터리는 rm 때 지움
   - `registry`: 머신 설정 `registries:` → `RegistryConfig`. 미러 주소는 클라이언트 규칙으로 미리 검사
 - **시작할 때:** 2.11 복구가 찾은 컨테이너(입양한 것과 끝난 것)를 표에 넣고, 어떤 컨테이너에도 속하지 않은 `/var/lib/nok/containers/<id>`(재부팅 뒤 남은 rootfs)와 기록을 지웁니다. nok-init가 띄운 nokd만 노드를 엽니다. 실패하면 로그를 남기고 컨테이너 RPC는 `UNAVAILABLE`로 답합니다.
 - **CA 묶음:** 없으면(initramfs 시험) 경고하고 빈 신뢰 목록으로 엽니다. HTTPS 레지스트리는 실패하고 insecure HTTP 미러는 됩니다.
