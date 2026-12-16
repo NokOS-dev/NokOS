@@ -6,14 +6,15 @@ NokOS는 Rust로 작성한 **쿠버네티스 워커 노드 전용 불변 OS**입
 
 ## 현재 상태
 
-**Phase 1 (부팅 가능한 최소 OS)** 의 작업(WBS 1.1~1.14)을 마쳤습니다. QEMU(UEFI)에서 부팅되는 디스크 이미지가 있습니다.
+**Phase 2 (컨테이너 런타임 내장)** 의 작업(WBS 2.1~2.14)을 마쳤습니다. 남은 것은 이미지 파서 퍼징 24시간의 결과입니다. 노드가 공식 nginx·redis·postgres 이미지를 받아 실행합니다.
 
 - 읽기 전용 erofs 루트, Rust PID 1(`nok-init`), STATE 파티션(`/var`) 자동 포맷·확장
 - `nokd`: 설정 드라이브, DHCP·정적 IP, SNTP, mTLS 관리 API, 부팅 타임라인
-- `nokctl`: 버전, 로그, 부팅 타임라인, 재부팅, 전원 끄기
-- 쿠버네티스(컨테이너 런타임, CRI)는 아직 없습니다(Phase 2·3). 커널에 virtio 드라이버만 있어 실제 장비에서는 아직 부팅되지 않습니다.
+- 컨테이너: 직접 구현한 OCI 런타임(ADR-004), 이미지 받기(미러·인증·다이제스트 검사), overlayfs, cgroup v2 제한, seccomp·capability 기본값, CRI 로그. nokd가 죽어도 컨테이너와 로그가 유지됨(ADR-016)
+- `nokctl`: 버전, 로그, 부팅 타임라인, 재부팅, 전원 끄기, 디버그 컨테이너 `pull`·`run`·`ps`·`logs`·`stop`·`rm`
+- 쿠버네티스(kubelet, CRI 서버)는 아직 없습니다(Phase 3). 커널에 virtio 드라이버만 있어 실제 장비에서는 아직 부팅되지 않습니다.
 
-Phase 1 완료 기준(G1)의 점검표는 [빌드·실행 가이드 11절](docs/guide.md#11-phase-1-완료-기준-g1-점검표)에 있습니다.
+완료 기준 점검표: [Phase 1 (G1)](docs/guide.md#11-phase-1-완료-기준-g1-점검표), [Phase 2](docs/guide.md#13-phase-2-완료-기준-점검표). 컨테이너 사용법은 [빌드·실행 가이드 12절](docs/guide.md#12-컨테이너)에 있습니다.
 
 ## 빠른 시작
 
