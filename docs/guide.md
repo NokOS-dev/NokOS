@@ -1,6 +1,6 @@
-# 빌드·실행 가이드 (Phase 1)
+# 빌드·실행 가이드 (Phase 2)
 
-NokOS 디스크 이미지를 만들고, VM으로 켜고, nokctl로 다루는 방법입니다. 코드를 고치려는 사람은 [개발 가이드](development.md)를 함께 보세요.
+NokOS 디스크 이미지를 만들고, VM으로 켜고, nokctl로 다루고, 컨테이너를 실행하는 방법입니다. 코드를 고치려는 사람은 [개발 가이드](development.md)를 함께 보세요.
 
 각 절 끝의 **시험**은 그 절의 내용을 서버 CI에서 확인하는 시험 이름입니다. 시험이 바뀌면 이 문서도 함께 고칩니다.
 
@@ -266,7 +266,7 @@ nokctl --node 127.0.0.1 reboot                   # 노드 주소를 입력해야
 nokctl --node 127.0.0.1 poweroff --yes           # 묻지 않고 실행 (자동화용)
 ```
 
-디버그 컨테이너(WBS 2.13)는 바꾸는 명령에 admin 인증서가 필요합니다. `ps`와 `logs`는 reader로 됩니다. 모든 요청은 노드의 감사 로그(`logs nokd`)에 남습니다.
+디버그 컨테이너(WBS 2.13)는 바꾸는 명령에 admin 인증서가 필요합니다. 실제 이미지 예, 미러, 제한, Docker와 다른 점은 [12절](#12-컨테이너)에 있습니다. `ps`와 `logs`는 reader로 됩니다. 모든 요청은 노드의 감사 로그(`logs nokd`)에 남습니다.
 
 ```sh
 nokctl --node 127.0.0.1 pull busybox:1.37                        # 받고 레이어까지 풂
@@ -330,7 +330,8 @@ VM 시험은 KVM이 있는 빌드 서버(`nokos-ci`)에서 GitHub Actions로만 
 | 워크플로 | 실행 | 내용 | 시간 |
 |---|---|---|---|
 | `ci.yml` | 모든 PR, `main` 푸시 | fmt, clippy, 단위 시험, cargo-deny, musl 빌드 | 몇 분 |
-| `kvm.yml` | `main` 푸시, 수동 | 빌드 전체, 재현 빌드 확인, `test vm`(22번 부팅) | 약 13분 |
+| `kvm.yml` | `main` 푸시, 수동 | 빌드 전체, 재현 빌드 확인, `test vm`(23번 부팅) | 약 18분 |
+| `fuzz.yml` | 수동만 | 이미지·tar·설정 해석기 퍼징. 회차마다 기본 6시간 | 회차마다 약 6.5시간 |
 | `boot-loop.yml` | 수동만 | 디스크 이미지를 100번 부팅, 디스크를 키우고 5번 더 | 약 30분 |
 
 ```sh
@@ -375,3 +376,79 @@ gh run watch
 | 부팅 단계별 시간 기록 | #44 (1.12) | `nokctl boot-timeline`, `test vm`의 단계 순서 확인, `boot-loop.md`의 단계별 p50·p95·p99 |
 
 단서: 펌웨어 변수를 회차 사이에 이어 쓰면(`keep_vars`) 64·65회차에서 OVMF가 멈춥니다(#47). NokOS가 실행되기 전 펌웨어 단계의 문제라 반복 시험의 기본값에서는 회차마다 변수를 새로 씁니다.
+
+## 12. 컨테이너
+
+Phase 2부터 nokd가 컨테이너를 직접 실행합니다. 지금은 **디버그용 `nokctl` 명령**으로만 다룹니다. 쿠버네티스(kubelet, CRI)는 Phase 3에서 붙습니다. 명령과 옵션의 표는 [8절](#8-nokctl)에 있습니다.
+
+### 이미지 받기와 미러
+
+이미지는 노드가 직접 받습니다. 받은 매니페스트·레이어는 다이제스트를 검사한 뒤에만 저장합니다. 레지스트리 설정은 설정 드라이브의 `registries:`([4절](#4-설정-드라이브))입니다.
+
+```yaml
+registries:
+  mirrors:
+    docker.io: ["https://mirror.example.com"]     # 적힌 순서대로 먼저 시도, 실패하면 다음, 마지막에 원래 레지스트리
+    registry.internal: ["http://10.0.0.9:5000"]
+  insecure: ["10.0.0.9:5000"]                     # http:// 미러는 여기 있어야 함
+  auth:
+    ghcr.io: { username: bot, password: "..." }   # 호스트나 레지스트리 이름별
+```
+
+| 항목 | 동작 |
+|---|---|
+| 이름 | `nginx` → `docker.io/library/nginx:latest`. 다이제스트(`이름@sha256:…`)로 고정할 수 있음 |
+| 여러 아키텍처 이미지 | 노드의 아키텍처(amd64·arm64)를 고름 |
+| 미러가 모두 실패 | 원래 레지스트리로 넘어감. 노드가 인터넷에 나가지 않게 하려면 원래 레지스트리에 닿지 않는 이름을 쓰거나 방화벽으로 막음 |
+| 인증 | 토큰(Bearer)과 기본 인증. 자격 증명은 로그에 나오지 않음 |
+| 저장 위치 | `/var/lib/nok/images` (STATE 파티션). STATE가 없으면 메모리라 재부팅하면 사라짐 |
+
+### 대표 이미지 실행 예
+
+서버 시험(`apps`)이 하는 것과 같습니다. 포트 매핑이 없으므로 서버는 `--network host`로 노드의 포트를 그대로 씁니다.
+
+```sh
+N="--node 127.0.0.1"
+nokctl $N pull nginx:1.30-alpine
+nokctl $N pull redis:8-alpine
+nokctl $N pull postgres:18-alpine
+nokctl $N run --name web   --network host nginx:1.30-alpine                 # 노드의 80번 포트
+nokctl $N run --name cache --network host redis:8-alpine                    # 6379
+nokctl $N run --name db    --network host -e POSTGRES_PASSWORD=secret postgres:18-alpine   # 5432
+nokctl $N ps
+nokctl $N logs db --tail 20
+
+# 같은 이미지의 클라이언트로 확인 (exec가 없으므로 새 컨테이너로)
+nokctl $N run --name ping --network host redis:8-alpine redis-cli -h 127.0.0.1 PING
+nokctl $N logs ping            # PONG
+nokctl $N rm ping
+```
+
+### 제한
+
+| 옵션 | 커널 설정 (cgroup v2) | 넘으면 |
+|---|---|---|
+| `--memory 256m` | `memory.max`. `memory.oom.group=1`이라 컨테이너 전체가 함께 끝남 | 커널이 죽임. `ps`에 `exited (signal 9, out of memory)` |
+| `--cpus 0.5` | `cpu.max` = `50000 100000` | 죽지 않고 느려짐(`cpu.stat`의 `nr_throttled`) |
+| `--pids 64` | `pids.max` | 새 프로세스를 만들지 못함 |
+
+컨테이너 안에서 `/sys/fs/cgroup`(읽기 전용)으로 자기 제한과 통계를 볼 수 있습니다.
+
+### nokd가 다시 시작될 때
+
+nokd가 죽거나 다시 시작되어도 컨테이너는 계속 돕니다. 컨테이너 출력 파이프와 종료 코드는 nok-init이 맡아 두고([ADR-016](adr/016-nok-init-보관소-프로토콜.md)), 새 nokd가 `/run/nok/containers`의 상태 파일로 컨테이너를 다시 찾습니다. 그동안 나온 출력도 로그에 빠짐없이 이어집니다. 재부팅하면 컨테이너는 모두 끝납니다.
+
+### Docker와 다른 점
+
+| 항목 | NokOS | Docker |
+|---|---|---|
+| `no_new_privs` | 항상 켜짐. setuid 프로그램(`sudo`, `su` 등)으로 권한을 얻을 수 없음. `gosu`·`su-exec`처럼 capability로 사용자를 바꾸는 방식은 됨 | 기본 꺼짐 |
+| 네트워크 | `none`(lo만)과 `host`만. 브리지·포트 매핑(`-p`) 없음 | 브리지 기본 |
+| 볼륨·바인드 마운트 | 없음. 데이터는 컨테이너의 쓰기 층에만 있고 `rm`이 지움 | 있음 |
+| `exec`, `attach`, 터미널 | 없음. 확인은 새 컨테이너나 `logs`로 | 있음 |
+| 이미지의 사용자 | 숫자(`uid[:gid]`)만. `User: postgres`처럼 이름이면 `-u`로 숫자를 줘야 함 | 이름도 됨 |
+| 다시 시작 정책 | 없음. 끝난 컨테이너는 `exited`로 남음 | `--restart` |
+| 개수 | 노드당 32개 | 제한 없음 |
+| 권한 | 바꾸는 명령은 admin 인증서. 모든 요청이 감사 로그에 남음 | docker 그룹 |
+
+**시험:** `test vm`의 `ctr`(시험용 이미지), `apps`(nginx·redis·postgres, 제한, nokd 강제 종료), `recover`(nokd 재시작 뒤 6만 줄 로그).
