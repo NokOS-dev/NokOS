@@ -391,6 +391,7 @@ const CASES: &[Case] = &[
             "recover-check: before kill ok",
             "nokd was killed by signal 9, restarting in 200 ms",
             "nokd started",
+            "container alive: got back ctr/alive/stderr (1 descriptors)",
             "container alive: got back ctr/alive/stdout (1 descriptors)",
             "container alive: adopted (running), pid ",
             // Ended while no nokd ran: the code comes from nok-init.
@@ -400,6 +401,10 @@ const CASES: &[Case] = &[
             "supervision: removed cgroup /nok/stray (no state file)",
             "supervision: removed dir /run/nok/containers/stray (no state file)",
             "supervision: 3 containers found, 2 adopted, 1 ended while nokd was down",
+            // Its output, which went on while no nokd ran, goes on into the
+            // same log (WBS 2.12), and none of it is missing.
+            "container alive: output to /var/log/pods/nok-debug_alive_alive/alive/0.log",
+            "recover-check: log kept 60000 lines ok",
             // Not a child of this nokd: seen through the pidfd, code from
             // the vault.
             "container alive: ended, exit code 9",
@@ -413,6 +418,9 @@ const CASES: &[Case] = &[
             "recover-check: FAILED",
             "supervision: recovery failed",
             "unknown exit",
+            "cannot open its log",
+            "cannot write its log",
+            "copying its output",
         ],
     },
     Case {
