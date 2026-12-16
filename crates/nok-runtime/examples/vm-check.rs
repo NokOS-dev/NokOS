@@ -40,9 +40,9 @@ mod linux {
         NamespaceType, OCI_VERSION, Pids, Process, Resources, Root, User, masked_paths,
     };
     use nok_runtime::log::{self, LogFile, Rotation, Stream, entry, rotated};
-    use nok_runtime::seccomp;
     use nok_runtime::vault::VaultClient;
     use nok_runtime::{Container, Error, Exit, Helper, Runtime, Status, Stdio};
+    use nok_runtime::{kernel, seccomp};
     use rustix::process::Signal;
     use std::os::fd::AsFd;
 
@@ -145,7 +145,8 @@ mod linux {
             return report("prepare", Err(e));
         }
         let runtime = runtime();
-        report("inspect", inspect(&runtime))
+        report("kernel features", kernel_features())
+            + report("inspect", inspect(&runtime))
             + report("exit code", exit_code(&runtime))
             + report("stdin", stdin(&runtime))
             + report("stop", stop(&runtime))
@@ -265,6 +266,27 @@ mod linux {
             return Err("tail of 2 differs".to_owned());
         }
         Ok(())
+    }
+
+    /// What containers need of the kernel (WBS 2.2), with a child cgroup
+    /// that has the controllers on.
+    fn kernel_features() -> Result<(), String> {
+        let root = Path::new(CGROUPS);
+        let control: String = kernel::CHILD_CONTROLLERS
+            .iter()
+            .map(|c| format!("+{c} "))
+            .collect();
+        fs::write(root.join("cgroup.subtree_control"), control.trim_end())
+            .map_err(|e| format!("turn on {control}: {e}"))?;
+        let child = root.join("kernel-check");
+        fs::create_dir_all(&child).map_err(|e| format!("{}: {e}", child.display()))?;
+        let missing = kernel::missing(Path::new("/proc"), root, &child);
+        let _ = fs::remove_dir(&child);
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("missing: {}", missing.join(", ")))
+        }
     }
 
     fn limited(id: &str, mode: &str, resources: Resources) -> Config {

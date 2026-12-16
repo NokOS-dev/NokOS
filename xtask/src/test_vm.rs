@@ -326,6 +326,8 @@ const CASES: &[Case] = &[
         var: IN_MEMORY,
         service: &[],
         messages: &[
+            // What containers need of the kernel (WBS 2.2).
+            "runtime-check: kernel features ok",
             "runtime-check: inspect ok",
             "runtime-check: exit code ok",
             "runtime-check: stdin ok",
