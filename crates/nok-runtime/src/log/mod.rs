@@ -5,6 +5,7 @@
 //! in the next entry of the same stream. Both streams go to one file, by
 //! default `/var/log/pods/<namespace>_<pod>_<uid>/<container>/<n>.log`.
 
+pub mod entry;
 pub mod time;
 
 use std::path::PathBuf;
