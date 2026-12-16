@@ -76,7 +76,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅. `--config-drive`, `--api-port`) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서, nokd 강제 종료 뒤 컨테이너 복구. 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서, nokd 강제 종료 뒤 컨테이너 복구, 관리 API로 디버그 컨테이너 pull·run·ps·stop·rm(시험용 레지스트리). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask test boot-loop` | 동작: 디스크 이미지를 UEFI로 100번 부팅하고(매번 전원 차단), 디스크를 키운 뒤 5번 더 부팅. STATE 유지 확인, 부팅 단계별 통계(WBS 1.13). e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 필요 (서버에서만) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask rootfs` | 동작 (WBS 1.9): 읽기 전용 루트 파일시스템(erofs)을 `target/image/x86_64`에 만듦. 빌더 안에서 실행 | - |
@@ -125,6 +125,10 @@ network:                         # 선택
   # ipv4: { address: 10.0.0.5/24, gateway: 10.0.0.1, dns: [10.0.0.2] }
 time:                            # 선택
   servers: [time.example.com]    # 세 개까지
+registries:                      # 선택 (WBS 2.13)
+  mirrors: {docker.io: ["https://mirror.example.com"]}
+  insecure: ["10.0.0.9:5000"]
+  auth: {ghcr.io: {username: bot, password: "..."}}
 ```
 
 ```sh
@@ -409,7 +413,7 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
   4. 상태 파일 없는 `/nok/<id>` cgroup, `/run/nok/containers/<id>`, 보관소 키 `ctr/<id>/…`는 지웁니다. 깨진 상태 파일의 컨테이너는 건드리지 않습니다.
 - **종료 기록 ACK:** 상태 파일에 반영한 뒤에 ACK합니다. 아직 끝나지 않은 다른 컨테이너의 기록만 남기고, 나머지(컨테이너가 아닌 고아 프로세스)는 지웁니다.
 - **보관소 키:** `Runtime::keep`이 fd를 `ctr/<id>/<이름>`으로 맡기고 상태에 적습니다. 복구 때 되찾은 fd는 `Recovered::kept`로 돌려줍니다. 파이프를 만들고 읽는 일은 2.12입니다.
-- **nokd:** 입양한 컨테이너마다 블로킹 스레드 하나가 pidfd를 `poll`로 기다립니다. tokio `AsyncFd` 등록은 1.54부터 unsafe라서 쓰지 않습니다. nokd가 컨테이너를 직접 만들게 되면(2.13) 스레드 하나가 모든 pidfd를 보는 방식으로 바꿉니다.
+- **nokd:** 감시 스레드 하나(`nokd::containers::watch`)가 입양한 컨테이너와 nokd가 만든 컨테이너의 pidfd를 모두 `poll`로 기다립니다(2.13에서 바꿈). tokio `AsyncFd` 등록은 1.54부터 unsafe라서 쓰지 않습니다.
 - **시험:**
   - 단위: 상태 파일 왕복·고정 형식·깨진 입력, 저장소, 판단 표의 모든 칸, 남겨 둘 종료 기록
   - VM `recover` 사례: `recover-check`가 컨테이너 넷(계속 도는 것, 곧 코드 7로 끝나는 것, 시작하지 않은 것, 상태 파일 없는 것)을 남기고 스스로 SIGKILL합니다. 다시 뜬 진짜 nokd가 둘을 입양하고, 코드 7을 보관소에서 받고, 남은 cgroup·디렉터리를 지우고, 입양한 컨테이너가 끝나면 코드 9를 기록하는지 확인합니다.
@@ -459,7 +463,7 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
 
 ### 레지스트리 클라이언트 (WBS 2.5)
 
-`nok_image::registry`가 OCI distribution 규격으로 이미지를 받아 저장소에 넣습니다(#69). `nokctl pull`, 관리 API, 머신 설정 `registries:`와의 연결은 2.13에서 합니다.
+`nok_image::registry`가 OCI distribution 규격으로 이미지를 받아 저장소에 넣습니다(#69). `nokctl pull`, 관리 API, 머신 설정 `registries:`와의 연결은 [디버그 컨테이너](#디버그-컨테이너-wbs-213)에 있습니다.
 
 - **HTTP:**
   - 이미 빌드에 있던 hyper·rustls(ring)·tokio-rustls로 직접 짰습니다. 새 크레이트는 없습니다.
@@ -508,7 +512,7 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
 - **시험(인터넷 접속 없음):**
   - 시험 안에서 hyper 서버를 127.0.0.1에 띄웁니다. 시험용 CA는 `tests/fixtures/tls`에 있습니다.
   - 확인하는 것: 익명·Bearer·Basic, CDN 리다이렉트, 미러 대체, 재시도, 멈춘 본문, 크기 한도, 다이제스트 불일치
-  - 실제 이미지를 서버 VM에서 받는 시험(다이제스트 고정 이미지 + 러너 캐시 + xtask 레지스트리)은 2.14에서 합니다.
+  - 서버 VM에서는 `ctr` 사례가 xtask의 시험용 레지스트리에서 받습니다(2.13). 실제 이미지(다이제스트 고정 + 러너 캐시)는 2.14에서 합니다.
 
 ### 레이어 해제와 overlayfs 스냅샷 (WBS 2.6)
 
@@ -567,6 +571,37 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
   | VM `unpack` 사례 (`examples/unpack-check`) | 서버 VM, root | 소유자, 화이트아웃 장치와 opaque xattr, overlay 마운트, 그 위 컨테이너 실행, 삭제 |
 
   - 노트북(Mac)에서는 Linux 시험을 빌더 컨테이너로 돌립니다: `cargo xtask builder run cargo test -p nok-image`
+
+### 디버그 컨테이너 (WBS 2.13)
+
+관리 API로 컨테이너를 받고, 띄우고, 보고, 멈추고, 지웁니다(이슈 #82, ADR-011). 사용법은 [빌드·실행 가이드](guide.md#8-nokctl)에 있습니다.
+
+| RPC | 권한 | 노드에서 하는 일 |
+|---|---|---|
+| `PullImage` | admin | 레지스트리 클라이언트(2.5)로 받고 레이어를 풂(2.6). 한 번에 2개. 이미지가 준비되면 한 번 답하는 스트림(요청 시간 제한 10초는 응답 머리까지만 적용) |
+| `RunContainer` | admin | 저장소의 이름 → overlay rootfs(2.6) → 설정 생성 → `Runtime::create`·`start`(2.8) → 감시 등록. 받지 않은 이미지는 `FAILED_PRECONDITION` |
+| `ListContainers` | reader | 표의 모든 컨테이너(재시작 뒤 입양한 것 포함) |
+| `StopContainer` | admin | SIGTERM을 보내고 바로 답함. 시간(기본 10초, 최대 300초)이 지나도 같은 프로세스(pid + 시작 시각)가 돌면 SIGKILL |
+| `RemoveContainer` | admin | 끝난 것만. `Runtime::delete` → rootfs 지움 → 기록 지움 |
+| `ContainerLogs` | reader | WBS 2.12 전까지 `UNIMPLEMENTED` |
+
+- **코드:** `nokd::containers`
+  - `request`: 요청 검사(이슈 #82 1절 표). 잘못된 요청은 노드에 닿지 않음
+  - `spec`: 이미지 config + 요청 → OCI 설정. Entrypoint + (인자 또는 Cmd), env는 요청이 키별로 덮어씀(`PATH` 기본값), 2.10 보안 기본값, containerd 기본 마운트(`/proc`, `/dev/pts`, `/dev/shm`, `/dev/mqueue`, `/sys`·`/sys/fs/cgroup` 읽기 전용), 네트워크 `none`이면 net namespace, `host`면 노드 네트워크. 호스트 이름은 ID(`_`는 `-`로)
+  - `node`(Linux): 위 표의 흐름. 단계마다 실패하면 앞에서 만든 것(rootfs, 기록, 컨테이너)을 되돌림
+  - `watch`(Linux): 감시 스레드 하나가 모든 pidfd와 깨우기용 eventfd를 `poll`. 새 unsafe 없음
+  - `record`: `/run/nok/debug/<id>.json`(이미지, 명령, 네트워크). 런타임 상태 파일에 없는 것만, 원자적 쓰기
+  - `logs`(Linux): 컨테이너 표준 입출력의 경계. 2.12가 이 파일과 `ContainerLogs`만 바꿈. 그전까지 출력은 `/dev/null`(읽지 않는 파이프가 차서 컨테이너가 멈추지 않게)
+  - `registry`: 머신 설정 `registries:` → `RegistryConfig`. 미러 주소는 클라이언트 규칙으로 미리 검사
+- **시작할 때:** 2.11 복구가 찾은 컨테이너(입양한 것과 끝난 것)를 표에 넣고, 어떤 컨테이너에도 속하지 않은 `/var/lib/nok/containers/<id>`(재부팅 뒤 남은 rootfs)와 기록을 지웁니다. nok-init가 띄운 nokd만 노드를 엽니다. 실패하면 로그를 남기고 컨테이너 RPC는 `UNAVAILABLE`로 답합니다.
+- **CA 묶음:** 없으면(initramfs 시험) 경고하고 빈 신뢰 목록으로 엽니다. HTTPS 레지스트리는 실패하고 insecure HTTP 미러는 됩니다.
+- **감사 로그:** 바꾸는 요청마다 tracing 대상 `audit`으로 user, role, remote, action(`pull`·`run`·`stop`·`remove`), object, outcome(`refused`·`requested`·`done`·`failed`), reason을 남깁니다. object는 클라이언트가 보낸 값이라 escape해서 씁니다.
+- **한도:** admin이 만든 컨테이너는 노드당 32개, 인자·env 각 256개(한 항목 4 KiB), `ps`에 보이는 명령은 컨테이너당 512바이트.
+- **user:** 숫자만 받습니다(`uid`, `uid:gid`). 이미지의 `User`가 이름이면 `-u`를 주라고 거절합니다. 이름 해석은 rootfs의 `/etc/passwd`를 안전하게 읽어야 해서 나중에 합니다.
+- **시험:**
+  - 단위: 요청 검사, 설정 생성(보안 기본값, 네트워크, user), `registries:` 파싱, 기록 파일, 감시 스레드(Linux, 빌더 컨테이너), nokctl 인자·표
+  - 권한(실제 TLS, 가짜 노드): reader·operator는 `ps`만, admin은 통과. 잘못된 요청은 노드에 닿지 않음
+  - VM `ctr` 사례: xtask가 호스트 127.0.0.1에 읽기 전용 레지스트리(`xtask/src/test_registry.rs`, std만)를 띄우고, `vm-check`를 `/bin/check`로 담은 이미지를 내줍니다. 노드 설정의 미러 `http://10.0.2.2:<port>`로 받아 `pull` → `run`(제한, host 네트워크) → `ps` → `rm` 거부 → `stop`(SIGKILL) → `rm`, 그리고 reader·operator의 거부를 확인합니다
 
 ### 퍼징 (WBS 2.7)
 
