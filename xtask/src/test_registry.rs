@@ -3,17 +3,21 @@
 //! the QEMU user network, as a mirror in its machine configuration. No public
 //! registry is used.
 //!
-//! It serves one image, [`REPOSITORY`]:[`TAG`]: one plain tar layer with the
-//! `vm-check` example of nok-runtime as `/bin/check`, whose `payload` modes
-//! the test runs (`sleep` by default).
+//! It serves [`REPOSITORY`]:[`TAG`]: one plain tar layer with the `vm-check`
+//! example of nok-runtime as `/bin/check`, whose `payload` modes the test
+//! runs (`sleep` by default). Besides it, the public images of
+//! [`crate::test_images`] (WBS 2.14) under their Docker Hub paths, from the
+//! cache.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
+use crate::test_images::CachedImage;
 use crate::util;
 
 /// The registry name the VM uses; its mirror is this server.
@@ -24,24 +28,46 @@ const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 const CONFIG: &str = "application/vnd.oci.image.config.v1+json";
 const LAYER: &str = "application/vnd.oci.image.layer.v1.tar";
 
+/// Where a blob's bytes are.
+enum Content {
+    Bytes(Vec<u8>),
+    /// A blob of the cache of [`crate::test_images`], streamed from its file.
+    File(PathBuf),
+}
+
 /// One content-addressed blob.
 struct Blob {
     digest: String,
-    media_type: &'static str,
-    bytes: Vec<u8>,
+    /// Sent as the `Content-Type`; empty for blobs that are not manifests.
+    media_type: String,
+    size: u64,
+    content: Content,
 }
 
 impl Blob {
-    fn new(work: &Path, media_type: &'static str, bytes: Vec<u8>) -> Result<Self> {
+    fn new(work: &Path, media_type: &str, bytes: Vec<u8>) -> Result<Self> {
         let path = work.join("blob");
         fs::write(&path, &bytes)?;
         let digest = format!("sha256:{}", util::sha256(&path)?);
         Ok(Self {
             digest,
-            media_type,
-            bytes,
+            media_type: media_type.to_owned(),
+            size: bytes.len() as u64,
+            content: Content::Bytes(bytes),
         })
     }
+
+    /// A manifest or an index, asked for under `manifests/`.
+    fn is_manifest(&self) -> bool {
+        self.media_type.contains(".manifest.") || self.media_type.contains(".index.")
+    }
+}
+
+/// One repository: its tags and every blob it serves.
+struct Repository {
+    name: String,
+    tags: Vec<(String, String)>,
+    blobs: Vec<Blob>,
 }
 
 /// A ustar header for `name`, then `data` and padding.
@@ -68,8 +94,8 @@ fn entry(tar: &mut Vec<u8>, name: &str, directory: bool, mode: u32, data: &[u8])
     tar.resize(tar.len().div_ceil(512) * 512, 0);
 }
 
-/// The image's blobs: manifest first, then config and layer.
-fn image(work: &Path, check: &[u8]) -> Result<Vec<Blob>> {
+/// [`REPOSITORY`]: manifest first, then config and layer.
+fn check_image(work: &Path, check: &[u8]) -> Result<Repository> {
     let mut tar = Vec::new();
     for dir in ["bin/", "tmp/", "etc/"] {
         entry(&mut tar, dir, true, 0o755, b"");
@@ -84,34 +110,83 @@ fn image(work: &Path, check: &[u8]) -> Result<Vec<Blob>> {
     let config = Blob::new(work, CONFIG, config.into_bytes())?;
     let manifest = format!(
         r#"{{"schemaVersion":2,"mediaType":"{MANIFEST}","config":{{"mediaType":"{CONFIG}","digest":"{}","size":{}}},"layers":[{{"mediaType":"{LAYER}","digest":"{}","size":{}}}]}}"#,
-        config.digest,
-        config.bytes.len(),
-        layer.digest,
-        layer.bytes.len()
+        config.digest, config.size, layer.digest, layer.size
     );
     let manifest = Blob::new(work, MANIFEST, manifest.into_bytes())?;
-    Ok(vec![manifest, config, layer])
+    Ok(Repository {
+        name: REPOSITORY.to_owned(),
+        tags: vec![(TAG.to_owned(), manifest.digest.clone())],
+        blobs: vec![manifest, config, layer],
+    })
+}
+
+/// A public image of the cache, by its pinned tag and index digest.
+fn cached(image: &CachedImage) -> Repository {
+    let pinned = image.pinned;
+    Repository {
+        name: pinned.repository.to_owned(),
+        tags: vec![(pinned.tag.to_owned(), pinned.index.to_owned())],
+        blobs: image
+            .blobs
+            .iter()
+            .map(|blob| Blob {
+                digest: blob.digest.clone(),
+                media_type: blob.media_type.clone(),
+                size: blob.size,
+                content: Content::File(blob.path.clone()),
+            })
+            .collect(),
+    }
 }
 
 /// Builds the image from `check` (a static x86_64 binary) and starts the
-/// server; returns its port. It runs until xtask ends.
-pub fn start(work: &Path, check: &Path) -> Result<u16> {
+/// server with it and `images`; returns its port. It runs until xtask ends.
+pub fn start(work: &Path, check: &Path, images: &[CachedImage]) -> Result<u16> {
     fs::create_dir_all(work)?;
     let check = fs::read(check).with_context(|| format!("read {}", check.display()))?;
-    let blobs = image(work, &check)?;
+    let mut repositories = vec![check_image(work, &check)?];
+    repositories.extend(images.iter().map(cached));
+    let repositories = Arc::new(repositories);
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     std::thread::spawn(move || {
+        // A thread per connection: the VM fetches layers side by side, and
+        // a large one must not hold the others back past their timeouts.
         for stream in listener.incoming().flatten() {
-            let _ = serve(stream, &blobs);
+            let repositories = Arc::clone(&repositories);
+            std::thread::spawn(move || serve(stream, &repositories));
         }
     });
     Ok(port)
 }
 
+/// The blob a request path names: `Some(None)` for `/v2/`, a manifest by tag
+/// or digest, or a blob by digest.
+fn find<'a>(repositories: &'a [Repository], path: &str) -> Option<Option<&'a Blob>> {
+    if path == "/v2/" {
+        return Some(None);
+    }
+    let rest = path.strip_prefix("/v2/")?;
+    let (name, manifest, reference) = match rest.rsplit_once("/manifests/") {
+        Some((name, reference)) => (name, true, reference),
+        None => {
+            let (name, digest) = rest.rsplit_once("/blobs/")?;
+            (name, false, digest)
+        }
+    };
+    let repository = repositories.iter().find(|r| r.name == name)?;
+    let digest = repository
+        .tags
+        .iter()
+        .find(|(tag, _)| manifest && tag == reference)
+        .map_or(reference, |(_, digest)| digest.as_str());
+    let blob = repository.blobs.iter().find(|b| b.digest == digest)?;
+    (blob.is_manifest() == manifest).then_some(Some(blob))
+}
+
 /// One request per connection: `GET` or `HEAD` of `/v2/`, a manifest by tag
 /// or digest, or a blob.
-fn serve(mut stream: TcpStream, blobs: &[Blob]) -> Result<()> {
+fn serve(mut stream: TcpStream, repositories: &[Repository]) -> Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request = String::new();
     reader.read_line(&mut request)?;
@@ -123,30 +198,28 @@ fn serve(mut stream: TcpStream, blobs: &[Blob]) -> Result<()> {
     }
     let mut words = request.split_whitespace();
     let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-    let manifests = format!("/v2/{REPOSITORY}/manifests/");
-    let blobs_path = format!("/v2/{REPOSITORY}/blobs/");
-    let found = if path == "/v2/" {
-        Some(None)
-    } else if let Some(reference) = path.strip_prefix(&manifests) {
-        let manifest = &blobs[0];
-        (reference == TAG || reference == manifest.digest).then_some(Some(manifest))
-    } else if let Some(digest) = path.strip_prefix(&blobs_path) {
-        blobs.iter().find(|b| b.digest == digest).map(Some)
-    } else {
-        None
-    };
-    let head = |status: &str, length: usize, extra: &str| {
+    let head = |status: &str, length: u64, extra: &str| {
         format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n{extra}\r\n")
     };
-    match found {
+    match find(repositories, path) {
         Some(Some(blob)) => {
+            let media_type = match blob.media_type.as_str() {
+                "" => "application/octet-stream",
+                other => other,
+            };
             let extra = format!(
-                "Content-Type: {}\r\nDocker-Content-Digest: {}\r\n",
-                blob.media_type, blob.digest
+                "Content-Type: {media_type}\r\nDocker-Content-Digest: {}\r\n",
+                blob.digest
             );
-            stream.write_all(head("200 OK", blob.bytes.len(), &extra).as_bytes())?;
+            stream.write_all(head("200 OK", blob.size, &extra).as_bytes())?;
             if method != "HEAD" {
-                stream.write_all(&blob.bytes)?;
+                match &blob.content {
+                    Content::Bytes(bytes) => stream.write_all(bytes)?,
+                    Content::File(path) => {
+                        let mut file = fs::File::open(path)?;
+                        std::io::copy(&mut file, &mut stream)?;
+                    }
+                }
             }
         }
         Some(None) => stream.write_all(head("200 OK", 0, "").as_bytes())?,
@@ -176,7 +249,21 @@ mod tests {
         fs::create_dir_all(&work).unwrap();
         let check = work.join("check");
         fs::write(&check, b"\x7fELF not really").unwrap();
-        let port = start(&work, &check).unwrap();
+        let layer = work.join("cached-layer");
+        fs::write(&layer, b"from the cache").unwrap();
+        let cached = CachedImage {
+            pinned: &crate::test_images::NGINX,
+            blobs: vec![crate::test_images::CachedBlob {
+                digest: "sha256:abc".to_owned(),
+                media_type: String::new(),
+                path: layer,
+                size: 14,
+            }],
+        };
+        let port = start(&work, &check, &[cached]).unwrap();
+        let blob = get(port, "/v2/library/nginx/blobs/sha256:abc");
+        assert!(blob.starts_with("HTTP/1.1 200"), "{blob}");
+        assert!(blob.ends_with("\r\n\r\nfrom the cache"), "{blob}");
         assert!(get(port, "/v2/").starts_with("HTTP/1.1 200"));
         let manifest = get(port, &format!("/v2/{REPOSITORY}/manifests/{TAG}"));
         assert!(manifest.starts_with("HTTP/1.1 200"), "{manifest}");
@@ -194,5 +281,46 @@ mod tests {
         let blob = get(port, &format!("/v2/{REPOSITORY}/blobs/{layer}"));
         assert!(blob.contains("bin/check"), "the layer has the program");
         assert!(get(port, "/v2/other/manifests/1").starts_with("HTTP/1.1 404"));
+    }
+
+    #[test]
+    fn requests_find_the_blob_of_their_repository_and_kind() {
+        let blob = |digest: &str, media_type: &str| Blob {
+            digest: digest.to_owned(),
+            media_type: media_type.to_owned(),
+            size: 0,
+            content: Content::Bytes(Vec::new()),
+        };
+        let repositories = [Repository {
+            name: "library/x".to_owned(),
+            tags: vec![("1".to_owned(), "sha256:i".to_owned())],
+            blobs: vec![
+                blob("sha256:i", "application/vnd.oci.image.index.v1+json"),
+                blob("sha256:m", MANIFEST),
+                blob("sha256:c", CONFIG),
+                blob("sha256:l", ""),
+            ],
+        }];
+        let digest = |path: &str| find(&repositories, path).map(|b| b.map(|b| b.digest.as_str()));
+        assert_eq!(digest("/v2/"), Some(None));
+        assert_eq!(digest("/v2/library/x/manifests/1"), Some(Some("sha256:i")));
+        assert_eq!(
+            digest("/v2/library/x/manifests/sha256:m"),
+            Some(Some("sha256:m"))
+        );
+        assert_eq!(
+            digest("/v2/library/x/blobs/sha256:c"),
+            Some(Some("sha256:c"))
+        );
+        assert_eq!(
+            digest("/v2/library/x/blobs/sha256:l"),
+            Some(Some("sha256:l"))
+        );
+        // Each kind only where it belongs, and only in its repository.
+        assert_eq!(digest("/v2/library/x/manifests/sha256:l"), None);
+        assert_eq!(digest("/v2/library/x/blobs/sha256:m"), None);
+        assert_eq!(digest("/v2/library/y/manifests/1"), None);
+        assert_eq!(digest("/v2/x/manifests/1"), None);
+        assert_eq!(digest("/v2/library/x/manifests/2"), None);
     }
 }

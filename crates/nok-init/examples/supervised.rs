@@ -35,6 +35,10 @@
 //! With `nok.test=ctr` it becomes the real nokd, which runs debug containers
 //! that the test asks for from outside (WBS 2.13).
 //!
+//! With `nok.test=apps` it becomes the real nokd, which runs public images
+//! (WBS 2.14). A helper kills that first nokd when the test outside runs a
+//! container named `kill-nokd`; nok-init starts nokd again.
+//!
 //! With `nok.test=net-dhcp` or `nok.test=net-static` it also becomes the real nokd. A
 //! helper then prints the network settings and how far the clock was set, and, for
 //! DHCP, kills nokd once to test a restart. The test reboots the machine from
@@ -50,6 +54,8 @@ use std::{env, fs, io, process};
 
 const COUNTER: &str = "/run/supervised-runs";
 const TEST_PKI: &str = "/etc/nok-test/pki";
+/// Made by nokd for a container named `kill-nokd` (`nok.test=apps`).
+const KILL_REQUEST: &str = "/run/nok/containers/kill-nokd";
 /// Written on the first boot with a STATE partition, read on the next ones.
 const STATE_FILE: &str = "/var/lib/nok/state-test";
 
@@ -106,6 +112,16 @@ fn main() {
             signals::kill_parent();
             return;
         }
+        // The test outside picks the moment: it runs a container of this
+        // name, whose directory nokd makes.
+        Some("kill-nokd-on-request") => {
+            while fs::metadata(KILL_REQUEST).is_err() {
+                sleep(Duration::from_millis(100));
+            }
+            println!("supervised: killing nokd as asked");
+            signals::kill_parent();
+            return;
+        }
         _ => {}
     }
     let cmdline = fs::read_to_string("/proc/cmdline").expect("read command line");
@@ -153,6 +169,9 @@ fn main() {
         .unwrap_or_default();
     if words.contains(&"nok.test=net-dhcp") {
         become_nokd((run == 1).then_some("show-network-and-kill"), &[&ntp]);
+    } else if words.contains(&"nok.test=apps") {
+        // Only the first nokd is killed; the one nok-init starts next stays.
+        become_nokd((run == 1).then_some("kill-nokd-on-request"), &[]);
     } else if words.contains(&"nok.test=net-static") {
         let args = [
             "--net-address=10.0.2.77/24",
