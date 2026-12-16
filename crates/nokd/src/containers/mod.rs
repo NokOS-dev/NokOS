@@ -10,6 +10,8 @@ pub mod record;
 pub mod registry;
 pub mod request;
 pub mod spec;
+#[cfg(target_os = "linux")]
+pub mod watch;
 
 use std::time::Duration;
 
