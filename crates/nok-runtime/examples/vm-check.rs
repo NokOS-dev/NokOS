@@ -39,6 +39,7 @@ mod linux {
         Capabilities, Config, Cpu, DEFAULT_READONLY_PATHS, Linux, Memory, Mount, Namespace,
         NamespaceType, OCI_VERSION, Pids, Process, Resources, Root, User, masked_paths,
     };
+    use nok_runtime::log::{self, LogFile, Rotation, Stream, entry, rotated};
     use nok_runtime::vault::VaultClient;
     use nok_runtime::{Container, Error, Exit, Helper, Runtime, Status, Stdio};
     use nok_runtime::{kernel, seccomp};
@@ -52,6 +53,19 @@ mod linux {
     /// Vault key of that container's output pipe.
     const KEY: &[u8] = b"ctr/kept/stdout";
     const ROOTFS: &str = "/run/runtime-check/rootfs";
+    /// The log of the `logs` check, in its own directory.
+    const LOG: &str = "/run/runtime-check/pods/nok-debug_logs_logs/logs/0.log";
+    /// What the `chatty` payload writes: numbered lines to standard output,
+    /// one in every [`ERR_EVERY`] to standard error as well, then a line
+    /// longer than an entry and a last line without `\n`.
+    const CHATTY_LINES: u32 = 5_000;
+    const ERR_EVERY: u32 = 100;
+    const LONG_LINE: usize = 40_000;
+    /// Small files, so that the output rotates and the oldest goes.
+    const LOG_ROTATION: Rotation = Rotation::Size {
+        max_size: 64 * 1024,
+        max_files: 4,
+    };
     const STATE: &str = "/run/nok/containers";
     const CGROUPS: &str = "/sys/fs/cgroup";
     /// Devices the kernel creates in every new network namespace.
@@ -145,6 +159,113 @@ mod linux {
             + report("pids limit", pids_limit(&runtime))
             + report("security root", security(&runtime, 0))
             + report("security user", security(&runtime, 1000))
+            + report("logs", logs(&runtime))
+    }
+
+    /// A container's output to its CRI log (WBS 2.12): both streams, a line
+    /// cut into entries, rotation with small files, and reading it back.
+    fn logs(runtime: &Runtime) -> Result<(), String> {
+        let path = Path::new(LOG);
+        let (stdio, pipes) = log::pipes().map_err(|e| format!("pipes: {e}"))?;
+        let mut container = runtime
+            .create("logs", &config("logs", "chatty"), stdio)
+            .map_err(|e| format!("create: {e}"))?;
+        // No vault here: the output is only copied.
+        let output = runtime
+            .log_to(&mut container, pipes, path)
+            .map_err(|e| format!("log_to: {e}"))?;
+        let mut file = LogFile::open(path, LOG_ROTATION).map_err(|e| format!("open: {e}"))?;
+        let copier = std::thread::spawn(move || output.copy(&mut file, |_| {}));
+        runtime
+            .start(&mut container)
+            .map_err(|e| format!("start: {e}"))?;
+        let exit = runtime
+            .wait(&mut container)
+            .map_err(|e| format!("wait: {e}"))?;
+        let copied = copier
+            .join()
+            .map_err(|_| "the copier panicked".to_owned())?
+            .map_err(|e| format!("copy: {e}"))?;
+        finish(runtime, container)?;
+        if exit != Exit::Code(0) || copied.dropped != 0 {
+            return Err(format!("{exit:?}, {copied:?}"));
+        }
+        check_log_files(path)?;
+        check_log_lines(path)
+    }
+
+    /// Four files of at most 64 KiB, every entry well formed, the long
+    /// line in parts.
+    fn check_log_files(path: &Path) -> Result<(), String> {
+        let mut parts = 0;
+        for n in 0..4 {
+            let file = rotated(path, n);
+            let bytes = fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+            let Rotation::Size { max_size, .. } = LOG_ROTATION else {
+                return Err("no rotation".to_owned());
+            };
+            if bytes.len() as u64 > max_size {
+                return Err(format!("{} has {} bytes", file.display(), bytes.len()));
+            }
+            for raw in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                let entry =
+                    entry::parse(raw).map_err(|e| format!("{}: {e}: {:?}", file.display(), raw))?;
+                parts += usize::from(entry.partial);
+            }
+        }
+        if rotated(path, 4).exists() {
+            return Err("a fifth file was kept".to_owned());
+        }
+        // The long line in three entries, and the last line.
+        if parts < 3 {
+            return Err(format!("{parts} P entries"));
+        }
+        Ok(())
+    }
+
+    /// The numbered lines run on to the last without a gap (the first ones
+    /// went with the oldest file), then the long line and the unfinished
+    /// last one.
+    fn check_log_lines(path: &Path) -> Result<(), String> {
+        let lines = log::tail(path, None).map_err(|e| format!("tail: {e}"))?;
+        let mut next: [Option<u32>; 2] = [None, None];
+        let mut rest = Vec::new();
+        for line in &lines {
+            let text = String::from_utf8_lossy(&line.content);
+            let (prefix, slot, step) = match line.stream {
+                Stream::Stdout => ("out ", 0, 1),
+                Stream::Stderr => ("err ", 1, ERR_EVERY),
+            };
+            let Some(n) = text
+                .strip_prefix(prefix)
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                rest.push(line);
+                continue;
+            };
+            if next[slot].is_some_and(|want| want != n) {
+                return Err(format!("{text} after {:?}", next[slot]));
+            }
+            next[slot] = Some(n + step);
+        }
+        if next != [Some(CHATTY_LINES + 1), Some(CHATTY_LINES + ERR_EVERY)] {
+            return Err(format!("numbered lines end before {next:?}"));
+        }
+        // Before them may be the end of a line whose start went with the
+        // oldest file.
+        let ending = rest.get(rest.len().saturating_sub(2)..).unwrap_or_default();
+        let shape: Vec<(usize, bool, bool)> = ending
+            .iter()
+            .map(|l| (l.content.len(), l.partial, l.content == b"end"))
+            .collect();
+        if shape != [(LONG_LINE, false, false), (3, true, true)] {
+            return Err(format!("last lines {shape:?}"));
+        }
+        let last = log::tail(path, Some(2)).map_err(|e| format!("tail 2: {e}"))?;
+        if !last.iter().eq(ending.iter().copied()) {
+            return Err("tail of 2 differs".to_owned());
+        }
+        Ok(())
     }
 
     /// What containers need of the kernel (WBS 2.2), with a child cgroup
@@ -836,8 +957,29 @@ mod linux {
                 println!("{}", secure_report());
                 0
             }
+            "chatty" => chatty(),
             _ => 2,
         }
+    }
+
+    /// The output of the `logs` check: see [`CHATTY_LINES`].
+    fn chatty() -> i32 {
+        let mut out = io::stdout().lock();
+        let mut err = io::stderr().lock();
+        for n in 1..=CHATTY_LINES {
+            if writeln!(out, "out {n:05}").is_err() {
+                return 3;
+            }
+            if n % ERR_EVERY == 0 && (out.flush().is_err() || writeln!(err, "err {n:05}").is_err())
+            {
+                return 3;
+            }
+        }
+        let long = "x".repeat(LONG_LINE);
+        if writeln!(out, "{long}").is_err() || write!(out, "end").is_err() || out.flush().is_err() {
+            return 3;
+        }
+        0
     }
 
     /// What the container sees of its security settings (WBS 2.10).

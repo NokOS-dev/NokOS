@@ -93,3 +93,10 @@ path = "fuzz_targets/machine_config.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "cri_log"
+path = "fuzz_targets/cri_log.rs"
+test = false
+doc = false
+bench = false

@@ -260,6 +260,19 @@ fn machine_config() -> Vec<Vec<u8>> {
     .to_vec()
 }
 
+/// Log lines as nokd and containerd write them, and container output.
+fn cri_log() -> Vec<Vec<u8>> {
+    [
+        "2026-12-16T01:02:03.123456789Z stdout F hello world\n",
+        "2026-12-16T01:02:03.1Z stderr P part\n2026-12-16T01:02:03.2Z stderr F  end\n",
+        "2026-12-16T10:02:03.123456789+09:00 stdout F \n",
+        "plain output\nwithout a last newline",
+        "\r\n\n\t\n",
+    ]
+    .map(|s| s.as_bytes().to_vec())
+    .to_vec()
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -284,5 +297,6 @@ fn main() -> io::Result<()> {
     write(dir, "init_proto", init_proto())?;
     write(dir, "cgroup_stats", cgroup_stats())?;
     write(dir, "machine_config", machine_config())?;
+    write(dir, "cri_log", cri_log())?;
     Ok(())
 }

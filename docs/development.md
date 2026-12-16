@@ -408,11 +408,38 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
   3. 판단 표(`nok_runtime::recover::decide`): 살아 있으면 입양, 기록이 있으면 그 종료 코드, 막 끝났는데 기록이 없으면 2초까지 다시 묻고, 그래도 없으면 `unknown`(CRI에서는 255).
   4. 상태 파일 없는 `/nok/<id>` cgroup, `/run/nok/containers/<id>`, 보관소 키 `ctr/<id>/…`는 지웁니다. 깨진 상태 파일의 컨테이너는 건드리지 않습니다.
 - **종료 기록 ACK:** 상태 파일에 반영한 뒤에 ACK합니다. 아직 끝나지 않은 다른 컨테이너의 기록만 남기고, 나머지(컨테이너가 아닌 고아 프로세스)는 지웁니다.
-- **보관소 키:** `Runtime::keep`이 fd를 `ctr/<id>/<이름>`으로 맡기고 상태에 적습니다. 복구 때 되찾은 fd는 `Recovered::kept`로 돌려줍니다. 파이프를 만들고 읽는 일은 2.12입니다.
+- **보관소 키:** `Runtime::keep`이 fd를 `ctr/<id>/<이름>`으로 맡기고 상태에 적습니다. 복구 때 되찾은 fd는 `Recovered::kept`로 돌려줍니다. 출력 파이프는 아래 "컨테이너 로그"를 보세요.
 - **nokd:** 입양한 컨테이너마다 블로킹 스레드 하나가 pidfd를 `poll`로 기다립니다. tokio `AsyncFd` 등록은 1.54부터 unsafe라서 쓰지 않습니다. nokd가 컨테이너를 직접 만들게 되면(2.13) 스레드 하나가 모든 pidfd를 보는 방식으로 바꿉니다.
 - **시험:**
   - 단위: 상태 파일 왕복·고정 형식·깨진 입력, 저장소, 판단 표의 모든 칸, 남겨 둘 종료 기록
   - VM `recover` 사례: `recover-check`가 컨테이너 넷(계속 도는 것, 곧 코드 7로 끝나는 것, 시작하지 않은 것, 상태 파일 없는 것)을 남기고 스스로 SIGKILL합니다. 다시 뜬 진짜 nokd가 둘을 입양하고, 코드 7을 보관소에서 받고, 남은 cgroup·디렉터리를 지우고, 입양한 컨테이너가 끝나면 코드 9를 기록하는지 확인합니다.
+
+### 컨테이너 로그 (WBS 2.12)
+
+컨테이너의 표준 출력·오류를 CRI 로그 형식으로 씁니다(`nok_runtime::log`). 결정과 이유는 이슈 #81입니다.
+
+| 항목 | 내용 |
+|---|---|
+| 한 줄 | `2026-12-16T01:02:03.123456789Z stdout F 내용`. 시각은 UTC 나노초 9자리. `F`는 줄 끝, `P`는 같은 스트림의 다음 항목으로 이어짐 |
+| 나누기 | 16KiB(containerd 기본)를 넘는 줄은 `P`로 나눔. 읽은 덩어리 끝의 반쪽 줄은 기다리지 않고 바로 `P`로 씀 |
+| 위치 | Phase 3: kubelet이 준 경로. Phase 2 `nokctl run`: `/var/log/pods/nok-debug_<id>_<id>/<id>/0.log` (`log::debug_log_path`) |
+| 회전 | 기본 10MiB × 5개(kubelet 기본값). `0.log` → `0.log.1` … `0.log.4`, 오래된 것부터 `rename`. 한 항목은 한 파일 안에만. Phase 3에서는 kubelet이 회전하므로 `Rotation::None`과 `LogFile::reopen` |
+| 읽기 | `log::tail(경로, n)`: 회전된 파일까지 거슬러 마지막 n줄. `log::Follow`: tail 바로 뒤부터 블로킹 없이 이어 읽고 회전을 따라감. `P` 조각은 스트림별로 한 줄로 합침 |
+
+- **쓰는 순서 (nokd, 2.13에서 연결):**
+  1. `log::pipes()`: stdout·stderr 파이프, 버퍼 1MiB(`F_SETPIPE_SZ`, ADR-016)
+  2. `Runtime::create`에 쓰는 쪽을 넘김
+  3. `Runtime::log_to`: 읽는 쪽을 보관소 `ctr/<id>/stdout`·`stderr`에 맡기고 상태 파일에 `log_path`를 적음
+  4. 블로킹 스레드에서 `nokd::supervision::copy_output`(= `Output::copy`)
+  5. `Runtime::start`
+- **nokd가 죽는 순간:** 복사기는 `tee`로 파이프를 비우지 않고 덩어리(최대 64KiB)를 엿봐 로그에 쓴 **뒤에** 그만큼 파이프에서 버립니다. 그래서 잃는 것은 없고, 쓰기와 버리기 사이에 죽으면 그 덩어리가 두 번 쓰일 수 있습니다.
+- **nokd가 없는 동안:** 파이프는 보관소가 열어 두므로 컨테이너는 SIGPIPE를 받지 않습니다. 1MiB가 차면 컨테이너의 쓰기가 멈추고, 다시 뜬 nokd가 `Output::recovered`로 같은 파일에 이어 쓰면 풀립니다. nokd가 없는 동안 끝난 컨테이너의 파이프도 마저 비웁니다.
+- **쓰기 실패(디스크 가득 참 등):** 파이프는 계속 비워 컨테이너가 멈추지 않게 하고, 버린 바이트 수를 셉니다. nokd는 처음 실패할 때와 다시 쓰게 될 때 경고를 남깁니다.
+- **시험:**
+  - 단위: 시각 형식, 나누기·해석, 회전(크기·개수·번호 빈칸·파일 하나), `tail`·`Follow`, 상태 파일 `log_path`. 파이프·복사기 시험은 Linux 전용이라 노트북에서는 `cargo xtask builder run cargo test -p nok-runtime --lib log`
+  - 퍼징 대상 `cri_log`
+  - VM `supervise` 사례 `runtime-check: logs`: 실제 컨테이너 출력, 16KiB 넘는 줄, 64KiB × 4개 회전, `tail`
+  - VM `recover` 사례: `alive`가 번호 붙은 줄 6만 개를 쓰는 사이 nokd를 SIGKILL하고, 다시 뜬 nokd가 이어 쓴 로그에서 `log-check`가 빠진 번호가 없는지 확인합니다(중복은 허용)
 
 ### 이미지 해석과 콘텐츠 저장소 (WBS 2.4)
 
@@ -586,6 +613,7 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
 | `init_proto` | `decode_request`, `decode_reply` | 다시 인코딩해도 크기 한도 안, 같은 메시지 |
 | `cgroup_stats` | `cgroup::parse::{value, keyed, pressure}` | 입력·줄 수 한도 |
 | `machine_config` | `nok_config::schema::parse` | 호스트 이름 규칙, 시간 서버 3개 이하 |
+| `cri_log` | `nok_runtime::log::entry::{parse, split}` | 나눈 항목을 다시 읽으면 원래 출력, 항목 길이 한도 |
 
 ```sh
 cargo xtask builder image --fuzz                                        # 퍼징 이미지

@@ -160,6 +160,7 @@ impl Runtime {
             finished: state.finished,
             adopted: true,
             vault_keys: state.vault_keys,
+            log_path: state.log_path,
         };
         if let Decision::Ended(exit) = decision {
             self.record_exit(&mut container, exit)?;

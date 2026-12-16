@@ -33,7 +33,7 @@ pub const LANES: &[&[&str]] = &[
     &["registry_auth"],
     &["tar_header"],
     &["unpack"],
-    &["init_proto", "cgroup_stats", "machine_config"],
+    &["init_proto", "cgroup_stats", "machine_config", "cri_log"],
 ];
 
 /// Memory one fuzzer may use (ASan included); seven run at once.
