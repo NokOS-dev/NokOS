@@ -261,3 +261,58 @@ async fn container_logs_are_checked() {
     assert_eq!(error.code(), Code::NotFound);
     node.stop().await;
 }
+
+fn entry(stream: &str, tag: &str, text: &str) -> String {
+    format!("2026-12-16T00:00:00.000000000Z {stream} {tag} {text}\n")
+}
+
+#[tokio::test]
+async fn container_logs_tail_and_follow_until_the_end() {
+    let node = Node::start("ctr-follow", FakePower::default()).await;
+    let path = node.dir.join("0.log");
+    let lines = [
+        entry("stdout", "F", "one"),
+        entry("stderr", "F", "two"),
+        entry("stdout", "P", "thr"),
+        entry("stdout", "F", "ee"),
+    ];
+    std::fs::write(&path, lines.concat()).unwrap();
+    *node.containers.log.lock().unwrap() = Some(path.clone());
+    let reader = node.client_cert("reader");
+    let mut client = node.connect(Some(&reader)).await.unwrap();
+    let request = |follow| ContainerLogsRequest {
+        id: "known".into(),
+        tail_lines: 2,
+        follow,
+    };
+
+    let mut stream = client
+        .container_logs(request(false))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(stream.message().await.unwrap().unwrap().line, "two");
+    assert_eq!(stream.message().await.unwrap().unwrap().line, "three");
+    assert!(stream.message().await.unwrap().is_none());
+
+    *node.containers.running.lock().unwrap() = true;
+    let mut stream = client
+        .container_logs(request(true))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(stream.message().await.unwrap().unwrap().line, "two");
+    assert_eq!(stream.message().await.unwrap().unwrap().line, "three");
+    let more = [entry("stdout", "F", "four"), entry("stdout", "P", "no end")];
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, more.concat().as_bytes()).unwrap();
+    assert_eq!(stream.message().await.unwrap().unwrap().line, "four");
+    // The container ends: its last line without an end, then the end.
+    *node.containers.running.lock().unwrap() = false;
+    assert_eq!(stream.message().await.unwrap().unwrap().line, "no end");
+    assert!(stream.message().await.unwrap().is_none());
+    node.stop().await;
+}
