@@ -435,6 +435,7 @@ const CASES: &[Case] = &[
         messages: &[
             "container seven: ended, exit code 7",
             "container hostnet: ended, exit code 7",
+            "container talk: ended, exit code 7",
             "container sleeper: did not stop in time, killing it",
             "container sleeper: ended, signal 9",
         ],

@@ -1,6 +1,6 @@
 //! The `ctr` boot of `cargo xtask test vm` (WBS 2.13): debug containers
 //! through the management API, with nokctl from outside the VM and the image
-//! of [`test_registry`]. Container logs come with WBS 2.12.
+//! of [`test_registry`], with their output in the CRI log (WBS 2.12).
 
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,18 @@ impl Outside<'_> {
         self.wait_for_status("sleeper", "running")?;
         self.expect_exit("admin", &["run", "--name", "seven", image], 1)?;
 
+        // Output reaches the CRI log (WBS 2.12): `late` prints "after" and
+        // ends with code 7.
+        let late = ["/bin/check", "payload", "late"];
+        let args = [&["run", "--name", "talk", image][..], &late].concat();
+        self.expect_exit("admin", &args, 0)?;
+        self.wait_for_status("talk", "exited (7)")?;
+        let logs = self.expect_exit("reader", &["logs", "talk", "--tail", "10"], 0)?;
+        ensure!(logs == "after\n", "logs printed {logs:?}");
+        // Follow ends by itself: the container has ended.
+        let logs = self.expect_exit("reader", &["logs", "talk", "-f"], 0)?;
+        ensure!(logs == "after\n", "logs -f printed {logs:?}");
+
         // Still running: refused.
         self.expect_exit("admin", &["rm", "sleeper"], 1)?;
         let stopped = self.expect_exit("admin", &["stop", "--timeout", "2", "sleeper"], 0)?;
@@ -50,13 +62,15 @@ impl Outside<'_> {
             stopped.contains("exited (signal 9)"),
             "stop printed {stopped:?}"
         );
-        for id in ["sleeper", "seven", "hostnet"] {
+        for id in ["sleeper", "seven", "hostnet", "talk"] {
             self.expect_exit("reader", &["rm", id], 4)?;
             self.expect_exit("admin", &["rm", id], 0)?;
         }
         let ps = self.expect_exit("reader", &["ps"], 0)?;
         ensure!(ps.lines().count() == 1, "containers left:\n{ps}");
-        println!("containers: pull, run, ps, stop and rm passed");
+        // Its log went with it.
+        self.expect_exit("reader", &["logs", "talk"], 1)?;
+        println!("containers: pull, run, ps, logs, stop and rm passed");
         Ok(())
     }
 
