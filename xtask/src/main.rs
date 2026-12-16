@@ -13,10 +13,12 @@ mod kernel;
 mod ovmf;
 mod proto;
 mod rootfs;
+mod test_ctr;
 mod test_net;
 mod test_ntp;
 #[path = "../../crates/nokd/src/test_pki.rs"]
 mod test_pki;
+mod test_registry;
 mod test_vm;
 mod util;
 mod vm;

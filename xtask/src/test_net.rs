@@ -70,7 +70,7 @@ pub fn make_certificates(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     make_ca(dir, "ca");
     make_cert(dir, "ca", "node", "serverAuth", "IP:127.0.0.1");
-    for role in ["reader", "operator"] {
+    for role in ["reader", "operator", "admin"] {
         make_cert(dir, "ca", role, "clientAuth", &client_san(role));
     }
     make_ca(dir, "other");
@@ -154,7 +154,7 @@ impl Outside<'_> {
         }
     }
 
-    fn wait_for_version(&self) -> Result<String> {
+    pub(crate) fn wait_for_version(&self) -> Result<String> {
         let start = Instant::now();
         loop {
             let output = self.nokctl("reader", &["version"])?;
@@ -182,7 +182,7 @@ impl Outside<'_> {
         }
     }
 
-    fn expect_log(&self, source: &str, text: &str) -> Result<()> {
+    pub(crate) fn expect_log(&self, source: &str, text: &str) -> Result<()> {
         let logs = self.expect_exit("reader", &["logs", source, "--tail", "10000"], 0)?;
         ensure!(
             logs.contains(text),
@@ -192,7 +192,7 @@ impl Outside<'_> {
     }
 
     /// Returns what was printed.
-    fn expect_exit(&self, identity: &str, args: &[&str], code: i32) -> Result<String> {
+    pub(crate) fn expect_exit(&self, identity: &str, args: &[&str], code: i32) -> Result<String> {
         let output = self.nokctl(identity, args)?;
         ensure!(
             output.status.code() == Some(code),

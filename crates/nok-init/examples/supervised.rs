@@ -32,6 +32,9 @@
 //! nok-runtime), which leaves containers behind, kills itself and then
 //! becomes the real nokd, which finds them again (WBS 2.11).
 //!
+//! With `nok.test=ctr` it becomes the real nokd, which runs debug containers
+//! that the test asks for from outside (WBS 2.13).
+//!
 //! With `nok.test=net-dhcp` or `nok.test=net-static` it also becomes the real nokd. A
 //! helper then prints the network settings and how far the clock was set, and, for
 //! DHCP, kills nokd once to test a restart. The test reboots the machine from
@@ -133,6 +136,8 @@ fn main() {
         become_nokd(Some("show-config"), &["--ntp-server=10.0.2.2:9"]);
     } else if words.contains(&"nok.test=config-bad") {
         become_nokd(Some("reboot-later"), &[]);
+    } else if words.contains(&"nok.test=ctr") {
+        become_nokd(None, &[]);
     }
     let run = fs::read_to_string(COUNTER)
         .ok()
