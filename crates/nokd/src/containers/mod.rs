@@ -7,6 +7,7 @@
 //! (`node`), elsewhere [`Unsupported`], and a fake in tests.
 
 pub mod request;
+pub mod spec;
 
 use std::time::Duration;
 
