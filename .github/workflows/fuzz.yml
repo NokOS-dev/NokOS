@@ -2,6 +2,11 @@
 # Phase 2 criterion is 24 hours without a crash, as four runs of 6 hours
 # (#52 decision 8). The corpus is kept on the host between runs.
 #
+# One dispatch runs `rounds` rounds one after another (a matrix with
+# max-parallel 1): GitHub keeps only one pending run per concurrency group
+# and cancels the others, so four separate dispatches would not all run.
+# Each round starts from the corpus the round before left on the host.
+#
 # Security (docs/ci-runner-security.md): manual dispatch only, or a call from
 # kvm.yml. Do not add pull_request, pull_request_target, push or schedule
 # triggers here.
@@ -11,9 +16,13 @@ on:
   workflow_dispatch:
     inputs:
       minutes:
-        description: "Wall time of the fuzzing (360 = one of the four 6-hour runs)"
+        description: "Wall time of the fuzzing in each round (360 = 6 hours)"
         type: number
         default: 360
+      rounds:
+        description: "Rounds, one after another (1 to 4; 4 × 360 = the 24 hours of Phase 2)"
+        type: number
+        default: 1
       targets:
         description: "Targets separated by spaces; empty = all, in the lanes of cargo xtask fuzz"
         type: string
@@ -63,10 +72,19 @@ env:
 
 jobs:
   fuzz:
-    name: fuzz (WBS 2.7)
+    name: fuzz (WBS 2.7, round ${{ matrix.round }})
     if: github.repository == 'NokOS-dev/NokOS'
     runs-on: [self-hosted, linux, x64, kvm]
-    # 7 hours of fuzzing at most, plus building and shrinking the corpus.
+    strategy:
+      # In order, and a crash or failure stops the rounds after it.
+      max-parallel: 1
+      fail-fast: true
+      matrix:
+        # 1..rounds. A call from kvm.yml has no `rounds` input: one round.
+        # Any other number gives no list and fails the run.
+        round: ${{ fromJSON('{"1":[1],"2":[1,2],"3":[1,2,3],"4":[1,2,3,4]}')[format('{0}', inputs.rounds || 1)] }}
+    # 7 hours of fuzzing at most, plus building and shrinking the corpus;
+    # for each round.
     timeout-minutes: 540
     env:
       MINUTES: ${{ inputs.minutes }}
@@ -74,6 +92,7 @@ jobs:
     steps:
       - name: Check inputs
         run: |
+          echo "round ${{ matrix.round }} of ${{ inputs.rounds || 1 }}"
           [[ "$MINUTES" =~ ^[0-9]+$ ]] && (( MINUTES >= 1 && MINUTES <= 420 )) \
             || { echo "minutes must be 1 to 420, got '$MINUTES'"; exit 1; }
           [[ "$TARGETS" =~ ^[a-z_\ ]*$ ]] \
@@ -117,13 +136,14 @@ jobs:
         if: always()
         run: |
           if [ -f target/fuzz/summary.md ]; then
+            echo "## Round ${{ matrix.round }}" >> "$GITHUB_STEP_SUMMARY"
             cat target/fuzz/summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Upload crashing inputs and logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: fuzz-results
+          name: fuzz-results-round-${{ matrix.round }}
           path: |
             fuzz/artifacts/
             target/fuzz/logs/
@@ -134,7 +154,7 @@ jobs:
         if: always() && steps.cmin.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
-          name: fuzz-corpus
+          name: fuzz-corpus-round-${{ matrix.round }}
           path: target/fuzz/corpus/
           if-no-files-found: ignore
           retention-days: 14
