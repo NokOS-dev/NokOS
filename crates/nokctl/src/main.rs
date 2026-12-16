@@ -372,6 +372,12 @@ mod tests {
         for args in [
             &["nokctl", "logs"][..],
             &["nokctl", "logs", "../kubelet"],
+            &["nokctl", "run"],
+            &["nokctl", "run", "--name", "nokd", "busybox"],
+            &["nokctl", "run", "--memory", "lots", "busybox"],
+            &["nokctl", "run", "--network", "bridge", "busybox"],
+            &["nokctl", "stop", "a", "--timeout", "301"],
+            &["nokctl", "rm", "a/b"],
             &["nokctl", "logs", "nokd", "--tail", "0"],
             &["nokctl", "logs", "nokd", "--tail", "10001"],
             &["nokctl", "--node", "http://node", "version"],
@@ -381,6 +387,45 @@ mod tests {
         }
         let args = ["nokctl", "logs", "nok-init", "-f", "--node", "node1"];
         assert!(Cli::try_parse_from(args).is_ok());
+    }
+
+    #[test]
+    fn logs_take_node_logs_or_a_container() {
+        let target = |name: &str| match Cli::try_parse_from(["nokctl", "logs", name]) {
+            Ok(Cli {
+                command: Command::Logs { source, .. },
+                ..
+            }) => source,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(target("nok-init"), Target::Node(Source::NokInit)));
+        assert!(matches!(target("kubelet"), Target::Container(id) if id == "kubelet"));
+    }
+
+    #[test]
+    fn run_keeps_the_command_with_its_options() {
+        let args = [
+            "nokctl",
+            "run",
+            "-e",
+            "A=1",
+            "--network",
+            "host",
+            "busybox",
+            "sh",
+            "-c",
+            "ls -l",
+        ];
+        let Ok(Cli {
+            command: Command::Run(run),
+            ..
+        }) = Cli::try_parse_from(args)
+        else {
+            panic!("not parsed");
+        };
+        let text = format!("{run:?}");
+        assert!(text.contains(r#"args: ["sh", "-c", "ls -l"]"#), "{text}");
+        assert!(text.contains("Host"), "{text}");
     }
 
     #[test]

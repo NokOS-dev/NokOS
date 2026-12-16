@@ -295,3 +295,76 @@ pub async fn logs(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_follow_the_node_rule_and_avoid_log_names() {
+        assert!(new_id("web-1.a_b").is_ok());
+        for bad in ["", ".", "..", "a/b", "a b", "nokd", "kernel", "nok-init"] {
+            assert!(new_id(bad).is_err(), "{bad}");
+        }
+        assert!(new_id(&"a".repeat(65)).is_err());
+        assert!(container_id(&random_id()).is_ok());
+    }
+
+    #[test]
+    fn sizes_and_cpus() {
+        assert_eq!(bytes("1024").unwrap(), 1024);
+        assert_eq!(bytes("64m").unwrap(), 64 << 20);
+        assert_eq!(bytes("64Mi").unwrap(), 64 << 20);
+        assert_eq!(bytes("1G").unwrap(), 1 << 30);
+        assert_eq!(bytes("2KiB").unwrap(), 2048);
+        for bad in ["", "m", "-1", "1.5g", "99999999999g", "1t"] {
+            assert!(bytes(bad).is_err(), "{bad}");
+        }
+        assert_eq!(cpus("0.5").unwrap(), 500);
+        assert_eq!(cpus("2").unwrap(), 2000);
+        for bad in ["0", "-1", "abc", "0.0001", "NaN"] {
+            assert!(cpus(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn container(id: &str, status: ContainerStatus, exit: Option<container::Exit>) -> Container {
+        Container {
+            id: id.into(),
+            image: "docker.io/library/busybox:1".into(),
+            status: status as i32,
+            pid: 7,
+            exit,
+            command: vec!["sleep".into(), "60".into()],
+            ..Container::default()
+        }
+    }
+
+    #[test]
+    fn the_table_lines_up() {
+        let mut oom = container(
+            "b",
+            ContainerStatus::Exited,
+            Some(container::Exit::Signal(9)),
+        );
+        oom.oom_killed = true;
+        let rows = table(&[
+            container("a-long-name", ContainerStatus::Running, None),
+            oom,
+            container(
+                "c",
+                ContainerStatus::Exited,
+                Some(container::Exit::ExitCode(7)),
+            ),
+        ]);
+        let lines = columns(&rows);
+        assert_eq!(
+            lines,
+            [
+                "CONTAINER    IMAGE                        STATUS                            PID  COMMAND",
+                "a-long-name  docker.io/library/busybox:1  running                           7    sleep 60",
+                "b            docker.io/library/busybox:1  exited (signal 9, out of memory)  7    sleep 60",
+                "c            docker.io/library/busybox:1  exited (7)                        7    sleep 60",
+            ]
+        );
+    }
+}

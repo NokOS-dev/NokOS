@@ -56,7 +56,7 @@ impl Node {
         fs::create_dir_all(&dir).unwrap();
         make_ca(&dir, "ca");
         make_cert(&dir, "ca", "node", "serverAuth", "DNS:localhost");
-        for role in ["reader", "operator"] {
+        for role in ["reader", "operator", "admin"] {
             make_cert(&dir, "ca", role, "clientAuth", &client_san(role));
         }
         let tls = pki::load(&Paths {
@@ -331,5 +331,33 @@ async fn unreachable_and_silent_nodes_end_with_an_error() {
     let address = silent.local_addr().unwrap();
     let error = fails(&run(with_port(address)).await, 5);
     assert!(error.contains("no answer"), "{error}");
+    node.stop().await;
+}
+
+/// The node of this test runs no containers; what matters is who may ask.
+#[tokio::test(flavor = "multi_thread")]
+async fn container_commands_need_admin_to_change() {
+    let node = Node::start("containers").await;
+    let output = node.nokctl("reader", &["ps"]).await;
+    succeeds(&output);
+    assert!(stdout(&output).starts_with("CONTAINER  IMAGE  STATUS  PID  COMMAND"));
+    for change in [
+        &["pull", "busybox"][..],
+        &["run", "busybox", "sh"],
+        &["stop", "a"],
+        &["rm", "a"],
+    ] {
+        for identity in ["reader", "operator"] {
+            let error = fails(&node.nokctl(identity, change).await, 4);
+            assert!(error.contains("needs role Admin"), "{change:?}: {error}");
+        }
+        let error = fails(&node.nokctl("admin", change).await, 1);
+        assert!(
+            error.contains("cannot run containers"),
+            "{change:?}: {error}"
+        );
+    }
+    let error = fails(&node.nokctl("reader", &["logs", "a"]).await, 1);
+    assert!(error.contains("WBS 2.12"), "{error}");
     node.stop().await;
 }
