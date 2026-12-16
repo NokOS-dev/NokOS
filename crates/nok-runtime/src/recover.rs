@@ -92,6 +92,7 @@ mod tests {
             exit: stopped.then_some(Exit::Code(3)),
             oom_killed: false,
             vault_keys: Vec::new(),
+            log_path: None,
         }
     }
 

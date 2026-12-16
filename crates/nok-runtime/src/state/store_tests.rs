@@ -31,6 +31,7 @@ fn state(id: &str) -> ContainerState {
         exit: None,
         oom_killed: false,
         vault_keys: Vec::new(),
+        log_path: None,
     }
 }
 

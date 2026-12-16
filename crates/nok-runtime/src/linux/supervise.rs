@@ -203,6 +203,7 @@ mod tests {
             exit: (status == Status::Stopped).then_some(Exit::Code(0)),
             oom_killed: false,
             vault_keys: Vec::new(),
+            log_path: None,
         };
         let states = [
             state("running", 10, Status::Running),
