@@ -18,6 +18,7 @@
 
 mod helper;
 mod init;
+mod logs;
 mod recovery;
 mod supervise;
 

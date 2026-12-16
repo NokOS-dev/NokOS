@@ -197,7 +197,7 @@ impl ContainerState {
 
 /// An absolute path of normal components, at least one: joined to a root
 /// (such as the cgroup hierarchy's) it stays below it.
-fn below_root(path: &str) -> bool {
+pub(crate) fn below_root(path: &str) -> bool {
     let path = Path::new(path);
     let mut components = path.components();
     components.next() == Some(Component::RootDir)
