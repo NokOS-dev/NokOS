@@ -1,6 +1,7 @@
 //! NokOS operator CLI: a thin client for the node management API.
 
 mod client;
+mod containers;
 mod node;
 mod output;
 mod timeline;
@@ -78,10 +79,11 @@ impl TargetArgs {
 enum Command {
     /// Print the version of nokctl and, with --node, of the node.
     Version,
-    /// Print the logs of a node.
+    /// Print the logs of a node (kernel, nok-init, nokd) or of a container.
     Logs {
-        #[arg(value_enum)]
-        source: Source,
+        /// kernel, nok-init, nokd, or a container ID.
+        #[arg(value_parser = log_target)]
+        source: Target,
         /// How many past lines to print.
         #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_TAIL)))]
         tail: u32,
@@ -104,6 +106,28 @@ enum Command {
     /// Print when each boot stage of a node was reached, in seconds since its
     /// kernel started.
     BootTimeline,
+    /// Download an image to a node for debug containers (admin).
+    Pull {
+        /// Such as busybox:1.37 or ghcr.io/org/tool@sha256:...
+        image: String,
+    },
+    /// Start a debug container from a pulled image (admin). Prints its ID.
+    Run(containers::RunArgs),
+    /// List the containers of a node.
+    Ps,
+    /// Stop a container: SIGTERM, then SIGKILL after the timeout (admin).
+    Stop {
+        #[arg(value_parser = containers::container_id)]
+        id: String,
+        /// Seconds before SIGKILL, at most 300.
+        #[arg(long, short, default_value_t = 10, value_parser = clap::value_parser!(u32).range(1..=300))]
+        timeout: u32,
+    },
+    /// Remove a stopped container and its files (admin).
+    Rm {
+        #[arg(value_parser = containers::container_id)]
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -111,6 +135,22 @@ enum Source {
     Kernel,
     NokInit,
     Nokd,
+}
+
+/// What `logs` prints.
+#[derive(Debug, Clone)]
+enum Target {
+    Node(Source),
+    Container(String),
+}
+
+fn log_target(text: &str) -> Result<Target, String> {
+    if let Ok(source) = Source::from_str(text, false) {
+        return Ok(Target::Node(source));
+    }
+    containers::container_id(text)
+        .map(Target::Container)
+        .map_err(|e| format!("not kernel, nok-init or nokd, nor a container ID: {e}"))
 }
 
 impl From<Source> for LogSource {
@@ -154,12 +194,20 @@ async fn run(cli: Cli) -> Result<(), Error> {
             Ok(())
         }
         Command::Logs {
-            source,
+            source: Target::Container(id),
+            tail,
+            follow,
+        } => {
+            let mut client = connect(target.node()?, &target.paths()?).await?;
+            containers::logs(&mut client, id, tail, follow, print).await
+        }
+        Command::Logs {
+            source: Target::Node(source),
             tail,
             follow,
         } if follow => logs(target, source, tail, follow).await,
         Command::Logs {
-            source,
+            source: Target::Node(source),
             tail,
             follow,
         } => {
@@ -203,6 +251,34 @@ async fn run(cli: Cli) -> Result<(), Error> {
                 print(&line)?;
             }
             Ok(())
+        }
+        Command::Pull { image } => {
+            let mut client = connect(target.node()?, &target.paths()?).await?;
+            print(&containers::pull(&mut client, image).await?)
+        }
+        Command::Run(args) => {
+            let mut client = connect(target.node()?, &target.paths()?).await?;
+            print(&containers::run(&mut client, args).await?)
+        }
+        Command::Ps => {
+            let mut client = connect(target.node()?, &target.paths()?).await?;
+            let list = containers::list(&mut client).await?;
+            let rows: Vec<Vec<String>> = containers::table(&list)
+                .into_iter()
+                .map(|row| row.iter().map(|cell| printable(cell)).collect())
+                .collect();
+            for line in containers::columns(&rows) {
+                print(&line)?;
+            }
+            Ok(())
+        }
+        Command::Stop { id, timeout } => {
+            let mut client = connect(target.node()?, &target.paths()?).await?;
+            print(&containers::stop(&mut client, id, timeout).await?)
+        }
+        Command::Rm { id } => {
+            let mut client = connect(target.node()?, &target.paths()?).await?;
+            print(&containers::remove(&mut client, id).await?)
         }
     }
 }
@@ -295,7 +371,7 @@ mod tests {
     fn bad_arguments_are_refused() {
         for args in [
             &["nokctl", "logs"][..],
-            &["nokctl", "logs", "kubelet"],
+            &["nokctl", "logs", "../kubelet"],
             &["nokctl", "logs", "nokd", "--tail", "0"],
             &["nokctl", "logs", "nokd", "--tail", "10001"],
             &["nokctl", "--node", "http://node", "version"],
