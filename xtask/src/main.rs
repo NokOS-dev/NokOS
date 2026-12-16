@@ -13,6 +13,7 @@ mod kernel;
 mod ovmf;
 mod proto;
 mod rootfs;
+mod test_apps;
 mod test_ctr;
 mod test_images;
 mod test_net;

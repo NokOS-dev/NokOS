@@ -171,7 +171,7 @@ impl Outside<'_> {
         }
     }
 
-    fn wait_for_log(&self, source: &str, text: &str) -> Result<()> {
+    pub(crate) fn wait_for_log(&self, source: &str, text: &str) -> Result<()> {
         let start = Instant::now();
         loop {
             match self.expect_log(source, text) {
@@ -203,7 +203,7 @@ impl Outside<'_> {
         Ok(String::from_utf8(output.stdout)?)
     }
 
-    fn nokctl(&self, identity: &str, args: &[&str]) -> Result<Output> {
+    pub(crate) fn nokctl(&self, identity: &str, args: &[&str]) -> Result<Output> {
         Command::new(self.nokctl)
             .current_dir(self.pki)
             .args(["--node", &format!("127.0.0.1:{}", self.port)])

@@ -452,6 +452,38 @@ const CASES: &[Case] = &[
             "registry settings are not used",
         ],
     },
+    // Public images (WBS 2.14, #87): nginx, redis and postgres from the
+    // registry of the test, their limits, and nokd killed while they run.
+    // nokctl from outside does the rest (`test_apps`).
+    Case {
+        name: "apps",
+        var: IN_MEMORY,
+        service: &["nokd started", "management API listening"],
+        messages: &[
+            "container hog: ended, signal 9 (out of memory)",
+            "container spin: ended, exit code 0",
+            "supervised: killing nokd as asked",
+            "nokd was killed by signal 9, restarting in",
+            "container web: adopted (running), pid ",
+            " containers found, ",
+            "container counter: ended, exit code 0",
+        ],
+        end: None,
+        outside: Some("10.0.2.15/24"),
+        state: None,
+        image: None,
+        rdinit: Some("/tmpfs-root"),
+        absent: &[
+            "containers: ",
+            "cannot watch it",
+            "registry settings are not used",
+            "supervision: recovery failed",
+            "unknown exit",
+            "cannot open its log",
+            "cannot write its log",
+            "copying its output",
+        ],
+    },
     Case {
         name: "state-new",
         var: &[
@@ -688,6 +720,16 @@ const DRIVES: &[Drive] = &[
     },
     Drive {
         name: "ctr",
+        config: "version: 1\n\
+         time:\n  servers: [\"10.0.2.2:@NTP@\"]\n\
+         registries:\n  mirrors:\n    test.local: [\"http://10.0.2.2:@REG@\"]\n\
+         \x20 insecure: [\"10.0.2.2:@REG@\"]\n",
+        pki: false,
+    },
+    // As `ctr`: the public images are asked for under `test.local`, so a
+    // failing mirror never leads to Docker Hub.
+    Drive {
+        name: "apps",
         config: "version: 1\n\
          time:\n  servers: [\"10.0.2.2:@NTP@\"]\n\
          registries:\n  mirrors:\n    test.local: [\"http://10.0.2.2:@REG@\"]\n\
@@ -947,7 +989,9 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         disk: drive.as_deref(),
         config_drive: config.as_deref(),
         append: &append,
-        memory_mb: 512,
+        // The public images and their unpacked layers live in `/var`, in
+        // memory (#87: 2 GB, within the 2–3 GB per test VM).
+        memory_mb: if case.name == "apps" { 2048 } else { 512 },
         serial_log: Some(log.clone()),
         forward: guest.as_deref().map(|guest| Forward {
             host_port: outside.port,
@@ -977,10 +1021,10 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             && missing_of(&[EXPECTED, case.service], &read_lossy(&log)).is_none()
         {
             to_check = None;
-            checked = if case.name == "ctr" {
-                outside.containers()
-            } else {
-                outside.check(address)
+            checked = match case.name {
+                "ctr" => outside.containers(),
+                "apps" => outside.apps(),
+                _ => outside.check(address),
             };
             if checked.is_err() {
                 let _ = child.kill();
