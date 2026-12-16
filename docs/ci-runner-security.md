@@ -76,7 +76,7 @@ PR 검사(`ci.yml`)는 계속 GitHub 기본 러너(`ubuntu-24.04`)에서 돕니�
 | 실행 사용자 | `runner` 전용 사용자. 비밀번호 로그인 잠금, **sudo 권한 없음** (`scripts/provision-ci-host.sh`가 확인) |
 | 그룹 | `kvm`(VM), `docker`(빌더 이미지). docker는 root급 권한이므로 서버 전체를 CI 전용으로 취급 |
 | 서비스 | `svc.sh install runner`로 systemd 서비스로 실행 (root로 실행하지 않음) |
-| 네트워크 | Tailscale ACL로 `nokos-ci`의 SSH(22)는 관리자 기기에서만 접근. 러너는 바깥으로 나가는 HTTPS(github.com 등)만 필요하고 들어오는 포트는 필요 없음 |
+| 네트워크 | Tailscale ACL로 `nokos-ci`의 SSH(22)는 관리자 기기에서만 접근. 러너는 바깥으로 나가는 HTTPS(github.com 등, 시험 이미지를 처음 받을 때 Docker Hub — 4.1)만 필요하고 들어오는 포트는 필요 없음 |
 | 테스트 VM 포트 | 클러스터 SSH(2220~)와 API(16443) 포워딩은 `127.0.0.1`에만 열림 |
 | 시크릿 | 서버에 클라우드 자격 증명, 서명 키 등을 두지 않음. 릴리스 서명 키는 HSM/KMS(계획서 6장) |
 | 복구 | 러너 등록 직후 Proxmox 스냅샷을 만들어 둠. 침해가 의심되면 러너를 GitHub에서 제거하고 스냅샷이나 새 VM으로 다시 만듦 |
@@ -84,6 +84,21 @@ PR 검사(`ci.yml`)는 계속 GitHub 기본 러너(`ubuntu-24.04`)에서 돕니�
 | 업데이트 | Ubuntu 보안 업데이트(unattended-upgrades) 유지. 러너 프로그램은 자동 업데이트 허용 |
 
 에이전트(Claude 등)는 이 서버에 SSH로 접속하지 않습니다. 서버 변경은 `scripts/`의 스크립트로 만들고 사람이 실행합니다(`CLAUDE.md`).
+
+### 4.1 시험 이미지 (WBS 2.14, #87)
+
+VM 사례 `apps`는 nginx·redis·postgres 공식 이미지를 씁니다. #52 결정대로 러너가 **처음 한 번만** Docker Hub에서 받고, 이후에는 캐시만 씁니다.
+
+| 항목 | 내용 |
+|---|---|
+| 받는 곳 | Docker Hub `registry-1.docker.io` (익명, HTTPS). 토큰은 `auth.docker.io`에서 받음. 자격 증명·시크릿 없음 |
+| 받는 것 | `xtask/src/test_images.rs`에 **인덱스 다이제스트로 고정**한 이미지의 linux/amd64 부분만. 태그는 따라가지 않음 |
+| 받는 도구 | 노드와 같은 nok-image 레지스트리 클라이언트. 모든 매니페스트·blob을 받으면서 다이제스트를 검사하고, 맞은 것만 저장 |
+| 캐시 위치 | `$NOK_CACHE_DIR/test-images` (서버: `/home/runner/.cache/nokos/test-images`). nok-image 저장소 배치(`blobs/sha256/<다이제스트>`, `refs/`) |
+| 크기 | 압축 상태로 약 200MB |
+| 캐시가 오염되면 | `cargo xtask test vm`이 쓸 때마다 모든 blob을 다시 해시합니다. 다르거나 없으면 그 blob을 지우고 한 번 다시 받습니다. 그래도 다르면 시험이 실패합니다. VM 안 nokd도 받은 blob의 다이제스트를 다시 검사하므로, 고정된 다이제스트와 다른 내용은 시험 VM에서 실행되지 않습니다 |
+| 시험 VM | 인터넷에 나가지 않습니다. 이미지를 `test.local/...` 이름으로 받고, 미러는 `127.0.0.1`의 xtask 읽기 전용 레지스트리(QEMU 게이트웨이 `10.0.2.2`)뿐입니다. `test.local`은 밖에 없는 이름이라 미러가 실패해도 Docker Hub로 넘어가지 않습니다 |
+| 다이제스트 바꾸기 | `test_images.rs`의 값을 PR로 바꿉니다. 새 다이제스트는 다음 실행에서 한 번 받습니다. 옛 blob은 남으므로 디스크가 부족하면 사람이 `test-images` 디렉터리를 지웁니다(다음 실행에서 다시 받음) |
 
 ## 5. 나중에 검토할 것
 

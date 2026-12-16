@@ -75,7 +75,7 @@ impl Outside<'_> {
     }
 
     /// Waits until `ps` shows `status` for container `id`.
-    fn wait_for_status(&self, id: &str, status: &str) -> Result<()> {
+    pub(crate) fn wait_for_status(&self, id: &str, status: &str) -> Result<()> {
         let start = Instant::now();
         loop {
             let ps = self.expect_exit("reader", &["ps"], 0)?;

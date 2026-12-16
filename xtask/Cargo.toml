@@ -10,7 +10,11 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+# Fetches the test images of `cargo xtask test vm` (#87) with the node's own
+# registry client, which checks every digest.
+nok-image.workspace = true
 nok-state.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 tonic-prost-build.workspace = true
 
 [lints]

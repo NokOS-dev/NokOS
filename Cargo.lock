@@ -1807,7 +1807,9 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "nok-image",
  "nok-state",
+ "tokio",
  "tonic-prost-build",
 ]
 
