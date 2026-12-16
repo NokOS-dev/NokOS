@@ -14,12 +14,17 @@ clap.workspace = true
 nok-api.workspace = true
 nok-common.workspace = true
 nok-config.workspace = true
+# Debug containers (WBS 2.13): pull, unpack and overlay snapshots.
+nok-image.workspace = true
 nok-net.workspace = true
 nok-runtime.workspace = true
 nok-telemetry.workspace = true
 # time: CLOCK_BOOTTIME for the boot timeline.
 rustix = { workspace = true, features = ["time"] }
 rustls-webpki = { workspace = true, features = ["alloc"] }
+# Debug container records in /run/nok/debug.
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-stream.workspace = true
