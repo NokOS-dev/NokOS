@@ -3,13 +3,15 @@
 //! [`config`] is the container configuration (a subset of the OCI runtime
 //! spec), [`cgroup`] its limits and statistics [`capability`] and
 //! [`seccomp`] the security defaults. [`state`] is what nokd writes about each
-//! container to find it again after a restart (WBS 2.11). On Linux,
+//! container to find it again after a restart (WBS 2.11). [`kernel`] checks
+//! that the kernel shows what containers need (WBS 2.2). On Linux,
 //! [`Runtime`] creates and controls containers (ADR-004), and [`vault`] talks
 //! to nok-init's vault (ADR-016).
 
 pub mod capability;
 pub mod cgroup;
 pub mod config;
+pub mod kernel;
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod recover;
