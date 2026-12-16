@@ -452,3 +452,15 @@ nokd가 죽거나 다시 시작되어도 컨테이너는 계속 돕니다. 컨�
 | 권한 | 바꾸는 명령은 admin 인증서. 모든 요청이 감사 로그에 남음 | docker 그룹 |
 
 **시험:** `test vm`의 `ctr`(시험용 이미지), `apps`(nginx·redis·postgres, 제한, nokd 강제 종료), `recover`(nokd 재시작 뒤 6만 줄 로그).
+
+## 13. Phase 2 완료 기준 점검표
+
+[계획서 9장](plan.md#phase-2--컨테이너-런타임-내장-v02)의 완료 기준과 그것을 확인한 PR·시험입니다.
+
+| 기준 | 충족한 작업 | 확인한 시험 |
+|---|---|---|
+| 컨테이너를 실행하는 이미지 (산출물) | #58 (2.8), #84 (2.13) | `test vm`의 `runtime`, `ctr` |
+| nginx·redis·postgres 같은 대표 이미지 실행 | #89 (2.14) | `apps`: 다이제스트로 고정한 공식 alpine 이미지를 `pull` → `run`. HTTP 200, `PING`/`SET`/`GET`, `SELECT 1`. KVM [49779945727](https://github.com/NokOS-dev/NokOS/actions/runs/49779945727) |
+| nokd를 강제 종료·재시작해도 컨테이너와 로그 유지 | #60 (2.3), #79 (2.11), #83 (2.12), #89 | `apps`: SIGKILL 뒤 세 서버의 PID가 같고 다시 응답, redis 값 유지, 그동안 출력한 3000줄이 모두 로그에. `recover`: 6만 줄 |
+| 메모리·CPU 제한 동작 | #72 (2.9), #89 | `apps`: `--memory 32m` 초과 → `exited (signal 9, out of memory)`. `--cpus 0.2` → `cpu.max` `20000 100000`, `nr_throttled` > 0 |
+| 이미지 파서 퍼징 24시간 무충돌 | #80 (2.7), #90 | ⏳ 6시간 × 4회 실행 중. 결과가 나오면 채움 |
