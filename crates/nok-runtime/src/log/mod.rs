@@ -5,6 +5,8 @@
 //! in the next entry of the same stream. Both streams go to one file, by
 //! default `/var/log/pods/<namespace>_<pod>_<uid>/<container>/<n>.log`.
 
+#[cfg(target_os = "linux")]
+mod copy;
 pub mod entry;
 mod file;
 mod read;
@@ -12,6 +14,8 @@ pub mod time;
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+pub use copy::{CHUNK, Copied, Event, Output, PIPE_SIZE, Pipes, pipes};
 pub use file::{LogFile, MAX_ROTATED, Rotation, rotated};
 pub use read::{Follow, Line, MAX_JOINED, tail};
 
