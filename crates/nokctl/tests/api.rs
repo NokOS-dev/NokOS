@@ -88,6 +88,7 @@ impl Node {
             stopping: stopping.clone(),
             streams: StreamSlots::default(),
             boot: Arc::new(boot),
+            containers: Arc::new(nokd::containers::Unsupported),
         };
         let server = tokio::spawn(async move {
             server::serve(listener, tls, service, stopping)

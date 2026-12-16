@@ -10,6 +10,7 @@
 mod logs;
 #[cfg(target_os = "linux")]
 pub mod node;
+mod proto;
 pub mod record;
 pub mod registry;
 pub mod request;

@@ -335,6 +335,7 @@ async fn open_api(
         stopping: stopping.clone(),
         streams: service::StreamSlots::default(),
         boot: boot.clone(),
+        containers: Arc::new(nokd::containers::Unsupported),
     };
     server::serve(listener, tls, service, stopping.clone())
         .await

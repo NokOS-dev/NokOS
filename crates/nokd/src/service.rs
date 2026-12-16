@@ -21,8 +21,10 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::server::{TcpConnectInfo, TlsConnectInfo};
 use tonic::{Request, Response, Status};
 
+use crate::audit::Audit;
 use crate::auth::{Caller, Role};
 use crate::boot::Recorder;
+use crate::containers::{Containers, request as check};
 use crate::kmsg;
 use crate::power::{Action, Power};
 
@@ -45,6 +47,8 @@ pub struct Management<P> {
     pub stopping: watch::Receiver<bool>,
     pub streams: StreamSlots,
     pub boot: Arc<Recorder>,
+    /// Debug containers (WBS 2.13).
+    pub containers: Arc<dyn Containers>,
 }
 
 impl<P: Power> Management<P> {
@@ -173,54 +177,94 @@ impl<P: Power> ManagementService for Management<P> {
 
     type PullImageStream = ReceiverStream<Result<PullImageResponse, Status>>;
 
+    /// Answers once, when the image is ready: the request timeout covers
+    /// only the start of a stream. The pull goes on if the client leaves.
     async fn pull_image(
         &self,
-        _request: Request<PullImageRequest>,
+        request: Request<PullImageRequest>,
     ) -> Result<Response<Self::PullImageStream>, Status> {
-        Err(not_yet())
+        let image = &request.get_ref().image;
+        let audit = Audit::begin(caller(&request), Role::Admin, "pull", image)?;
+        let image = audit.check(check::image(image))?;
+        audit.record("requested", "");
+        let (tx, rx) = mpsc::channel(1);
+        let containers = Arc::clone(&self.containers);
+        tokio::spawn(async move {
+            let pulled = audit.finish(containers.pull(image).await);
+            let answer = pulled.map(|p| PullImageResponse {
+                image: p.image,
+                digest: p.digest,
+            });
+            let _ = tx.send(answer).await;
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     async fn run_container(
         &self,
-        _request: Request<RunContainerRequest>,
+        request: Request<RunContainerRequest>,
     ) -> Result<Response<RunContainerResponse>, Status> {
-        Err(not_yet())
+        let audit = Audit::begin(caller(&request), Role::Admin, "run", &request.get_ref().id)?;
+        let spec = audit.check(check::run(request.into_inner()))?;
+        audit.record("requested", &spec.image.to_string());
+        let pid = audit.finish(self.containers.run(spec).await)?;
+        Ok(Response::new(RunContainerResponse { pid }))
     }
 
     async fn list_containers(
         &self,
-        _request: Request<ListContainersRequest>,
+        request: Request<ListContainersRequest>,
     ) -> Result<Response<ListContainersResponse>, Status> {
-        Err(not_yet())
+        caller(&request)?.0.require(Role::Reader)?;
+        let containers = self.containers.list().await;
+        Ok(Response::new(ListContainersResponse {
+            containers: containers.into_iter().map(Into::into).collect(),
+        }))
     }
 
     async fn stop_container(
         &self,
-        _request: Request<StopContainerRequest>,
+        request: Request<StopContainerRequest>,
     ) -> Result<Response<StopContainerResponse>, Status> {
-        Err(not_yet())
+        let request = request_parts(request);
+        let audit = Audit::begin(request.0, Role::Admin, "stop", &request.1.id)?;
+        let id = audit.check(check::id(&request.1.id))?;
+        let timeout = audit.check(check::stop_timeout(request.1.timeout_seconds))?;
+        audit.finish(self.containers.stop(&id, timeout).await)?;
+        Ok(Response::new(StopContainerResponse {}))
     }
 
     async fn remove_container(
         &self,
-        _request: Request<RemoveContainerRequest>,
+        request: Request<RemoveContainerRequest>,
     ) -> Result<Response<RemoveContainerResponse>, Status> {
-        Err(not_yet())
+        let request = request_parts(request);
+        let audit = Audit::begin(request.0, Role::Admin, "remove", &request.1.id)?;
+        let id = audit.check(check::id(&request.1.id))?;
+        audit.finish(self.containers.remove(&id).await)?;
+        Ok(Response::new(RemoveContainerResponse {}))
     }
 
     type ContainerLogsStream = ReceiverStream<Result<ContainerLogsResponse, Status>>;
 
+    /// Joined with WBS 2.12 (`containers::logs`, issue #82 §4).
     async fn container_logs(
         &self,
-        _request: Request<ContainerLogsRequest>,
+        request: Request<ContainerLogsRequest>,
     ) -> Result<Response<Self::ContainerLogsStream>, Status> {
-        Err(not_yet())
+        caller(&request)?.0.require(Role::Reader)?;
+        let request = request.into_inner();
+        check::id(&request.id)?;
+        tail_lines(request.tail_lines)?;
+        Err(Status::unimplemented(
+            "container logs come with WBS 2.12; output goes nowhere until then",
+        ))
     }
 }
 
-/// Debug containers come with WBS 2.13.
-fn not_yet() -> Status {
-    Status::unimplemented("containers are not served yet")
+/// The caller and the message.
+fn request_parts<T>(request: Request<T>) -> (Result<(Caller, String), Status>, T) {
+    (caller(&request), request.into_inner())
 }
 
 fn tail_lines(requested: u32) -> Result<usize, Status> {

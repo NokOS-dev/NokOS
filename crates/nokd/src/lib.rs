@@ -1,5 +1,6 @@
 //! Parts of nokd, as a library so that nokctl is tested against the real server.
 
+pub mod audit;
 pub mod auth;
 pub mod boot;
 pub mod containers;
