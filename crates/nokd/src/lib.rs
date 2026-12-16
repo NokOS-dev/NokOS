@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod boot;
+pub mod containers;
 pub mod kmsg;
 pub mod machine;
 pub mod network;
