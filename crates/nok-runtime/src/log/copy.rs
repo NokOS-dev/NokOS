@@ -209,3 +209,7 @@ fn consume(fd: BorrowedFd<'_>, n: usize, buf: &mut [u8]) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "copy_tests.rs"]
+mod tests;
