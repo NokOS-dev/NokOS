@@ -6,6 +6,10 @@
 //! (`crate::service`) talks to a [`Containers`]: on Linux the node itself
 //! (`node`), elsewhere [`Unsupported`], and a fake in tests.
 
+#[cfg(target_os = "linux")]
+mod logs;
+#[cfg(target_os = "linux")]
+pub mod node;
 pub mod record;
 pub mod registry;
 pub mod request;
