@@ -15,6 +15,7 @@ use nok_api::v1::{
     StopContainerResponse, StreamLogsRequest, StreamLogsResponse,
 };
 use nok_common::boot::stage;
+use nok_runtime::log;
 use nok_telemetry::{AUDIT, LogBuffer};
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::ReceiverStream;
@@ -247,18 +248,36 @@ impl<P: Power> ManagementService for Management<P> {
 
     type ContainerLogsStream = ReceiverStream<Result<ContainerLogsResponse, Status>>;
 
-    /// Joined with WBS 2.12 (`containers::logs`, issue #82 §4).
+    /// The container's CRI log (WBS 2.12) through `nok_runtime::log::Follow`:
+    /// the last lines, then, with `follow`, new ones until the container has
+    /// ended and its last output is read.
     async fn container_logs(
         &self,
         request: Request<ContainerLogsRequest>,
     ) -> Result<Response<Self::ContainerLogsStream>, Status> {
-        caller(&request)?.0.require(Role::Reader)?;
+        let (caller, _) = caller(&request)?;
+        caller.require(Role::Reader)?;
         let request = request.into_inner();
-        check::id(&request.id)?;
-        tail_lines(request.tail_lines)?;
-        Err(Status::unimplemented(
-            "container logs come with WBS 2.12; output goes nowhere until then",
-        ))
+        let id = check::id(&request.id)?;
+        let tail = tail_lines(request.tail_lines)?;
+        let (path, running) = self.containers.log(&id).await?;
+        let slot = self.streams.take(&caller.name)?;
+
+        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
+        let mut stopping = self.stopping.clone();
+        let containers = Arc::clone(&self.containers);
+        let follow = request.follow && running;
+        tokio::spawn(async move {
+            let _slot = slot;
+            let send = send_container_lines(path, tail, follow, &id, containers, &tx);
+            tokio::select! {
+                () = send => {}
+                () = tx.closed() => {}
+                _ = stopping.wait_for(|stop| *stop) => {}
+                () = tokio::time::sleep(MAX_STREAM_TIME) => {}
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 }
 
@@ -358,6 +377,85 @@ async fn send_lines(
         limit = MAX_TAIL;
         tokio::time::sleep(FOLLOW_INTERVAL).await;
     }
+}
+
+type LogSender = mpsc::Sender<Result<ContainerLogsResponse, Status>>;
+
+/// Sends lines; false once the client is gone.
+async fn send_log(lines: Vec<log::Line>, tx: &LogSender) -> bool {
+    for line in lines {
+        let line = String::from_utf8_lossy(&line.content).into_owned();
+        if tx.send(Ok(ContainerLogsResponse { line })).await.is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads the log in a blocking thread; `None` after an error was sent.
+async fn poll_log(follow: log::Follow, tx: &LogSender) -> Option<(log::Follow, Vec<log::Line>)> {
+    let mut follow = follow;
+    let read = tokio::task::spawn_blocking(move || {
+        let lines = follow.poll();
+        (follow, lines)
+    })
+    .await;
+    match read {
+        Ok((follow, Ok(lines))) => Some((follow, lines)),
+        Ok((_, Err(e))) => {
+            tracing::warn!("cannot read a container log: {e}");
+            let _ = tx
+                .send(Err(Status::internal("the log cannot be read")))
+                .await;
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+async fn send_container_lines(
+    path: PathBuf,
+    tail: usize,
+    follow: bool,
+    id: &str,
+    containers: Arc<dyn Containers>,
+    tx: &LogSender,
+) {
+    let opened = tokio::task::spawn_blocking(move || log::Follow::new(path, Some(tail))).await;
+    let (past, mut reader) = match opened {
+        Ok(Ok(opened)) => opened,
+        Ok(Err(e)) => {
+            tracing::warn!("cannot read the log of {id}: {e}");
+            let _ = tx
+                .send(Err(Status::internal("the log cannot be read")))
+                .await;
+            return;
+        }
+        Err(_) => return,
+    };
+    if !send_log(past, tx).await {
+        return;
+    }
+    let mut running = follow;
+    while running {
+        tokio::time::sleep(FOLLOW_INTERVAL).await;
+        // Asked before reading: output written before the end is read
+        // in this round or the last one.
+        running = matches!(containers.log(id).await, Ok((_, true)));
+        if !running {
+            // The copy may still be writing what the container wrote last.
+            tokio::time::sleep(FOLLOW_INTERVAL).await;
+        }
+        let Some((next, lines)) = poll_log(reader, tx).await else {
+            return;
+        };
+        reader = next;
+        if !send_log(lines, tx).await {
+            return;
+        }
+    }
+    // A last line without its end, such as output not ended by `\n`.
+    send_log(reader.unfinished(), tx).await;
 }
 
 /// Limits open log streams, in total and for each user.

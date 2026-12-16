@@ -358,6 +358,6 @@ async fn container_commands_need_admin_to_change() {
         );
     }
     let error = fails(&node.nokctl("reader", &["logs", "a"]).await, 1);
-    assert!(error.contains("WBS 2.12"), "{error}");
+    assert!(error.contains("cannot run containers"), "{error}");
     node.stop().await;
 }

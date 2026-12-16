@@ -1,6 +1,7 @@
 //! Debug container RPCs over real TLS, with a fake node (WBS 2.13): who may
 //! do what, and what reaches the node.
 
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -19,6 +20,8 @@ use crate::containers::{ContainerError, Containers, Info, Network, Pulled, RunSp
 #[derive(Debug, Default)]
 pub struct FakeContainers {
     pub calls: Mutex<Vec<String>>,
+    pub log: Mutex<Option<PathBuf>>,
+    pub running: Mutex<bool>,
 }
 
 impl FakeContainers {
@@ -77,6 +80,15 @@ impl Containers for FakeContainers {
         self.called(format!("remove {id}"));
         match id {
             "known" => Err(ContainerError::Running(id.to_owned())),
+            _ => Err(ContainerError::NotFound(id.to_owned())),
+        }
+    }
+
+    /// `known` has the log in [`FakeContainers::log`]; it runs while
+    /// `running` is set.
+    async fn log(&self, id: &str) -> Result<(PathBuf, bool), ContainerError> {
+        match (id, self.log.lock().unwrap().clone()) {
+            ("known", Some(path)) => Ok((path, *self.running.lock().unwrap())),
             _ => Err(ContainerError::NotFound(id.to_owned())),
         }
     }
@@ -227,7 +239,7 @@ async fn bad_requests_never_reach_the_node() {
 }
 
 #[tokio::test]
-async fn container_logs_wait_for_wbs_2_12() {
+async fn container_logs_are_checked() {
     let node = Node::start("ctr-logs", FakePower::default()).await;
     let reader = node.client_cert("reader");
     let mut client = node.connect(Some(&reader)).await.unwrap();
@@ -245,6 +257,7 @@ async fn container_logs_wait_for_wbs_2_12() {
         .container_logs(request("known", 1))
         .await
         .unwrap_err();
-    assert_eq!(error.code(), Code::Unimplemented);
+    // No log yet.
+    assert_eq!(error.code(), Code::NotFound);
     node.stop().await;
 }

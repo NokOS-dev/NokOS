@@ -18,6 +18,7 @@ pub mod spec;
 #[cfg(target_os = "linux")]
 pub mod watch;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use nok_image::reference::Reference;
@@ -104,6 +105,9 @@ pub trait Containers: Send + Sync + std::fmt::Debug + 'static {
     async fn stop(&self, id: &str, timeout: Duration) -> Result<(), ContainerError>;
     /// Removes a stopped container and its root filesystem.
     async fn remove(&self, id: &str) -> Result<(), ContainerError>;
+    /// The container's CRI log (WBS 2.12), and whether its process may still
+    /// write to it.
+    async fn log(&self, id: &str) -> Result<(PathBuf, bool), ContainerError>;
 }
 
 /// Where nokd cannot run containers: off Linux, or before they are ready.
@@ -133,6 +137,10 @@ impl Containers for Unsupported {
     }
 
     async fn remove(&self, _id: &str) -> Result<(), ContainerError> {
+        Err(unsupported())
+    }
+
+    async fn log(&self, _id: &str) -> Result<(PathBuf, bool), ContainerError> {
         Err(unsupported())
     }
 }

@@ -22,6 +22,7 @@ use nok_runtime::{Container, Error as RunError, Runtime, Status};
 use rustix::process::Signal;
 use tokio::sync::Semaphore;
 
+use super::logs;
 use super::record::{Record, Records};
 use super::watch::Watcher;
 use super::{ContainerError, Containers, Info, Pulled, RunSpec, spec};
@@ -209,15 +210,21 @@ impl Node {
         self.records
             .write(id, &record)
             .map_err(|e| undo(failed("record")(e.to_string())))?;
+        // A log left by an earlier container with this ID is not this one's.
+        logs::remove(id);
+        let (stdio, pipes) = logs::pipes().map_err(undo)?;
         let mut container = self
             .runtime
-            .create(id, &config, super::logs::stdio(id))
+            .create(id, &config, stdio)
             .map_err(|e| undo(run_error(e)))?;
-        if let Err(e) = self.runtime.start(&mut container) {
+        let started = logs::start(&self.runtime, &mut container, pipes)
+            .and_then(|()| self.runtime.start(&mut container).map_err(run_error));
+        if let Err(e) = started {
             let _ = self.runtime.kill(&container, Signal::KILL);
             let _ = self.runtime.wait(&mut container);
             let _ = self.runtime.delete(container);
-            return Err(undo(run_error(e)));
+            logs::remove(id);
+            return Err(undo(e));
         }
         let pid = container.pid().as_raw_nonzero().get().unsigned_abs();
         let mut table = lock(&self.table);
@@ -251,7 +258,25 @@ impl Node {
         if let Err(e) = self.records.remove(id) {
             tracing::warn!("container {id}: record: {e}");
         }
+        logs::remove(id);
         Ok(())
+    }
+
+    /// The log of `id`, and whether its process may still write to it.
+    fn log(&self, id: &str) -> Result<(PathBuf, bool), ContainerError> {
+        let table = lock(&self.table);
+        let entry = table
+            .get(id)
+            .ok_or_else(|| ContainerError::NotFound(id.to_owned()))?;
+        let path = entry
+            .container
+            .log_path()
+            .map(PathBuf::from)
+            .ok_or_else(|| {
+                ContainerError::NotFound(format!("{id} has no log (made before WBS 2.12)"))
+            })?;
+        let running = self.runtime.status(&entry.container) != Status::Stopped;
+        Ok((path, running))
     }
 
     /// SIGKILL if `id` is still the same process and has not ended.
@@ -400,5 +425,9 @@ impl Containers for Shared {
     async fn remove(&self, id: &str) -> Result<(), ContainerError> {
         let id = id.to_owned();
         blocking(&self.0, move |node| node.remove_blocking(&id)).await
+    }
+
+    async fn log(&self, id: &str) -> Result<(PathBuf, bool), ContainerError> {
+        self.0.log(id)
     }
 }
