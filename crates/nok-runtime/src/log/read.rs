@@ -268,3 +268,7 @@ impl Follow {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "read_tests.rs"]
+mod tests;
