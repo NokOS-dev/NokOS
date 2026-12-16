@@ -28,6 +28,8 @@ pub const MAX_SIZE: usize = 64 * 1024;
 pub const MAX_KEYS: usize = 16;
 /// Longest vault key, as in the vault protocol (ADR-016).
 pub const MAX_KEY: usize = 128;
+/// Longest log path, as Linux's `PATH_MAX`.
+pub const MAX_LOG_PATH: usize = 4096;
 
 /// How a container's process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +88,11 @@ pub struct ContainerState {
     /// Keys under which nok-init's vault holds this container's descriptors.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vault_keys: Vec<String>,
+    /// The log file its output goes to (WBS 2.12): a restarted nokd goes on
+    /// writing it. Absent in files of nokd before 2.12, which this version
+    /// still reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -144,7 +151,7 @@ impl ContainerState {
         if self.pid == 0 || i32::try_from(self.pid).is_err() {
             return Err(field("pid", format!("{} is not a process ID", self.pid)));
         }
-        if !cgroup_path(&self.cgroup) {
+        if !below_root(&self.cgroup) {
             return Err(field(
                 "cgroup",
                 format!("{:?} is not an absolute path below the root", self.cgroup),
@@ -176,13 +183,21 @@ impl ContainerState {
                 format!("a key of {} bytes, not 1 to {MAX_KEY}", key.len()),
             ));
         }
+        if let Some(path) = &self.log_path
+            && (path.len() > MAX_LOG_PATH || !below_root(path))
+        {
+            return Err(field(
+                "log_path",
+                format!("{path:?} is not an absolute path of at most {MAX_LOG_PATH} bytes"),
+            ));
+        }
         Ok(())
     }
 }
 
-/// An absolute path of normal components, at least one: joined to the cgroup
-/// root it stays below it.
-fn cgroup_path(path: &str) -> bool {
+/// An absolute path of normal components, at least one: joined to a root
+/// (such as the cgroup hierarchy's) it stays below it.
+pub(crate) fn below_root(path: &str) -> bool {
     let path = Path::new(path);
     let mut components = path.components();
     components.next() == Some(Component::RootDir)
