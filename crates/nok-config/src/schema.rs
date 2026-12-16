@@ -11,6 +11,8 @@ use nok_net::{Mode, NodeNetwork};
 use serde::Deserialize;
 use serde_saphyr::{Budget, Options};
 
+use crate::registries::{self, RawRegistries, Registries};
+
 /// Configuration files are a few hundred bytes.
 pub const MAX_SIZE: usize = 64 * 1024;
 /// Enough for this schema; deeper files are refused.
@@ -54,6 +56,7 @@ pub struct MachineConfig {
     pub hostname: Option<Hostname>,
     pub network: Option<NodeNetwork>,
     pub time_servers: Option<Vec<Server>>,
+    pub registries: Option<Registries>,
 }
 
 /// A host name of one or more labels: lower case letters, digits and hyphens.
@@ -99,6 +102,7 @@ struct RawConfig {
     hostname: Option<String>,
     network: Option<RawNetwork>,
     time: Option<RawTime>,
+    registries: Option<RawRegistries>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -178,7 +182,7 @@ fn syntax_error(error: serde_saphyr::Error) -> ConfigError {
     }
 }
 
-fn value(field: &'static str, problem: impl ToString) -> ConfigError {
+pub(crate) fn value(field: &'static str, problem: impl ToString) -> ConfigError {
     ConfigError::Value {
         field,
         problem: problem.to_string(),
@@ -195,10 +199,12 @@ fn check(raw: RawConfig) -> Result<MachineConfig, ConfigError> {
         .transpose()?;
     let network = raw.network.map(check_network).transpose()?;
     let time_servers = raw.time.map(check_time).transpose()?;
+    let registries = raw.registries.map(registries::check).transpose()?;
     Ok(MachineConfig {
         hostname,
         network,
         time_servers,
+        registries,
     })
 }
 
@@ -306,7 +312,8 @@ time:
             MachineConfig {
                 hostname: None,
                 network: None,
-                time_servers: None
+                time_servers: None,
+                registries: None,
             }
         );
         let config = parse_str("version: 1\nnetwork: {ipv4: dhcp}\n").unwrap();

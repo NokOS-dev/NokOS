@@ -3,8 +3,10 @@
 
 pub mod drive;
 pub mod pki;
+pub mod registries;
 pub mod schema;
 pub mod secret;
 
+pub use registries::{Login, Registries};
 pub use schema::{ConfigError, Hostname, MachineConfig, parse};
 pub use secret::Secret;
