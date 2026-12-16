@@ -7,9 +7,12 @@ use std::time::Duration;
 
 use nok_api::v1::management_service_server::ManagementService;
 use nok_api::v1::{
-    BootStage, GetBootTimelineRequest, GetBootTimelineResponse, GetVersionRequest,
-    GetVersionResponse, LogSource, PowerOffRequest, PowerOffResponse, RebootRequest,
-    RebootResponse, StreamLogsRequest, StreamLogsResponse,
+    BootStage, ContainerLogsRequest, ContainerLogsResponse, GetBootTimelineRequest,
+    GetBootTimelineResponse, GetVersionRequest, GetVersionResponse, ListContainersRequest,
+    ListContainersResponse, LogSource, PowerOffRequest, PowerOffResponse, PullImageRequest,
+    PullImageResponse, RebootRequest, RebootResponse, RemoveContainerRequest,
+    RemoveContainerResponse, RunContainerRequest, RunContainerResponse, StopContainerRequest,
+    StopContainerResponse, StreamLogsRequest, StreamLogsResponse,
 };
 use nok_common::boot::stage;
 use nok_telemetry::{AUDIT, LogBuffer};
@@ -167,6 +170,57 @@ impl<P: Power> ManagementService for Management<P> {
             boot_unix_ns: self.boot.boot_unix_ns(),
         }))
     }
+
+    type PullImageStream = ReceiverStream<Result<PullImageResponse, Status>>;
+
+    async fn pull_image(
+        &self,
+        _request: Request<PullImageRequest>,
+    ) -> Result<Response<Self::PullImageStream>, Status> {
+        Err(not_yet())
+    }
+
+    async fn run_container(
+        &self,
+        _request: Request<RunContainerRequest>,
+    ) -> Result<Response<RunContainerResponse>, Status> {
+        Err(not_yet())
+    }
+
+    async fn list_containers(
+        &self,
+        _request: Request<ListContainersRequest>,
+    ) -> Result<Response<ListContainersResponse>, Status> {
+        Err(not_yet())
+    }
+
+    async fn stop_container(
+        &self,
+        _request: Request<StopContainerRequest>,
+    ) -> Result<Response<StopContainerResponse>, Status> {
+        Err(not_yet())
+    }
+
+    async fn remove_container(
+        &self,
+        _request: Request<RemoveContainerRequest>,
+    ) -> Result<Response<RemoveContainerResponse>, Status> {
+        Err(not_yet())
+    }
+
+    type ContainerLogsStream = ReceiverStream<Result<ContainerLogsResponse, Status>>;
+
+    async fn container_logs(
+        &self,
+        _request: Request<ContainerLogsRequest>,
+    ) -> Result<Response<Self::ContainerLogsStream>, Status> {
+        Err(not_yet())
+    }
+}
+
+/// Debug containers come with WBS 2.13.
+fn not_yet() -> Status {
+    Status::unimplemented("containers are not served yet")
 }
 
 fn tail_lines(requested: u32) -> Result<usize, Status> {
