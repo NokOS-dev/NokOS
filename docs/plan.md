@@ -533,19 +533,19 @@ Phase 2는 약 51인일입니다. 이슈 #52에서 승인했습니다. ✅는 �
 | ID | 작업 | 산출물 | 공수(인일) | 선행 |
 |---|---|---|---|---|
 | 2.1 | ✅ ADR-004 프로토타입 비교와 결정 (#53, #54) | 비교 보고서, ADR-004 승인 | 5 | - |
-| 2.2 | 커널 설정 보강(`CONFIG_KEYS`, `CONFIG_BLK_DEV_THROTTLING`)과 컨테이너 기능 검사 | kernel/, VM 시험 | 1 | - |
+| 2.2 | ✅ 커널 설정 보강(`CONFIG_KEYS`, `CONFIG_BLK_DEV_THROTTLING`)과 컨테이너 기능 검사 (#86) | kernel/, VM 시험 | 1 | - |
 | 2.3 | ✅ nok-init: 종료 코드 보관, fd 보관소, nokd 클라이언트 (#60) | nok-init, nok-runtime vault, ADR-016 | 5 | ADR-016 |
-| 2.4 | nok-image: 이미지 참조·매니페스트·인덱스 파서, 콘텐츠 저장소(다이제스트 검증) | nok-image | 4 | - |
-| 2.5 | nok-image: 레지스트리 클라이언트(토큰·기본 인증, 미러, 재시도, 레이어 동시 다운로드) | nok-image | 4 | 2.4 |
-| 2.6 | tar 레이어 해제(경로 탈출·화이트아웃·압축 폭탄 방어)와 overlayfs 스냅샷 | nok-image | 4 | 2.4 |
-| 2.7 | 퍼징 대상(매니페스트, tar, 보관소 메시지)과 서버 퍼징 워크플로(6시간 × 4) | fuzz/, 워크플로 | 2 | 2.4, 2.6 |
+| 2.4 | ✅ nok-image: 이미지 참조·매니페스트·인덱스 파서, 콘텐츠 저장소(다이제스트 검증) (#67) | nok-image | 4 | - |
+| 2.5 | ✅ nok-image: 레지스트리 클라이언트(토큰·기본 인증, 미러, 재시도, 레이어 동시 다운로드) (#71) | nok-image | 4 | 2.4 |
+| 2.6 | ✅ tar 레이어 해제(경로 탈출·화이트아웃·압축 폭탄 방어)와 overlayfs 스냅샷 (#76) | nok-image | 4 | 2.4 |
+| 2.7 | ✅ 퍼징 대상(매니페스트, tar, 보관소 메시지)과 서버 퍼징 워크플로(6시간 × 4) (#80, 회차 실행 #90) | fuzz/, 워크플로 | 2 | 2.4, 2.6 |
 | 2.8 | ✅ nok-runtime: 컨테이너 생성·시작·정지·삭제 (#58) | nok-runtime | 5 | 2.1 |
-| 2.9 | cgroup v2: 메모리·CPU·pids 제한, 통계 읽기 | nok-runtime | 3 | 2.8 |
-| 2.10 | 보안 기본값: seccomp RuntimeDefault, 최소 capability, no_new_privs, /proc·/sys 마스킹 | nok-runtime | 3 | 2.8 |
-| 2.11 | 감독: subreaper, pidfd, 상태 영속화(`/run/nok/state`), nokd 재시작 복구 | nok-runtime, nokd | 5 | 2.3, 2.8 |
-| 2.12 | CRI 로그 형식(`/var/log/pods`), 크기 회전 | nok-runtime | 2 | 2.11 |
-| 2.13 | 관리 API와 `nokctl run/ps/stop/rm/logs/pull` (디버그용, admin 권한) | nok-api, nokd, nokctl | 3 | 2.5, 2.8 |
-| 2.14 | VM 통합 시험: nginx·redis·postgres, 제한, nokd 강제 종료, 퍼징 24시간 | kvm.yml 사례 | 4 | 2.7, 2.9~2.13 |
+| 2.9 | ✅ cgroup v2: 메모리·CPU·pids 제한, 통계 읽기 (#72) | nok-runtime | 3 | 2.8 |
+| 2.10 | ✅ 보안 기본값: seccomp RuntimeDefault, 최소 capability, no_new_privs, /proc·/sys 마스킹 (#75) | nok-runtime | 3 | 2.8 |
+| 2.11 | ✅ 감독: subreaper, pidfd, 상태 영속화(`/run/nok/state`), nokd 재시작 복구 (#79) | nok-runtime, nokd | 5 | 2.3, 2.8 |
+| 2.12 | ✅ CRI 로그 형식(`/var/log/pods`), 크기 회전 (#83) | nok-runtime | 2 | 2.11 |
+| 2.13 | ✅ 관리 API와 `nokctl run/ps/stop/rm/logs/pull` (디버그용, admin 권한) (#84) | nok-api, nokd, nokctl | 3 | 2.5, 2.8 |
+| 2.14 | VM 통합 시험: ✅ nginx·redis·postgres, 제한, nokd 강제 종료 (#89), ✅ 퍼징 24시간 무충돌 (#90) | kvm.yml 사례 | 4 | 2.7, 2.9~2.13 |
 | 2.15 | 가이드·개발 문서 | docs/ | 1 | 전체 |
 
 임계 경로는 2.1 → 2.8 → 2.11 → 2.12 → 2.14입니다. 이미지 갈래(2.4 → 2.5·2.6 → 2.7), 2.3, 2.2는 함께 진행할 수 있습니다.

@@ -76,7 +76,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 |---|---|---|
 | `cargo xtask build` | 동작 | - |
 | `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅. `--config-drive`, `--api-port`) | 권장 (없으면 TCG) |
-| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서, nokd 강제 종료 뒤 컨테이너 복구, 관리 API로 디버그 컨테이너 pull·run·ps·stop·rm(시험용 레지스트리). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
+| `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서, nokd 강제 종료 뒤 컨테이너 복구, 관리 API로 디버그 컨테이너 pull·run·ps·stop·rm(시험용 레지스트리), 공식 nginx·redis·postgres 실행과 메모리·CPU 제한, 그 사이 nokd 강제 종료(`apps`). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask test boot-loop` | 동작: 디스크 이미지를 UEFI로 100번 부팅하고(매번 전원 차단), 디스크를 키운 뒤 5번 더 부팅. STATE 유지 확인, 부팅 단계별 통계(WBS 1.13). e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 필요 (서버에서만) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask rootfs` | 동작 (WBS 1.9): 읽기 전용 루트 파일시스템(erofs)을 `target/image/x86_64`에 만듦. 빌더 안에서 실행 | - |
@@ -332,7 +332,7 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
 - **시험:**
   - 단위: capability 번호, 프로필 규칙, syscall 표(리눅스에서는 libc와 대조), BPF 해석기로 필터 결과 계산.
   - VM `runtime` 사례: uid 0과 uid 1000 컨테이너에서 `Seccomp: 2`·필터 2개, `NoNewPrivs: 1`, capability 집합, AF_ALG socket과 mount가 EPERM, `/proc/interrupts`·`/proc/acpi`가 빔, `/proc/sys` 쓰기 실패, 스레드와 fork+exec 동작.
-  - runc와의 대조는 2.14에서 합니다.
+  - 2.14는 공식 이미지(nginx·redis·postgres)가 이 기본값에서 도는 것으로 확인했습니다. runc와 항목별로 대조하는 일은 하지 않았고, Phase 3의 CRI 호환 시험(critest)으로 넘깁니다.
 
 ### cgroup 제한과 통계 (WBS 2.9)
 
@@ -539,7 +539,7 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
 - **시험(인터넷 접속 없음):**
   - 시험 안에서 hyper 서버를 127.0.0.1에 띄웁니다. 시험용 CA는 `tests/fixtures/tls`에 있습니다.
   - 확인하는 것: 익명·Bearer·Basic, CDN 리다이렉트, 미러 대체, 재시도, 멈춘 본문, 크기 한도, 다이제스트 불일치
-  - 서버 VM에서는 `ctr` 사례가 xtask의 시험용 레지스트리에서 받습니다(2.13). 실제 이미지(다이제스트 고정 + 러너 캐시)는 2.14에서 합니다.
+  - 서버 VM에서는 `ctr` 사례가 xtask의 시험용 레지스트리에서 받습니다(2.13). 실제 이미지(다이제스트 고정 + 러너 캐시)는 `apps` 사례입니다(2.14, [아래](#대표-이미지-vm-시험-wbs-214)).
 
 ### 레이어 해제와 overlayfs 스냅샷 (WBS 2.6)
 
@@ -629,6 +629,31 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
   - 단위: 요청 검사, 설정 생성(보안 기본값, 네트워크, user), `registries:` 파싱, 기록 파일, 감시 스레드(Linux, 빌더 컨테이너), nokctl 인자·표
   - 권한(실제 TLS, 가짜 노드): reader·operator는 `ps`만, admin은 통과. 잘못된 요청은 노드에 닿지 않음
   - VM `ctr` 사례: xtask가 호스트 127.0.0.1에 읽기 전용 레지스트리(`xtask/src/test_registry.rs`, std만)를 띄우고, `vm-check`를 `/bin/check`로 담은 이미지를 내줍니다. 노드 설정의 미러 `http://10.0.2.2:<port>`로 받아 `pull` → `run`(제한, host 네트워크) → `ps` → `rm` 거부 → `stop`(SIGKILL) → `rm`, 그리고 reader·operator의 거부를 확인합니다
+
+### 대표 이미지 VM 시험 (WBS 2.14)
+
+`test vm`의 `apps` 사례가 공식 nginx·redis·postgres 이미지로 Phase 2 완료 기준 세 가지를 확인합니다(이슈 #87). 결과 표는 [빌드·실행 가이드 13절](guide.md#13-phase-2-완료-기준-점검표)에 있습니다.
+
+- **시험 이미지:** `xtask/src/test_images.rs`에 인덱스 다이제스트로 고정합니다(`nginx:1.30-alpine`, `redis:8-alpine`, `postgres:18-alpine`, 압축 약 190MB).
+  - 처음 한 번만 러너가 Docker Hub에서 nok-image 클라이언트로 linux/amd64를 받아 `$NOK_CACHE_DIR/test-images`(nok-image 저장소 배치)에 둡니다.
+  - 쓸 때마다 모든 blob을 다시 해시합니다. 없거나 다르면 그 blob만 다시 받고, 그래도 다르면 시험이 실패합니다.
+  - 받는 곳·캐시·보안은 [러너 보안 4.1](ci-runner-security.md#41-시험-이미지-wbs-214-87)에 있습니다.
+- **레지스트리:** `test_registry`가 `nokos/check`(2.13)와 함께 이 이미지들을 Docker Hub 경로(`library/nginx` 등) 그대로, 캐시 파일에서 흘려 보냅니다. 연결마다 스레드를 씁니다.
+- **VM:** 메모리 2GB, `/var`는 메모리입니다. 이미지는 `test.local/library/…@sha256:…`로 받습니다. 미러가 실패해도 Docker Hub로 넘어가지 않게 밖에 없는 이름을 씁니다.
+- **응답 확인:** exec가 없으므로 같은 이미지의 클라이언트를 `--network host` 컨테이너로 띄우고 로그를 봅니다. 서버가 준비될 때까지 2초마다 다시 시도합니다(최대 3분).
+
+| 단계 | 확인 |
+|---|---|
+| 서버 | nginx, redis, postgres(`POSTGRES_HOST_AUTH_METHOD=trust`)를 host 네트워크로 실행 |
+| 응답 | `wget -S` → `HTTP/1.1 200 OK`, `redis-cli` PING/SET/GET, `psql -tAc 'SELECT 1'` → `1` |
+| 메모리 제한 | `--memory 32m`에서 셸이 메모리를 늘림 → `exited (signal 9, out of memory)`, 안에서 본 `memory.max` = 33554432 |
+| CPU 제한 | `--cpus 0.2`에서 3초 바쁜 루프 → `cpu.max` = `20000 100000`, `nr_throttled` > 0 |
+| nokd 강제 종료 | `counter`(3000줄)를 띄우고 `kill-nokd` 컨테이너를 실행하면, `supervised` 예제의 도우미가 첫 nokd에 SIGKILL을 보냄(`/run/nok/containers/kill-nokd`를 기다림, 한 번만). nok-init이 다시 띄움 |
+| 재시작 뒤 | 세 서버의 PID 그대로, 다시 응답, redis 값 유지, `counter` 3000줄이 차례로 모두 |
+| 정리 | stop·rm 뒤 `ps`가 빔 |
+
+- **이미지 바꾸기:** `test_images.rs`의 태그와 인덱스 다이제스트를 고칩니다. 다이제스트는 `docker buildx imagetools inspect <이미지>:<태그>`의 `Digest`(인덱스)입니다. 다음 서버 실행이 한 번 받습니다. 노트북에서는 이미지를 받지 않습니다.
+- **시간:** `apps` 부팅은 약 40초입니다(첫 실행 KVM 49779945727에서 37초). 이미지를 처음 받는 시간은 따로 듭니다.
 
 ### 퍼징 (WBS 2.7)
 
