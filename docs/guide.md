@@ -463,4 +463,4 @@ nokd가 죽거나 다시 시작되어도 컨테이너는 계속 돕니다. 컨�
 | nginx·redis·postgres 같은 대표 이미지 실행 | #89 (2.14) | `apps`: 다이제스트로 고정한 공식 alpine 이미지를 `pull` → `run`. HTTP 200, `PING`/`SET`/`GET`, `SELECT 1`. KVM [49779945727](https://github.com/NokOS-dev/NokOS/actions/runs/49779945727) |
 | nokd를 강제 종료·재시작해도 컨테이너와 로그 유지 | #60 (2.3), #79 (2.11), #83 (2.12), #89 | `apps`: SIGKILL 뒤 세 서버의 PID가 같고 다시 응답, redis 값 유지, 그동안 출력한 3000줄이 모두 로그에. `recover`: 6만 줄 |
 | 메모리·CPU 제한 동작 | #72 (2.9), #89 | `apps`: `--memory 32m` 초과 → `exited (signal 9, out of memory)`. `--cpus 0.2` → `cpu.max` `20000 100000`, `nr_throttled` > 0 |
-| 이미지 파서 퍼징 24시간 무충돌 | #80 (2.7), #90 | ⏳ 6시간 × 4회 실행 중. 결과가 나오면 채움 |
+| 이미지 파서 퍼징 24시간 무충돌 | #80 (2.7), #90 | `fuzz.yml` `rounds=4`: 6시간 × 4회차를 이어서, 대상 10개 모두 `ok`(충돌·누수·시간 초과 없음). 말뭉치 41M → 78M. [49788345290](https://github.com/NokOS-dev/NokOS/actions/runs/49788345290) |

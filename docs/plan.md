@@ -545,7 +545,7 @@ Phase 2는 약 51인일입니다. 이슈 #52에서 승인했습니다. ✅는 �
 | 2.11 | ✅ 감독: subreaper, pidfd, 상태 영속화(`/run/nok/state`), nokd 재시작 복구 (#79) | nok-runtime, nokd | 5 | 2.3, 2.8 |
 | 2.12 | ✅ CRI 로그 형식(`/var/log/pods`), 크기 회전 (#83) | nok-runtime | 2 | 2.11 |
 | 2.13 | ✅ 관리 API와 `nokctl run/ps/stop/rm/logs/pull` (디버그용, admin 권한) (#84) | nok-api, nokd, nokctl | 3 | 2.5, 2.8 |
-| 2.14 | VM 통합 시험: ✅ nginx·redis·postgres, 제한, nokd 강제 종료 (#89), ⏳ 퍼징 24시간 | kvm.yml 사례 | 4 | 2.7, 2.9~2.13 |
+| 2.14 | VM 통합 시험: ✅ nginx·redis·postgres, 제한, nokd 강제 종료 (#89), ✅ 퍼징 24시간 무충돌 (#90) | kvm.yml 사례 | 4 | 2.7, 2.9~2.13 |
 | 2.15 | 가이드·개발 문서 | docs/ | 1 | 전체 |
 
 임계 경로는 2.1 → 2.8 → 2.11 → 2.12 → 2.14입니다. 이미지 갈래(2.4 → 2.5·2.6 → 2.7), 2.3, 2.2는 함께 진행할 수 있습니다.

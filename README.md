@@ -6,7 +6,7 @@ NokOS는 Rust로 작성한 **쿠버네티스 워커 노드 전용 불변 OS**입
 
 ## 현재 상태
 
-**Phase 2 (컨테이너 런타임 내장)** 의 작업(WBS 2.1~2.14)을 마쳤습니다. 남은 것은 이미지 파서 퍼징 24시간의 결과입니다. 노드가 공식 nginx·redis·postgres 이미지를 받아 실행합니다.
+**Phase 2 (컨테이너 런타임 내장)** 의 작업(WBS 2.1~2.14)을 마쳤습니다. 이미지 파서 퍼징 24시간도 충돌 없이 끝났습니다. 노드가 공식 nginx·redis·postgres 이미지를 받아 실행합니다.
 
 - 읽기 전용 erofs 루트, Rust PID 1(`nok-init`), STATE 파티션(`/var`) 자동 포맷·확장
 - `nokd`: 설정 드라이브, DHCP·정적 IP, SNTP, mTLS 관리 API, 부팅 타임라인
