@@ -661,7 +661,7 @@ cargo xtask builder run --fuzz cargo xtask fuzz cmin                    # 말뭉
 - **초기 말뭉치:** `fuzz/examples/seeds.rs`가 시험 fixture와 작은 예(tar는 세 가지 압축)를 `target/fuzz/seeds/`에 만듭니다.
 - **결과:** `target/fuzz/corpus/`(쌓인 말뭉치), `target/fuzz/logs/`, `target/fuzz/summary.md`. 충돌한 입력은 `fuzz/artifacts/<대상>/`에 남습니다.
 - **재현:** `cargo xtask builder run --fuzz bash`로 들어가 `cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz <대상> fuzz/artifacts/<대상>/crash-…` (날짜는 `fuzz/rust-toolchain.toml`의 것)
-- **서버:** `fuzz.yml`(6장). 완료 기준 "이미지 파서 퍼징 24시간 무충돌"은 main에서 6시간 × 4회로 채우고 2.14에서 판정합니다(#52 결정 8).
+- **서버:** `fuzz.yml`(6장). 완료 기준 "이미지 파서 퍼징 24시간 무충돌"은 main에서 6시간 × 4회(`-f rounds=4`, 한 번 실행)로 채우고 2.14에서 판정합니다(#52 결정 8).
 - **대상 추가:** `fuzz/fuzz_targets/`에 파일, `fuzz/Cargo.toml`에 `[[bin]]`, `xtask/src/fuzz.rs`의 `LANES`에 이름, `seeds.rs`에 초기 입력. xtask 시험이 `LANES`와 `[[bin]]`이 맞는지 확인합니다.
 
 ### 커널 빌드 (WBS 1.1)
@@ -695,7 +695,7 @@ KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 c
 |---|---|---|---|
 | `ci.yml` | GitHub 기본 (`ubuntu-24.04`) | 모든 PR, `main` 푸시 | fmt, clippy, nextest, cargo-deny, musl 빌드, 퍼징 1분(`fuzz/`의 fmt·clippy·deny 포함) |
 | `kvm.yml` | 자체 호스팅 `nokos-ci` (`self-hosted, linux, x64, kvm`) | 수동 실행, `main` 푸시 | x86_64 빌더 이미지, NokOS 커널 빌드와 부팅 테스트. 테스트 클러스터와 짧은 퍼징(`fuzz_minutes`)은 수동 실행에서 선택할 때만 |
-| `fuzz.yml` | 자체 호스팅 `nokos-ci` | 수동 실행(기본 360분), `kvm.yml`에서 호출 | 퍼징(WBS 2.7). 말뭉치는 서버 `$NOK_CACHE_DIR/fuzz/corpus`에 이어 쌓음. 충돌 입력·로그는 artifact `fuzz-results`. `kvm.yml`과 같은 동시 실행 그룹 |
+| `fuzz.yml` | 자체 호스팅 `nokos-ci` | 수동 실행(회차마다 기본 360분, `rounds` 1~4회 차례로), `kvm.yml`에서 호출(1회) | 퍼징(WBS 2.7). 말뭉치는 서버 `$NOK_CACHE_DIR/fuzz/corpus`에 이어 쌓음. 충돌 입력·로그는 artifact `fuzz-results-round-<N>`. `kvm.yml`과 같은 동시 실행 그룹 |
 | `boot-loop.yml` | 자체 호스팅 `nokos-ci` | 수동 실행만 | 디스크 이미지 부팅 반복 시험(WBS 1.13). `kvm.yml`과 같은 동시 실행 그룹이라 함께 돌지 않음 |
 
 클러스터 테스트(약 10분)는 수동으로만 돌립니다. 지금은 Ubuntu 노드만 쓰므로 NokOS를 시험하지 않기 때문입니다. `tests/cluster/`나 `xtask/src/cluster.rs`를 고치면 직접 돌려 확인합니다. Phase 3에서 NokOS 워커를 추가할 때 자동 실행을 다시 정합니다.
@@ -706,9 +706,12 @@ KVM 작업은 서버에 접속하지 않고 워크플로로 실행합니다.
 gh workflow run kvm.yml --ref <브랜치>                  # 클러스터 제외
 gh workflow run kvm.yml --ref <브랜치> -f cluster=true  # 클러스터 포함
 gh workflow run kvm.yml --ref <브랜치> -f fuzz_minutes=5  # 브랜치의 fuzz.yml을 5분
-gh workflow run fuzz.yml                                # main에서 6시간 (24시간 = 4회)
+gh workflow run fuzz.yml                                # main에서 6시간 1회
+gh workflow run fuzz.yml -f rounds=4                    # main에서 6시간 × 4회 = 24시간 (약 26시간)
 gh run watch
 ```
+
+퍼징 여러 회는 **한 번 실행에 `rounds`(1~4)로** 줍니다. 같은 동시 실행 그룹(`kvm-host`)에는 기다리는 실행이 하나만 남고 나머지는 취소되므로, `fuzz.yml`을 네 번 따로 실행하면 일부가 사라집니다. 회차는 matrix로 하나씩 차례로 돌고(`max-parallel: 1`), 한 회차가 실패하면(충돌 포함) 남은 회차는 돌지 않습니다(`fail-fast`). 각 회차는 `minutes`(최대 420)만큼 퍼징하고 시간 한도는 540분이며, 말뭉치는 서버에 남아 다음 회차가 이어 씁니다. 결과는 회차마다 artifact `fuzz-results-round-<N>`과 Summary의 `Round N`에 있습니다. `kvm.yml`이 부르는 짧은 퍼징은 1회차로 돕니다.
 
 서버 준비는 `scripts/provision-ci-host.sh`, 러너 보안 설정은 [ci-runner-security.md](ci-runner-security.md)를 참고하세요.
 
