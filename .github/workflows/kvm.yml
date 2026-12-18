@@ -1,29 +1,22 @@
-# KVM jobs on the self-hosted runner nokos-ci (labels: self-hosted, linux, x64, kvm).
-#
-# Security (docs/ci-runner-security.md): this workflow must never run code from
-# pull requests. Only manual dispatch and pushes to main trigger it. Do not add
-# pull_request or pull_request_target triggers here.
+# THROWAWAY spike branch (WBS 3.3, #94): never merged. Only the spike job.
+# Security as on main: manual dispatch only, no pull_request triggers.
 name: KVM
 
 on:
   workflow_dispatch:
     inputs:
       cluster:
-        description: "Run the test cluster job (takes ~20 minutes)"
+        description: "unused on this branch"
         type: boolean
         default: false
       fuzz_minutes:
-        description: "Also fuzz for this many minutes with fuzz.yml (0 = no); for trying a branch"
+        description: "unused on this branch"
         type: number
         default: 0
-  push:
-    branches: [main]
 
 permissions:
   contents: read
 
-# One host with 10 GB RAM: run KVM workflows one at a time and never cancel a
-# running one halfway (the cluster job must reach its cleanup step).
 concurrency:
   group: kvm-host
   cancel-in-progress: false
@@ -31,11 +24,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   NOK_CACHE_DIR: /home/runner/.cache/nokos
-  # Gives the workspace back to the runner user if a container left files owned
-  # by another UID (e.g. root). The runner has no sudo, but it is in the docker
-  # group, so chown runs in a pinned busybox container. Used before checkout
-  # (recovers a workspace broken by an earlier run) and at the end of every job.
-  # `cargo xtask builder run` already runs as the host UID; this is a safety net.
   RESTORE_OWNERSHIP: |
     ws="$GITHUB_WORKSPACE"
     [ -d "$ws" ] || exit 0
@@ -49,8 +37,8 @@ env:
     fi
 
 jobs:
-  builder-image:
-    name: builder image (x86_64)
+  spike-kubelet:
+    name: spike 3.3 kubelet static build
     if: github.repository == 'NokOS-dev/NokOS'
     runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 60
@@ -66,107 +54,36 @@ jobs:
           "$HOME/.cargo/bin/rustup" toolchain install
       - name: Build builder image
         run: cargo xtask builder image
-      - name: Tests, cargo-deny and musl build inside the builder
+      - name: Build and measure kubelet
+        run: cargo xtask builder run bash spike/kubelet/build.sh | tee spike-report.md
+      - name: Run in an empty image (no libc, no mount, no shell)
         run: |
-          cargo xtask builder run cargo nextest run --workspace --locked
-          cargo xtask builder run cargo deny check all
-          cargo xtask builder run cargo xtask build
-          cargo xtask builder run cargo xtask proto --check
-      - name: Prune dangling images
+          d=$(mktemp -d)
+          cp target/spike-kubelet/kubelet "$d/"
+          printf 'FROM scratch\nCOPY kubelet /kubelet\nENTRYPOINT ["/kubelet"]\n' > "$d/Dockerfile"
+          docker build -q -t nok-spike-kubelet:3.3 "$d"
+          rm -rf "$d"
+          echo "### --version"
+          docker run --rm --network none nok-spike-kubelet:3.3 --version
+          echo "### standalone start, no runtime (30 s, unprivileged, no network)"
+          docker rm -f nok-spike-kubelet >/dev/null 2>&1 || true
+          docker run -d --name nok-spike-kubelet --network none --read-only \
+            --tmpfs /var --tmpfs /tmp --tmpfs /run nok-spike-kubelet:3.3 \
+            --container-runtime-endpoint=unix:///run/nok/cri.sock \
+            --fail-swap-on=false --v=4
+          sleep 30
+          docker logs nok-spike-kubelet 2>&1 | head -200
+          docker inspect -f 'state: {{.State.Status}} exit {{.State.ExitCode}}' nok-spike-kubelet
+          docker rm -f nok-spike-kubelet
+      - name: Summary
         if: always()
-        run: docker image prune -f
-      - name: Restore workspace ownership
+        run: '[ -f spike-report.md ] && grep -v "^::" spike-report.md >> "$GITHUB_STEP_SUMMARY" || true'
+      - name: Clean up
         if: always()
-        run: bash -c "$RESTORE_OWNERSHIP"
-
-  # Build and boot share one job: checkout in a later job would delete target/.
-  kernel:
-    name: kernel build and boot (WBS 1.1)
-    needs: builder-image
-    if: github.repository == 'NokOS-dev/NokOS'
-    runs-on: [self-hosted, linux, x64, kvm]
-    timeout-minutes: 60
-    steps:
-      - name: Restore workspace ownership (before checkout)
-        run: bash -c "$RESTORE_OWNERSHIP"
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Toolchain
         run: |
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" toolchain install
-      - name: Build kernel inside the builder
-        run: cargo xtask builder run cargo xtask kernel
-      - name: Copy e2fsprogs from the builder (STATE partition boots)
-        run: cargo xtask builder run cargo xtask e2fsprogs
-      - name: Root filesystem, disk image (built twice, must match) and OVMF (WBS 1.9)
-        run: |
-          cargo xtask builder run cargo xtask rootfs
-          cargo xtask builder run cargo xtask disk --check
-          cargo xtask builder run cargo xtask ovmf
-      - name: Boot nok-init on the NokOS kernel
-        run: cargo xtask test vm --timeout-secs 120
-      - name: Upload console log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: kernel-boot-console
-          path: |
-            target/xtask/test-vm/console.log
-            target/image/x86_64/SHA256SUMS
-            target/image/x86_64/rootfs.manifest
-          if-no-files-found: ignore
-      - name: Restore workspace ownership
-        if: always()
-        run: bash -c "$RESTORE_OWNERSHIP"
-
-  # fuzz.yml can only be dispatched from main; this tries a branch's copy.
-  fuzz:
-    name: fuzz (short)
-    needs: kernel
-    if: >-
-      github.repository == 'NokOS-dev/NokOS' &&
-      github.event_name == 'workflow_dispatch' && inputs.fuzz_minutes > 0
-    uses: ./.github/workflows/fuzz.yml
-    with:
-      # A dispatch from the CLI may hand the number over as text.
-      minutes: ${{ fromJSON(inputs.fuzz_minutes) }}
-      called: true
-
-  cluster:
-    name: test cluster (WBS 0.7)
-    # Manual only: it runs Ubuntu nodes and does not test NokOS until Phase 3.
-    needs: kernel
-    if: >-
-      github.repository == 'NokOS-dev/NokOS' &&
-      github.event_name == 'workflow_dispatch' && inputs.cluster
-    runs-on: [self-hosted, linux, x64, kvm]
-    timeout-minutes: 60
-    steps:
-      - name: Restore workspace ownership (before checkout)
-        run: bash -c "$RESTORE_OWNERSHIP"
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Toolchain
-        run: |
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" toolchain install
-      - name: Clean up leftovers from an interrupted run
-        run: cargo xtask cluster down
-      - name: Cluster up (control plane 3 GB + 1 worker 2 GB)
-        run: cargo xtask cluster up --workers 1 --timeout-min 40
-      - name: Status
-        run: cargo xtask cluster status
-      - name: Smoke test
-        run: cargo xtask cluster smoke
-      - name: Logs on failure
-        if: failure()
-        run: cargo xtask cluster logs --lines 100
-      - name: Cluster down
-        if: always()
-        run: cargo xtask cluster down
+          docker rm -f nok-spike-kubelet || true
+          docker image rm -f nok-spike-kubelet:3.3 || true
+          docker image prune -f
       - name: Restore workspace ownership
         if: always()
         run: bash -c "$RESTORE_OWNERSHIP"
