@@ -208,11 +208,19 @@ async fn run_tty(tx: &Sender, streams: &mut Streams, o: &ExecOpts) -> Result<i32
             let mut buf = Vec::new();
             while let Some(b) = data.recv().await {
                 buf.extend_from_slice(&b);
-                let mut used = 0;
-                let mut it =
-                    serde_json::Deserializer::from_slice(&buf).into_iter::<serde_json::Value>();
-                while let Some(Ok(v)) = it.next() {
-                    used = it.byte_offset();
+                let mut sizes = Vec::new();
+                let used = {
+                    let mut used = 0;
+                    let mut it =
+                        serde_json::Deserializer::from_slice(&buf).into_iter::<serde_json::Value>();
+                    while let Some(Ok(v)) = it.next() {
+                        used = it.byte_offset();
+                        sizes.push(v);
+                    }
+                    used
+                };
+                buf.drain(..used);
+                for v in sizes {
                     let w = v["Width"].as_u64().unwrap_or(0) as u16;
                     let h = v["Height"].as_u64().unwrap_or(0) as u16;
                     let size = Winsize {
@@ -223,7 +231,6 @@ async fn run_tty(tx: &Sender, streams: &mut Streams, o: &ExecOpts) -> Result<i32
                     };
                     let _ = tcsetwinsize(&resize_fd, size);
                 }
-                buf.drain(..used);
             }
         }));
     }

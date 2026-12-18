@@ -66,7 +66,7 @@ pub struct Inflater {
 impl Inflater {
     pub fn new() -> Self {
         Inflater {
-            state: Box::default(),
+            state: Box::new(DecompressorOxide::new()),
             header: Vec::new(),
             header_done: false,
             history: DICTIONARY.to_vec(),
