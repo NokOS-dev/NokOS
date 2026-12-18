@@ -47,7 +47,8 @@ build() { # output gocache
   local start end
   start=$(date +%s)
   (cd k && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOCACHE="$2" \
-    go build -trimpath -ldflags "$(ldflags)" -o "$1" ./cmd/kubelet)
+    go build -trimpath -buildvcs=false -tags=selinux,notest,grpcnotrace \
+      -ldflags "$(ldflags)" -o "$1" ./cmd/kubelet)
   end=$(date +%s)
   echo "built $1 in $((end - start)) s"
 }
