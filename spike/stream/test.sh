@@ -31,7 +31,7 @@ echo "::endgroup::"
 SERVER=$!
 for _ in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
 # Every crictl call gets a hard 60 s limit so one stuck stream cannot hang the job.
-C=(timeout 60 "$W/crictl" --runtime-endpoint "unix://$SOCK" --timeout 30s)
+C=(timeout 60 "$W/crictl" --config "$W/crictl.yaml" --runtime-endpoint "unix://$SOCK" --timeout 30s)
 
 PASS=0
 FAIL=0
@@ -40,11 +40,13 @@ result() { # name ok detail
   if [ "$2" = ok ]; then PASS=$((PASS + 1)); RESULTS+=("| $1 | ✅ | $3 |")
   else FAIL=$((FAIL + 1)); RESULTS+=("| $1 | ❌ | $3 |"); fi
 }
-timed() { local s; s=$(date +%s%N); "$@"; local rc=$?; T=$((($(date +%s%N) - s) / 1000000)); return $rc; }
+# timed runs inside $(...), so it hands the time back through a file.
+timed() { local s; s=$(date +%s%N); "$@"; local rc=$?; echo $((($(date +%s%N) - s) / 1000000)) > "$W/t.ms"; return $rc; }
+ms() { cat "$W/t.ms" 2> /dev/null; }
 
 # 1. exec, stdout only
 out=$(timed "${C[@]}" exec ctr1 echo hello 2>&1)
-[ "$out" = hello ] && result "exec stdout" ok "${T} ms" || result "exec stdout" bad "$out"
+[ "$out" = hello ] && result "exec stdout" ok "$(ms) ms" || result "exec stdout" bad "$out"
 
 # 2. exit code and stderr
 out=$("${C[@]}" exec ctr1 sh -c 'echo oops >&2; exit 3' 2>&1); rc=$?
@@ -58,11 +60,11 @@ out=$(printf 'abc\n' | "${C[@]}" exec -i ctr1 cat 2>&1)
 head -c 8388608 /dev/urandom > big.in
 want=$(sha256sum < big.in | cut -d' ' -f1)
 got=$(timed "${C[@]}" exec -i ctr1 sha256sum < big.in 2>&1 | cut -d' ' -f1)
-[ "$got" = "$want" ] && result "8 MiB stdin" ok "${T} ms" || result "8 MiB stdin" bad "$got"
+[ "$got" = "$want" ] && result "8 MiB stdin" ok "$(ms) ms" || result "8 MiB stdin" bad "$got"
 
 # 5. 8 MiB through stdout
 n=$(timed "${C[@]}" exec ctr1 head -c 8388608 /dev/zero | wc -c)
-[ "$n" -eq 8388608 ] && result "8 MiB stdout" ok "${T} ms" || result "8 MiB stdout" bad "$n bytes"
+[ "$n" -eq 8388608 ] && result "8 MiB stdout" ok "$(ms) ms" || result "8 MiB stdout" bad "$n bytes"
 
 # 6. tty and window size (script(1) gives crictl a terminal)
 if command -v script > /dev/null; then
