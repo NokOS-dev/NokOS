@@ -28,7 +28,8 @@ echo "::endgroup::"
 "$BIN" "$SOCK" > "$W/server.log" 2>&1 &
 SERVER=$!
 for _ in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
-C=("$W/crictl" --runtime-endpoint "unix://$SOCK" --timeout 60)
+# Every crictl call gets a hard 60 s limit so one stuck stream cannot hang the job.
+C=(timeout 60 "$W/crictl" --runtime-endpoint "unix://$SOCK" --timeout 30s)
 
 PASS=0
 FAIL=0
@@ -78,8 +79,9 @@ out=$("${C[@]}" exec --sync ctr1 sh -c 'echo s; exit 4' 2>&1); rc=$?
 [ $rc -eq 4 ] && [[ "$out" == *s* ]] && result "ExecSync" ok "rc=$rc" || result "ExecSync" bad "rc=$rc out=$out"
 
 # 9. 10 execs at once
-for i in $(seq 10); do ("${C[@]}" exec ctr1 sh -c "echo p$i" > "par.$i" 2>&1) & done
-wait
+pids=()
+for i in $(seq 10); do ("${C[@]}" exec ctr1 sh -c "echo p$i" > "par.$i" 2>&1) & pids+=($!); done
+wait "${pids[@]}" # not a bare `wait`: that would also wait for the server
 okn=0; for i in $(seq 10); do [ "$(cat par.$i)" = "p$i" ] && okn=$((okn + 1)); done
 [ $okn -eq 10 ] && result "10 parallel execs" ok "" || result "10 parallel execs" bad "$okn/10"
 
@@ -95,7 +97,7 @@ out=$(exec 3<> /dev/tcp/127.0.0.1/28080; echo hi >&3; read -r -t 5 l <&3; echo "
 [ "$out" = hi ] && result "port-forward" ok "" || result "port-forward" bad "$out; $(tr '\n' ' ' < pf.log)"
 head -c 4194304 /dev/urandom > pf.in
 want=$(sha256sum < pf.in | cut -d' ' -f1)
-got=$(exec 3<> /dev/tcp/127.0.0.1/28080; (cat pf.in >&3) & head -c 4194304 <&3 | sha256sum | cut -d' ' -f1)
+got=$(exec 3<> /dev/tcp/127.0.0.1/28080 || exit; (timeout 30 cat pf.in >&3) & timeout 30 head -c 4194304 <&3 | sha256sum | cut -d' ' -f1)
 [ "$got" = "$want" ] && result "port-forward 4 MiB" ok "" || result "port-forward 4 MiB" bad "$got"
 kill $PF 2> /dev/null
 

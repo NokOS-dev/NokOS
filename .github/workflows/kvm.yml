@@ -55,6 +55,7 @@ jobs:
       - name: Build builder image
         run: cargo xtask builder image
       - name: Build the spike and drive it with crictl
+        timeout-minutes: 15
         run: |
           set -o pipefail
           cargo xtask builder run bash spike/stream/test.sh | tee spike-report.md
