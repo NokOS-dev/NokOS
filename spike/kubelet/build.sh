@@ -79,5 +79,17 @@ for f in kubelet kubelet.official; do
   echo "$f: erofs $(stat -c %s $f.erofs) bytes"
 done
 echo
-echo "### cgo-only code paths (go version -m)"
-go version -m kubelet | grep -E 'CGO_ENABLED|-tags|GOAMD64' || true
+echo "### build settings (go version -m)"
+for f in kubelet kubelet.official; do
+  echo "$f:"
+  go version -m $f | grep -E '^\s+build\s' | sed 's/^/    /' || true
+done
+echo
+echo "### sections bigger than 1 MB"
+for f in kubelet kubelet.official; do
+  echo "$f:"
+  readelf -SW $f | sed -n 's/^ *\[ *[0-9]*\] //p' | while read -r name _ _ _ size _; do
+    bytes=$((16#$size))
+    if ((bytes > 1048576)); then printf '    %-20s %d\n' "$name" "$bytes"; fi
+  done
+done

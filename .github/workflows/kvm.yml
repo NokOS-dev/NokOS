@@ -72,7 +72,7 @@ jobs:
             --container-runtime-endpoint=unix:///run/nok/cri.sock \
             --fail-swap-on=false --v=4
           sleep 30
-          docker logs nok-spike-kubelet 2>&1 | head -200
+          docker logs nok-spike-kubelet 2>&1 | grep -v 'flags.go' | tail -80
           docker inspect -f 'state: {{.State.Status}} exit {{.State.ExitCode}}' nok-spike-kubelet
           docker rm -f nok-spike-kubelet
       - name: Summary
