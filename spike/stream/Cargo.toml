@@ -1,0 +1,35 @@
+# WBS 3.2 spike (#94): a CRI streaming server (SPDY/3.1, remotecommand v4,
+# portforward) tried with crictl. Throwaway branch, never merged; outside the
+# workspace on purpose (its own [workspace]).
+[package]
+name = "nok-stream-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+bytes = "1"
+# Outgoing SPDY header blocks: zlib without a dictionary, sync flush.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+# Incoming SPDY header blocks need the SPDY dictionary; miniz_oxide (already
+# built for flate2) can do it with a pre-filled output buffer.
+miniz_oxide = "0.9"
+prost = "0.14"
+rustix = { version = "1", features = ["fs", "pty", "termios"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "sync", "time", "fs"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"
+tonic-prost = "0.14"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+
+[profile.release]
+strip = "symbols"
