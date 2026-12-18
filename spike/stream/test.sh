@@ -23,6 +23,8 @@ curl -fsSL --retry 3 -o crictl.tgz \
   "https://github.com/kubernetes-sigs/cri-tools/releases/download/${CRICTL_VERSION}/crictl-${CRICTL_VERSION}-linux-amd64.tar.gz"
 echo "$CRICTL_SHA256  crictl.tgz" | sha256sum -c - || exit 1
 tar xzf crictl.tgz crictl
+# crictl looks for a config next to itself; without one it warns on stderr.
+printf 'runtime-endpoint: unix://%s\nimage-endpoint: unix://%s\n' "$SOCK" "$SOCK" > crictl.yaml
 echo "::endgroup::"
 
 "$BIN" "$SOCK" > "$W/server.log" 2>&1 &

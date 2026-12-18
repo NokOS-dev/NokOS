@@ -29,7 +29,22 @@ pub mod cri {
     tonic::include_proto!("runtime.v1");
 }
 
+use cri::image_service_server::{ImageService, ImageServiceServer};
 use cri::runtime_service_server::{RuntimeService, RuntimeServiceServer};
+
+/// crictl exec checks the image service too (ImageFsInfo) before streaming.
+#[derive(Debug)]
+struct Images;
+
+#[tonic::async_trait]
+impl ImageService for Images {
+    async fn image_fs_info(
+        &self,
+        _: tonic::Request<cri::ImageFsInfoRequest>,
+    ) -> Result<tonic::Response<cri::ImageFsInfoResponse>, tonic::Status> {
+        Ok(tonic::Response::new(cri::ImageFsInfoResponse::default()))
+    }
+}
 
 #[derive(Clone, Debug)]
 enum Pending {
@@ -278,6 +293,7 @@ async fn main() {
     eprintln!("ready: cri {sock}, streaming 127.0.0.1:{port}");
     tonic::transport::Server::builder()
         .add_service(RuntimeServiceServer::new(Cri(st)))
+        .add_service(ImageServiceServer::new(Images))
         .serve_with_incoming(UnixListenerStream::new(uds))
         .await
         .expect("cri server");
