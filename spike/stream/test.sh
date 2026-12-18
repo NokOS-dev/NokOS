@@ -30,15 +30,20 @@ echo "::endgroup::"
 "$BIN" "$SOCK" > "$W/server.log" 2>&1 &
 SERVER=$!
 for _ in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
-# Every crictl call gets a hard 60 s limit so one stuck stream cannot hang the job.
-C=(timeout 60 "$W/crictl" --config "$W/crictl.yaml" --runtime-endpoint "unix://$SOCK" --timeout 30s)
+# Every crictl call gets a hard limit (45 s, the idle case needs 35) so one stuck
+# stream cannot hang the job; -k kills it if it ignores SIGTERM.
+C=(timeout -k 5 45 "$W/crictl" --config "$W/crictl.yaml" --runtime-endpoint "unix://$SOCK" --timeout 30s)
+# Whatever happens, show what the server saw.
+trap 'echo "### server log (exit trap)" >&2; tail -60 "$W/server.log" | sed "s/^/    /" >&2' EXIT
 
 PASS=0
 FAIL=0
 RESULTS=()
+STARTED=$(date +%s)
 result() { # name ok detail
   if [ "$2" = ok ]; then PASS=$((PASS + 1)); RESULTS+=("| $1 | ✅ | $3 |")
   else FAIL=$((FAIL + 1)); RESULTS+=("| $1 | ❌ | $3 |"); fi
+  echo "[+$(($(date +%s) - STARTED)) s] $1: $2 $(echo "$3" | tr '\n' ' ' | cut -c1-300)" >&2
 }
 # timed runs inside $(...), so it hands the time back through a file.
 timed() { local s; s=$(date +%s%N); "$@"; local rc=$?; echo $((($(date +%s%N) - s) / 1000000)) > "$W/t.ms"; return $rc; }
