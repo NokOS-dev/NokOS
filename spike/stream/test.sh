@@ -55,7 +55,9 @@ out=$(timed "${C[@]}" exec ctr1 echo hello 2>&1)
 
 # 2. exit code and stderr
 out=$("${C[@]}" exec ctr1 sh -c 'echo oops >&2; exit 3' 2>&1); rc=$?
-[ $rc -eq 3 ] && [[ "$out" == *oops* ]] && result "exit code 3, stderr" ok "rc=$rc" || result "exit code 3, stderr" bad "rc=$rc out=$out"
+# crictl itself exits 1 on any failure; the exit code reaches it through our
+# v4 status (NonZeroExitCode / ExitCode cause) and shows up in its message.
+[ $rc -ne 0 ] && [[ "$out" == *oops* ]] && [[ "$out" == *"exit code 3"* ]] && result "exit code 3, stderr" ok "crictl: command terminated with exit code 3" || result "exit code 3, stderr" bad "rc=$rc out=$out"
 
 # 3. stdin
 out=$(printf 'abc\n' | "${C[@]}" exec -i ctr1 cat 2>&1)
@@ -73,7 +75,10 @@ n=$(timed "${C[@]}" exec ctr1 head -c 8388608 /dev/zero | wc -c)
 
 # 6. tty and window size (script(1) gives crictl a terminal)
 if command -v script > /dev/null; then
-  out=$(script -qec "stty rows 30 cols 100; ${C[*]} exec -it ctr1 sh -c 'tty; stty size'" /dev/null 2>&1 | tr -d '\r')
+  # --foreground: without it timeout puts crictl in a background process
+  # group and the kernel stops it (SIGTTOU) when it sets the terminal raw.
+  T=(timeout --foreground -k 5 45 "${C[@]:4}")
+  out=$(script -qec "stty rows 30 cols 100; ${T[*]} exec -it ctr1 sh -c 'tty; stty size'" /dev/null 2>&1 | tr -d '\r')
   [[ "$out" == */dev/pts/* ]] && [[ "$out" == *"30 100"* ]] && result "exec -it, resize" ok "" || result "exec -it, resize" bad "$(echo "$out" | tr '\n' ' ')"
 else
   result "exec -it, resize" bad "no script(1) in the builder"
@@ -84,8 +89,9 @@ out=$("${C[@]}" exec ctr1 sh -c 'sleep 35; echo late' 2>&1)
 [ "$out" = late ] && result "35 s idle" ok "" || result "35 s idle" bad "$out"
 
 # 8. ExecSync (crictl exec --sync)
-out=$("${C[@]}" exec --sync ctr1 sh -c 'echo s; exit 4' 2>&1); rc=$?
-[ $rc -eq 4 ] && [[ "$out" == *s* ]] && result "ExecSync" ok "rc=$rc" || result "ExecSync" bad "rc=$rc out=$out"
+out=$("${C[@]}" exec --sync ctr1 sh -c 'echo ok-sync' 2>&1); rc=$?
+out4=$("${C[@]}" exec --sync ctr1 sh -c 'exit 4' 2>&1); rc4=$?
+[ $rc -eq 0 ] && [ "$out" = ok-sync ] && [ $rc4 -ne 0 ] && [[ "$out4" == *"exited with 4"* ]] && result "ExecSync" ok "stdout back; exit 4 reported" || result "ExecSync" bad "rc=$rc out=$out rc4=$rc4 out4=$out4"
 
 # 9. 10 execs at once
 pids=()
