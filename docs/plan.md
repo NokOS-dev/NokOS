@@ -218,27 +218,28 @@ nokd는 CRI 서버, 런타임, 이미지, 네트워크, 관리 API, 업데이트
 
 ### 5.6 CRI 서버
 
-kubelet과는 unix socket(`/run/nok/cri.sock`) 위의 CRI v1 gRPC로 연결합니다(tonic 사용). 아래 목록은 작성 시점 기준이며, 착수 때 최신 CRI API 정의로 다시 확정합니다.
+kubelet과는 unix socket(`/run/nok/cri.sock`) 위의 CRI v1 gRPC로 연결합니다(tonic 사용). proto는 kubelet과 같은 마이너의 `kubernetes/cri-api` 태그(Phase 3 착수 때 v0.37.4)에서 복사해 두고, 생성 코드를 커밋합니다(#94 결정 1).
 
 | 우선순위 | RPC | 시점 |
 |---|---|---|
-| P0 | Version, Status, RunPodSandbox, StopPodSandbox, RemovePodSandbox, PodSandboxStatus, ListPodSandbox, CreateContainer, StartContainer, StopContainer, RemoveContainer, ListContainers, ContainerStatus, PullImage, ImageStatus, ListImages, RemoveImage, ImageFsInfo | Phase 3 전반 |
+| P0 | Version, Status, RuntimeConfig, RunPodSandbox, StopPodSandbox, RemovePodSandbox, PodSandboxStatus, ListPodSandbox, CreateContainer, StartContainer, StopContainer, RemoveContainer, ListContainers, ContainerStatus, PullImage, ImageStatus, ListImages, RemoveImage, ImageFsInfo | Phase 3 전반 |
 | P1 | ExecSync, Exec, Attach, PortForward, ContainerStats, ListContainerStats, PodSandboxStats, ListPodSandboxStats, UpdateContainerResources, ReopenContainerLog, UpdateRuntimeConfig | Phase 3 후반 |
-| P2 | GetContainerEvents(이벤트 기반 상태 보고), ListMetricDescriptors, ListPodSandboxMetrics, RuntimeConfig | Phase 5 |
-| P3 | CheckpointContainer | 필요할 때 |
+| P2 | GetContainerEvents(이벤트 기반 상태 보고), ListMetricDescriptors, ListPodSandboxMetrics | Phase 5 |
+| P3 | CheckpointContainer, CheckpointPod, RestorePod, UpdatePodSandboxResources, Stream* 목록 RPC | 필요할 때 |
 
-- **스트리밍 서버**: exec, attach, port-forward는 kubelet이 프록시하는 별도 HTTP 스트리밍 서버가 필요합니다. SPDY·WebSocket 기반 원격 명령 프로토콜 호환이 가장 까다로운 부분이라, Phase 3 착수 전에 기술 검증(spike)을 먼저 합니다.
+- **RuntimeConfig**: kubelet은 이 RPC로 cgroup 드라이버를 런타임에게 묻습니다(KEP-4033, 1.34 GA). kubelet의 `cgroupDriver` 설정은 폐기 예정이라 P0로 둡니다. 구현하지 않는 RPC는 `Unimplemented`로 답합니다.
+- **스트리밍 서버**: exec, attach, port-forward는 kubelet이 프록시하는 별도 HTTP 스트리밍 서버가 필요합니다. WebSocket 전환(KEP-4006, 1.38 GA)은 API 서버와 kubelet 사이의 일이고, kubelet과 런타임 사이는 SPDY입니다. 그래서 SPDY만 직접 구현하고, 127.0.0.1의 임의 포트와 1회용 토큰을 씁니다(#94 결정 2). Phase 3 첫 작업으로 기술 검증(spike)을 합니다.
 - **검증**: cri-tools의 critest와 crictl로 확인합니다.
 
 ### 5.7 네트워크
 
 - **노드 네트워크 (Phase 1)**: DHCPv4, 정적 IP, DNS(resolv.conf 생성), SNTP 시간 동기화를 직접 구현합니다. 시간이 틀리면 TLS 인증서 검증이 실패하므로 시간 동기화는 Phase 1 필수입니다. IPv6는 2차입니다.
-- **Pod 네트워크 1단계 (호환)**: CNI 스펙 1.x 실행기를 구현해 표준 플러그인(bridge, host-local, loopback, portmap)과 Cilium·Calico를 그대로 씁니다. hostNetwork Pod와 hostPort를 지원합니다.
+- **Pod 네트워크 1단계 (호환)**: CNI 스펙 1.x 실행기를 구현해 표준 플러그인(bridge, host-local, portmap)과 Cilium·Calico를 그대로 씁니다. 루프백은 플러그인 대신 nokd가 샌드박스를 만들 때 직접 올립니다. 세 플러그인은 버전을 고정해 rootfs(`/usr/libexec/cni`)에 넣고, DaemonSet이 설치하는 CNI를 위해 `/opt/cni/bin`과 `/etc/cni/net.d`는 쓰기 가능하게 둡니다(#94 결정 4). hostNetwork Pod와 hostPort를 지원합니다.
 - **Pod 네트워크 2단계 (성능)**: netlink를 직접 호출해 veth 또는 netkit 장치, 주소, 경로를 CNI 프로세스 실행 없이 설정합니다. eBPF(aya) 데이터패스와 kube-proxy 대체는 Cilium 연동과 비교해 정합니다.
 
 ### 5.8 노드 에이전트
 
-- **호환 모드 (Phase 3~5)**: 업스트림 kubelet 정적 바이너리를 rootfs에 넣고 nok-init가 감독합니다. nokd가 KubeletConfiguration을 만들고(`cgroupDriver: cgroupfs`, `containerRuntimeEndpoint: unix:///run/nok/cri.sock`), 클러스터 합류는 부트스트랩 토큰 기반 TLS 부트스트랩을 씁니다.
+- **호환 모드 (Phase 3~5)**: 업스트림 kubelet 정적 바이너리를 rootfs에 넣고 nok-init가 감독합니다. 공식 바이너리는 glibc에 동적 링크되어 있어, 같은 버전의 소스에서 `CGO_ENABLED=0`으로 직접 빌드합니다(#94 결정 5). nokd가 KubeletConfiguration을 만들고(`containerRuntimeEndpoint: unix:///run/nok/cri.sock`, cgroup 드라이버는 CRI `RuntimeConfig`로 알림), 클러스터 합류는 부트스트랩 토큰 기반 TLS 부트스트랩을 씁니다.
 - **네이티브 모드 (Phase 6~)**: kube-rs 기반 nok-agent가 nokd 안에서 동작하며, CRI gRPC 없이 런타임을 함수로 직접 부릅니다.
 - **전환 전략**: 모드는 노드 단위로 고릅니다. 네이티브 모드 노드에는 taint(예: `nokos/native-agent`)를 걸고, 검증된 워크로드만 toleration으로 올립니다. 적합성 테스트 통과 범위가 넓어지면 taint를 뗍니다.
 
@@ -460,6 +461,8 @@ Phase 4와 Phase 5는 일부 겹쳐 진행하고, Phase 6 후반부터 Phase 7�
 - **작업**: 스트리밍 프로토콜 기술 검증, CRI P0·P1 RPC, pause 없는 샌드박스, CNI 실행기, kubelet 감독·설정 생성·TLS 부트스트랩, 통계 RPC, 적합성 테스트 환경
 - **산출물**: 표준 클러스터에 합류하는 워커 노드 이미지
 - **완료 기준 (G2)**: 노드 Ready, critest 95% 이상 통과(나머지는 사유 기록), kubectl logs·exec·port-forward 동작, Deployment·Service·DaemonSet·Job 샘플 정상, 적합성 테스트 통과율 측정
+- **시험 클러스터**: Ubuntu kubeadm 컨트롤 플레인(3GB) + NokOS 워커 1대(2GB), 쿠버네티스 1.37.4, CNI는 flannel(Talos 기본값과 같음), kube-proxy는 nftables 모드입니다. critest는 클러스터 없이 시험 VM 한 대에서, 적합성 테스트는 hydrophone으로 수동 실행합니다(#94 결정 6·7).
+- **Talos 기준값**: 부팅, 합류 시간, 유휴 메모리, Pod 100개 메모리를 Phase 3 끝의 선택 작업(3.17)으로 미리 10회씩 잽니다. 30회 측정과 결론은 Phase 5에서 합니다(#94 결정 11).
 
 ### Phase 4 · 불변 OS, 업데이트, 보안 (v0.4)
 
@@ -546,9 +549,38 @@ Phase 2는 약 51인일입니다. 이슈 #52에서 승인했습니다. ✅는 �
 | 2.12 | ✅ CRI 로그 형식(`/var/log/pods`), 크기 회전 (#83) | nok-runtime | 2 | 2.11 |
 | 2.13 | ✅ 관리 API와 `nokctl run/ps/stop/rm/logs/pull` (디버그용, admin 권한) (#84) | nok-api, nokd, nokctl | 3 | 2.5, 2.8 |
 | 2.14 | VM 통합 시험: ✅ nginx·redis·postgres, 제한, nokd 강제 종료 (#89), ✅ 퍼징 24시간 무충돌 (#90) | kvm.yml 사례 | 4 | 2.7, 2.9~2.13 |
-| 2.15 | 가이드·개발 문서 | docs/ | 1 | 전체 |
+| 2.15 | ✅ 가이드·개발 문서 (#91) | docs/ | 1 | 전체 |
 
 임계 경로는 2.1 → 2.8 → 2.11 → 2.12 → 2.14입니다. 이미지 갈래(2.4 → 2.5·2.6 → 2.7), 2.3, 2.2는 함께 진행할 수 있습니다.
+
+### Phase 3 · CRI 서버와 kubelet 연동
+
+Phase 3는 약 66.5인일입니다(3.17을 빼면 63.5). 이슈 #94에서 승인했습니다.
+
+| ID | 작업 | 산출물 | 공수(인일) | 선행 |
+|---|---|---|---|---|
+| 3.1 | CRI proto 가져오기, `nok-cri` 뼈대: `/run/nok/cri.sock` gRPC 서버, `Version`·`Status`·`RuntimeConfig` | nok-cri, xtask proto | 2 | - |
+| 3.2 | 스트리밍 기술 검증: SPDY/3.1 일부, remotecommand, portforward | 검증 보고서, ADR-018 | 4 | - |
+| 3.3 | kubelet 정적 빌드 검증: 소스에서 `CGO_ENABLED=0` 빌드, 크기, VM 실행, kubelet이 실행하는 외부 명령 | 검증 보고서, ADR-019 | 2 | - |
+| 3.4 | 노드 호스트 환경: 쓰기 가능한 호스트 경로, `/var/lib/kubelet` 전파, `mount` 도우미, machine-id·os-release, 커널 옵션 | nok-init, nokd, rootfs, kernel/ | 3 | 3.3 |
+| 3.5 | pause 없는 샌드박스: namespace 고정, 호스트 이름, sysctl, Pod cgroup, host 모드, 샌드박스 RPC, 재시작 복구 | nok-runtime, nok-cri | 5 | 3.1 |
+| 3.6 | CNI 실행기(스펙 1.1)와 bridge·host-local·portmap | nok-net, rootfs | 5 | 3.4 |
+| 3.7 | 이미지 RPC: `PullImage`, `ImageStatus`, `ListImages`, `RemoveImage`, `ImageFsInfo` | nok-cri, nok-image | 3 | 3.1 |
+| 3.8 | 컨테이너 RPC와 CRI 설정 → 런타임 설정 변환, 샌드박스 합류, 로그 경로 | nok-cri, nok-runtime | 6 | 3.5 |
+| 3.9 | kubelet 통합: rootfs, 머신 설정의 합류 항목, KubeletConfiguration, nok-init 감독, TLS 부트스트랩 | nok-config, nokd, nok-init, xtask | 5 | 3.1, 3.3, 3.4 |
+| 3.10 | 시험 클러스터에 NokOS 워커, flannel, 노드 Ready | xtask cluster, kvm.yml | 4 | 3.6~3.9 |
+| 3.11 | 스트리밍 구현: `ExecSync`, `Exec`, `Attach`, `PortForward` | nok-cri, nok-runtime | 7 | 3.2, 3.8 |
+| 3.12 | 통계·자원·로그 RPC | nok-cri | 3 | 3.8 |
+| 3.13 | 퍼징·단위 시험: CRI 요청 변환, CNI 설정·결과 | fuzz/, 시험 | 2 | 3.6, 3.8 |
+| 3.14 | critest 환경과 통과율 95% 이상 | xtask, kvm.yml, 보고서 | 5 | 3.11, 3.12 |
+| 3.15 | 클러스터 시험: `kubectl logs·exec·port-forward`, 샘플 워크로드, nokd·kubelet 강제 종료 | tests/cluster, xtask | 3 | 3.10, 3.11 |
+| 3.16 | 적합성 테스트 통과율 측정(hydrophone) | 워크플로, 보고서 | 3 | 3.15 |
+| 3.17 | (선택) Talos 기준값 측정 | bench/, 보고서 | 3 | 3.10 |
+| 3.18 | 가이드·개발 문서, Phase 3 점검표 | docs/ | 1.5 | 전체 |
+
+임계 경로는 3.1 → 3.5 → 3.8 → 3.11 → 3.15 → 3.16 → 3.18입니다. CRI 본체(3.1 → 3.5 → 3.7 → 3.8 → 3.12 → 3.13 → 3.14)와 검증·노드·통합(3.2 → 3.3 → 3.4 → 3.6 → 3.9 → 3.10 → 3.11)을 함께 진행할 수 있습니다.
+
+일정이 모자라면 3.17(Talos 측정), shareProcessNamespace, tty attach와 창 크기, `UpdateRuntimeConfig`·`ReopenContainerLog`의 완성도 순으로 줄입니다. #42(k3s 서버 합류)는 G2 뒤 선택 작업이고, #34(SNTP)와 #47(OVMF)은 Phase 4에서 다룹니다.
 
 ## 11. 일정과 인력 계획
 
