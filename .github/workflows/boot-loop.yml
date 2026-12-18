@@ -17,6 +17,10 @@ on:
         description: "Keep firmware variables from round to round (OVMF stalls in rounds 64-65)"
         type: boolean
         default: false
+      timeout_secs:
+        description: "Seconds one round may take (twice for the round that grows the disk)"
+        type: number
+        default: 60
 
 permissions:
   contents: read
@@ -73,7 +77,10 @@ jobs:
         env:
           COUNT: ${{ inputs.count }}
           KEEP_VARS: ${{ inputs.keep_vars && '--keep-vars' || '' }}
-        run: cargo xtask test boot-loop --count "$COUNT" --grown-rounds 5 $KEEP_VARS
+          TIMEOUT_SECS: ${{ inputs.timeout_secs }}
+        run: >-
+          cargo xtask test boot-loop --count "$COUNT" --grown-rounds 5
+          --timeout-secs "$TIMEOUT_SECS" $KEEP_VARS
       - name: Upload boot loop results
         if: always()
         uses: actions/upload-artifact@v4
