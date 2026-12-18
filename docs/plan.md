@@ -560,8 +560,8 @@ Phase 3는 약 66.5인일입니다(3.17을 빼면 63.5). 이슈 #94에서 승인
 | ID | 작업 | 산출물 | 공수(인일) | 선행 |
 |---|---|---|---|---|
 | 3.1 | CRI proto 가져오기, `nok-cri` 뼈대: `/run/nok/cri.sock` gRPC 서버, `Version`·`Status`·`RuntimeConfig` | nok-cri, xtask proto | 2 | - |
-| 3.2 | 스트리밍 기술 검증: SPDY/3.1 일부, remotecommand, portforward | 검증 보고서, ADR-017 | 4 | - |
-| 3.3 | kubelet 정적 빌드 검증: 소스에서 `CGO_ENABLED=0` 빌드, 크기, VM 실행, kubelet이 실행하는 외부 명령 | 검증 보고서, ADR-018 | 2 | - |
+| 3.2 | 스트리밍 기술 검증: SPDY/3.1 일부, remotecommand, portforward | 검증 보고서, ADR-018 | 4 | - |
+| 3.3 | kubelet 정적 빌드 검증: 소스에서 `CGO_ENABLED=0` 빌드, 크기, VM 실행, kubelet이 실행하는 외부 명령 | 검증 보고서, ADR-019 | 2 | - |
 | 3.4 | 노드 호스트 환경: 쓰기 가능한 호스트 경로, `/var/lib/kubelet` 전파, `mount` 도우미, machine-id·os-release, 커널 옵션 | nok-init, nokd, rootfs, kernel/ | 3 | 3.3 |
 | 3.5 | pause 없는 샌드박스: namespace 고정, 호스트 이름, sysctl, Pod cgroup, host 모드, 샌드박스 RPC, 재시작 복구 | nok-runtime, nok-cri | 5 | 3.1 |
 | 3.6 | CNI 실행기(스펙 1.1)와 bridge·host-local·portmap | nok-net, rootfs | 5 | 3.4 |
