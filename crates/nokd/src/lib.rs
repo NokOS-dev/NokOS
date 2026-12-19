@@ -5,6 +5,7 @@ pub mod auth;
 pub mod boot;
 pub mod containers;
 pub mod kmsg;
+pub mod kubelet;
 pub mod machine;
 pub mod machine_id;
 pub mod network;
