@@ -5,3 +5,6 @@
 //! the plugins is Linux only.
 
 pub mod config;
+
+#[cfg(test)]
+mod config_tests;
