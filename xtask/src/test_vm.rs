@@ -61,7 +61,8 @@ const SUPERVISED: &[&str] = &[
 ];
 
 /// Messages when the real nokd is asked to stop by a reboot. The CRI server
-/// says it stopped only if it served its socket.
+/// says it stopped only if it served its socket. nokd adds one mount to the
+/// early ones: the private bind of /run/nok/sandboxes (WBS 3.5).
 const NOKD_STOPS: &[&str] = &[
     "shutdown: Reboot requested",
     "shutdown: stopping nokd",
@@ -70,7 +71,7 @@ const NOKD_STOPS: &[&str] = &[
     "nokd stopped",
     "shutdown: nokd exited with code 0",
     "shutdown: all processes ended",
-    "shutdown: unmounted 9, 0 failed",
+    "shutdown: unmounted 10, 0 failed",
     "shutdown: reboot now",
 ];
 
