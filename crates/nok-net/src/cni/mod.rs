@@ -9,7 +9,12 @@ pub mod config;
 #[cfg(target_os = "linux")]
 pub mod exec;
 pub mod invoke;
+#[cfg(target_os = "linux")]
+pub mod network;
 pub mod result;
+
+#[cfg(target_os = "linux")]
+pub use network::{Cni, CniError};
 
 #[cfg(test)]
 mod config_tests;
