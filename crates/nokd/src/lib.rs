@@ -6,6 +6,7 @@ pub mod boot;
 pub mod containers;
 pub mod kmsg;
 pub mod machine;
+pub mod machine_id;
 pub mod network;
 pub mod pki;
 pub mod power;
