@@ -59,8 +59,19 @@ fn run(dir: &Path, dir_fd: &OwnedFd, cgroup: &Path) -> Result<i32, String> {
     // Children inherit the cgroup, so the container starts in it.
     fs::write(cgroup.join("cgroup.procs"), "0")
         .map_err(|e| format!("join cgroup {}: {e}", cgroup.display()))?;
-    let mut flags = UnshareFlags::empty();
+    // Joined first, from the host's mount namespace where the paths are.
     for ns in &config.linux.namespaces {
+        if let Some(path) = &ns.path {
+            join(ns.typ, path)?;
+        }
+    }
+    let mut flags = UnshareFlags::empty();
+    for ns in config
+        .linux
+        .namespaces
+        .iter()
+        .filter(|ns| ns.path.is_none())
+    {
         flags |= match ns.typ {
             NamespaceType::Pid => UnshareFlags::NEWPID,
             NamespaceType::Network => UnshareFlags::NEWNET,
@@ -109,6 +120,21 @@ fn run(dir: &Path, dir_fd: &OwnedFd, cgroup: &Path) -> Result<i32, String> {
             }
         }
     }
+}
+
+/// Joins the namespace pinned at `path` (a Pod sandbox's). `setns` checks
+/// that the file is a namespace of this type.
+fn join(typ: NamespaceType, path: &str) -> Result<(), String> {
+    use nix::sched::CloneFlags;
+    let flag = match typ {
+        NamespaceType::Network => CloneFlags::CLONE_NEWNET,
+        NamespaceType::Ipc => CloneFlags::CLONE_NEWIPC,
+        NamespaceType::Uts => CloneFlags::CLONE_NEWUTS,
+        other => return Err(format!("namespace {other:?} cannot be joined")),
+    };
+    let fd = rustix::fs::open(path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
+        .map_err(|e| format!("open namespace {path}: {e}"))?;
+    nix::sched::setns(&fd, flag).map_err(|e| format!("join namespace {path}: {e}"))
 }
 
 fn read_in(dir: &OwnedFd, name: &str) -> io::Result<String> {

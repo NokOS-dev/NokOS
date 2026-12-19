@@ -266,9 +266,9 @@ mod tests {
             hostname: None,
             mounts: Vec::new(),
             linux: Linux {
-                namespaces: vec![crate::config::Namespace {
-                    typ: crate::config::NamespaceType::Mount,
-                }],
+                namespaces: vec![crate::config::Namespace::new(
+                    crate::config::NamespaceType::Mount,
+                )],
                 seccomp: Some(runtime_default(&caps, Arch::X86_64)),
                 ..Linux::default()
             },
