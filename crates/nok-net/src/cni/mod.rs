@@ -4,6 +4,7 @@
 //! stdin and print a result. Parsing is pure and works on any platform; running
 //! the plugins is Linux only.
 
+pub mod cache;
 pub mod config;
 #[cfg(target_os = "linux")]
 pub mod exec;
