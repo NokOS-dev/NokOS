@@ -16,6 +16,9 @@
 
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod args;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod boot;
 #[cfg(target_os = "linux")]
 mod channel;
@@ -48,13 +51,25 @@ mod system;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod vault;
 
-/// Started in this order.
+/// Started in this order and stopped in the reverse order. kubelet starts
+/// once nokd has written its arguments, which it does only when the machine
+/// joins a cluster (ADR-021); it finds the CRI socket on its own.
 #[cfg(target_os = "linux")]
-const SERVICES: &[supervisor::Spec] = &[supervisor::Spec {
-    name: "nokd",
-    path: "/usr/bin/nokd",
-    vault: true,
-}];
+const SERVICES: &[supervisor::Spec] = &[
+    supervisor::Spec {
+        name: "nokd",
+        path: "/usr/bin/nokd",
+        vault: true,
+        args: None,
+    },
+    supervisor::Spec {
+        name: "kubelet",
+        path: "/usr/bin/kubelet",
+        vault: false,
+        // nokd's `kubelet::ARGS`.
+        args: Some("/run/nok/kubelet/args"),
+    },
+];
 
 /// Descriptors nok-init may hold: the vault's ([`vault::MAX_TOTAL_FDS`])
 /// with room to spare. Services inherit the limit.
@@ -218,24 +233,35 @@ fn close_channel(
 }
 
 /// Starts a service; one that uses the vault gets a new socket pair.
+/// `None` while its file of arguments is not there yet.
 #[cfg(target_os = "linux")]
 fn start(
     spec: &supervisor::Spec,
     channel: &mut Option<channel::Channel>,
     waiter: &mut events::Waiter,
-) -> std::io::Result<u32> {
+) -> std::io::Result<Option<u32>> {
+    use std::io::{Error, ErrorKind};
     use std::os::fd::AsFd;
+    let args = match spec.args {
+        None => Vec::new(),
+        Some(path) => match std::fs::read(path) {
+            Ok(data) => args::parse(&data)
+                .map_err(|e| Error::new(ErrorKind::InvalidData, format!("{path}: {e}")))?,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::new(e.kind(), format!("{path}: {e}"))),
+        },
+    };
     if !spec.vault {
-        return process::spawn(spec, None);
+        return process::spawn(spec, &args, None).map(Some);
     }
     let (mut ours, theirs) = channel::Channel::pair()?;
-    let pid = process::spawn(spec, Some(theirs.as_fd()))?;
+    let pid = process::spawn(spec, &args, Some(theirs.as_fd()))?;
     // Only the service holds its end from here on.
     drop(theirs);
     ours.set_owner(pid);
     *channel = Some(ours);
     waiter.unwatch();
-    Ok(pid)
+    Ok(Some(pid))
 }
 
 #[cfg(target_os = "linux")]

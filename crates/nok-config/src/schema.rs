@@ -11,6 +11,7 @@ use nok_net::{Mode, NodeNetwork};
 use serde::Deserialize;
 use serde_saphyr::{Budget, Options};
 
+use crate::cluster::{self, Cluster, RawCluster};
 use crate::registries::{self, RawRegistries, Registries};
 
 /// Configuration files are a few hundred bytes.
@@ -57,6 +58,8 @@ pub struct MachineConfig {
     pub network: Option<NodeNetwork>,
     pub time_servers: Option<Vec<Server>>,
     pub registries: Option<Registries>,
+    /// Joining a cluster (ADR-021); without it kubelet does not run.
+    pub cluster: Option<Cluster>,
 }
 
 /// A host name of one or more labels: lower case letters, digits and hyphens.
@@ -103,6 +106,7 @@ struct RawConfig {
     network: Option<RawNetwork>,
     time: Option<RawTime>,
     registries: Option<RawRegistries>,
+    cluster: Option<RawCluster>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,11 +204,17 @@ fn check(raw: RawConfig) -> Result<MachineConfig, ConfigError> {
     let network = raw.network.map(check_network).transpose()?;
     let time_servers = raw.time.map(check_time).transpose()?;
     let registries = raw.registries.map(registries::check).transpose()?;
+    let cluster = raw.cluster.map(cluster::check).transpose()?;
+    // The node name: the kernel's default `(none)` cannot be one.
+    if cluster.is_some() && hostname.is_none() {
+        return Err(value("hostname", "required to join a cluster"));
+    }
     Ok(MachineConfig {
         hostname,
         network,
         time_servers,
         registries,
+        cluster,
     })
 }
 
@@ -314,6 +324,7 @@ time:
                 network: None,
                 time_servers: None,
                 registries: None,
+                cluster: None,
             }
         );
         let config = parse_str("version: 1\nnetwork: {ipv4: dhcp}\n").unwrap();

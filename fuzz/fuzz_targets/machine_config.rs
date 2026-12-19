@@ -17,4 +17,13 @@ fuzz_target!(|data: &[u8]| {
     if let Some(servers) = &config.time_servers {
         assert!(servers.len() <= 3);
     }
+    // kubelet gets these as files and arguments, one per line (ADR-021).
+    if let Some(cluster) = &config.cluster {
+        assert!(config.hostname.is_some());
+        assert!(cluster.server.starts_with("https://"));
+        assert!(!cluster.bootstrap_token.expose().contains(['\n', '"', '\\']));
+        for (key, value) in &cluster.labels {
+            assert!(!key.contains([',', '=', '\n']) && !value.contains([',', '=', '\n']));
+        }
+    }
 });

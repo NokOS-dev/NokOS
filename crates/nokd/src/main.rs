@@ -115,6 +115,8 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     // The configuration drive is read once, before the management API opens,
     // so that its certificates are used from the start.
     let (config, pki_paths) = prepare(given).await;
+    #[cfg(target_os = "linux")]
+    kubelet_files(config.as_ref());
     let registries = config.as_ref().and_then(|c| c.registries.clone());
     let (containers, cri_parts) = node.open(registries).await;
 
@@ -164,6 +166,23 @@ fn machine_id() {
         Ok(Origin::Created) => tracing::info!("machine id created"),
         Ok(Origin::Kept) => tracing::info!("machine id kept"),
         Err(e) => tracing::error!("no machine id: {e}"),
+    }
+}
+
+/// kubelet's files, which let nok-init start it (ADR-021). Small files: no
+/// need to leave the async thread.
+#[cfg(target_os = "linux")]
+fn kubelet_files(config: Option<&MachineConfig>) {
+    let Some(config) = config else {
+        return;
+    };
+    let (Some(cluster), Some(hostname)) = (&config.cluster, &config.hostname) else {
+        tracing::info!("no cluster in the machine configuration: kubelet does not run");
+        return;
+    };
+    match nokd::kubelet::Files::new(cluster, hostname).write(std::path::Path::new("/")) {
+        Ok(()) => tracing::info!(server = cluster.server, "kubelet settings written"),
+        Err(e) => tracing::error!("kubelet settings not written: {e}"),
     }
 }
 

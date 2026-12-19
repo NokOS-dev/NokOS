@@ -736,6 +736,42 @@ const CASES: &[Case] = &[
             "management API closed",
         ],
     },
+    // kubelet from the root filesystem, started by nok-init with what nokd
+    // wrote from `cluster:`, on the CRI socket (WBS 3.9). Joining is 3.10.
+    Case {
+        name: "disk-kubelet",
+        var: DISK_GROWN_KEPT,
+        service: &[
+            NODE_HOST,
+            "nokd started",
+            "kubelet settings written",
+            "kubelet started as pid",
+            // RuntimeConfig.
+            "Using cgroup driver setting received from the CRI runtime",
+            "cgroupDriver=\"cgroupfs\"",
+            // Version.
+            "Container runtime initialized",
+            "containerRuntime=\"nok\"",
+            // Status, which kubelet 1.37 no longer logs by default (nokd
+            // says so). With no API server (3.10) kubelet keeps running and
+            // trying to register the node; those errors are expected.
+            "CRI: first runtime status request",
+            "Attempting to register node",
+        ],
+        messages: &[],
+        end: None,
+        outside: None,
+        state: None,
+        image: Some(DiskImage::Again),
+        rdinit: None,
+        absent: &[
+            TOKEN_SECRET,
+            "kubelet settings not written",
+            "kubelet exited",
+            "kubelet was killed",
+            "kubelet could not start",
+        ],
+    },
 ];
 
 /// `/var` on the disk image after `disk-grow`.
@@ -816,7 +852,23 @@ const DRIVES: &[Drive] = &[
         config: TEST_TIME,
         pki: false,
     },
+    // Nothing listens on the API server's port: kubelet runs without a
+    // client certificate, which it waits for while it talks to the runtime.
+    Drive {
+        name: "disk-kubelet",
+        config: "version: 1\n\
+         hostname: nokos-kubelet\n\
+         time:\n  servers: [\"10.0.2.2:@NTP@\"]\n\
+         cluster:\n  server: https://10.0.2.2:9\n  ca: |\n@CA@\
+         \x20 bootstrap_token: abcdef.0123456789abcdef\n\
+         \x20 dns: [10.96.0.10]\n\
+         \x20 labels: {nokos.dev/test: kubelet}\n",
+        pki: false,
+    },
 ];
+
+/// The secret part of the bootstrap token of `disk-kubelet`.
+const TOKEN_SECRET: &str = "0123456789abcdef";
 
 /// Never allowed on the console.
 pub(crate) const FORBIDDEN: &[&str] = &[
@@ -1055,11 +1107,17 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     let config = DRIVES
         .iter()
         .find(|drive| drive.name == case.name)
-        .map(|drive| {
+        .map(|drive| -> Result<PathBuf> {
+            // The test CA stands in for a cluster's, indented for `ca: |`.
+            let ca: String = fs::read_to_string(files.pki.join("ca.crt"))?
+                .lines()
+                .map(|line| format!("    {line}\n"))
+                .collect();
             let config = drive
                 .config
                 .replace("@NTP@", &files.ntp_port.to_string())
-                .replace("@REG@", &files.registry_port.to_string());
+                .replace("@REG@", &files.registry_port.to_string())
+                .replace("@CA@", &ca);
             config_drive(
                 files.work,
                 case.name,
@@ -1096,7 +1154,12 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         append: &append,
         // The public images and their unpacked layers live in `/var`, in
         // memory (#87: 2 GB, within the 2–3 GB per test VM).
-        memory_mb: if case.name == "apps" { 2048 } else { 512 },
+        // kubelet next to nokd takes about 1 GB.
+        memory_mb: match case.name {
+            "apps" => 2048,
+            "disk-kubelet" => 1024,
+            _ => 512,
+        },
         serial_log: Some(log.clone()),
         forward: guest.as_deref().map(|guest| Forward {
             host_port: outside.port,
@@ -1548,6 +1611,7 @@ mod tests {
                 DiskImage::First,
                 DiskImage::Again,
                 DiskImage::Grown,
+                DiskImage::Again,
                 DiskImage::Again,
                 DiskImage::Again
             ]

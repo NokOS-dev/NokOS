@@ -255,6 +255,8 @@ fn machine_config() -> Vec<Vec<u8>> {
         "version: 1\nhostname: node-1.example\nnetwork:\n  interface: eth0\n  ipv4:\n    address: 10.0.2.88/24\n    gateway: 10.0.2.2\n    dns: [10.0.2.3]\ntime:\n  servers: [10.0.2.2:12345, time.example.com]\n",
         "version: 1\nnetwork:\n  ipv4: { address: 10.0.0.5/24, gateway: 10.0.0.1, dns: [10.0.0.2] }\n",
         "a: &x [1, 2]\nb: *x\nversion: 1\n",
+        // Joining a cluster (ADR-021).
+        "version: 1\nhostname: worker-1\ncluster:\n  server: https://10.0.2.2:6443\n  ca: |\n    -----BEGIN CERTIFICATE-----\n    MIIBszCCAVmgAwIBAgIUQ0E=\n    -----END CERTIFICATE-----\n  bootstrap_token: abcdef.0123456789abcdef\n  dns: [10.96.0.10]\n  labels: {nokos.dev/pool: a}\n  taints:\n    - {key: dedicated, value: gpu, effect: NoSchedule}\n",
     ]
     .map(|s| s.as_bytes().to_vec())
     .to_vec()

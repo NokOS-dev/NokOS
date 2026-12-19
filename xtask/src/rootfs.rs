@@ -14,7 +14,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::vm::Arch;
-use crate::{cni, e2fsprogs, kernel, util};
+use crate::{cni, e2fsprogs, kernel, kubelet, util};
 
 /// OS binaries in `/usr/bin`; nokctl runs on the operator's machine.
 /// nok-mount comes with the nok-state package.
@@ -127,6 +127,9 @@ pub fn make(arch: Arch, out: &Path) -> Result<()> {
     let _ = fs::remove_file(&image);
     util::run(mkfs(&image, &staging))?;
     fs::write(out.join(MANIFEST), manifest)?;
+    // For the image size targets: the CI log keeps it.
+    let size = fs::metadata(&image)?.len();
+    println!("{IMAGE}: {size} bytes ({:.1} MiB)", size as f64 / 1048576.0);
     Ok(())
 }
 
@@ -215,6 +218,14 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
         "usr/share/licenses/cni-plugins/LICENSE".to_owned(),
         file(cni.join(cni::LICENSE), 0o644),
     ));
+    // kubelet built without cgo, supervised by nok-init (ADR-019, WBS 3.9).
+    let kubelet = kubelet::dir().join(arch.name());
+    for dir in ["usr/share/licenses/kubernetes", "usr/share/licenses/go"] {
+        entries.push((dir.to_owned(), Entry::Dir));
+    }
+    for (name, path, mode) in kubelet::FILES {
+        entries.push(((*path).to_owned(), file(kubelet.join(name), *mode)));
+    }
     entries.push((
         "etc/os-release".to_owned(),
         Entry::File {
@@ -222,6 +233,18 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
             mode: 0o644,
         },
     ));
+    // kubelet looks up its own user for user namespace mappings, with Go's
+    // reader of these files (no cgo); without them it does not start.
+    // No `kubelet` user: it then uses its default mappings.
+    for (path, text) in [("etc/passwd", PASSWD), ("etc/group", GROUP)] {
+        entries.push((
+            path.to_owned(),
+            Entry::File {
+                from: Source::Text(text.to_owned()),
+                mode: 0o644,
+            },
+        ));
+    }
     // nokd writes the DNS servers there (WBS 1.6); musl reads it at every lookup.
     entries.push((
         "etc/resolv.conf".to_owned(),
@@ -272,6 +295,13 @@ fn os_release() -> String {
     format!("NAME=\"NokOS\"\nID=nokos\nVERSION_ID={version}\nPRETTY_NAME=\"NokOS {version}\"\n")
 }
 
+/// Only root and nobody: there is no login on the node (ADR-011).
+const PASSWD: &str = "\
+root:x:0:0:root:/root:/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin
+";
+const GROUP: &str = "root:x:0:\nnobody:x:65534:\n";
+
 const SOURCES_NOTE: &str = "\
 The Linux kernel (on the EFI system partition) and e2fsprogs (mke2fs, e2fsck,
 resize2fs in /usr/sbin) are licensed under the GNU General Public License,
@@ -314,6 +344,25 @@ mod tests {
     }
 
     #[test]
+    fn kubelet_and_its_notices_are_there() {
+        let entries = entries(Arch::X86_64, Path::new("linux")).unwrap();
+        let find = |path: &str| entries.iter().find(|(p, _)| p == path).map(|(_, e)| e);
+        assert!(matches!(
+            find("usr/bin/kubelet"),
+            Some(Entry::File { mode: 0o755, .. })
+        ));
+        for notice in [
+            "usr/share/licenses/kubernetes/LICENSE",
+            "usr/share/licenses/go/LICENSE",
+        ] {
+            assert!(
+                matches!(find(notice), Some(Entry::File { mode: 0o644, .. })),
+                "{notice}"
+            );
+        }
+    }
+
+    #[test]
     fn node_host_files_are_there() {
         let entries = entries(Arch::X86_64, Path::new("linux")).unwrap();
         let find = |path: &str| entries.iter().find(|(p, _)| p == path).map(|(_, e)| e);
@@ -330,6 +379,10 @@ mod tests {
             find("etc/machine-id"),
             Some(Entry::Link("../run/nok/machine-id"))
         ));
+        for path in ["etc/passwd", "etc/group"] {
+            assert!(matches!(find(path), Some(Entry::File { .. })), "{path}");
+        }
+        assert!(!PASSWD.contains("kubelet") && PASSWD.starts_with("root:x:0:0:"));
     }
 
     #[test]

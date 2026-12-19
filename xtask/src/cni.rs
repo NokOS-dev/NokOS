@@ -99,7 +99,7 @@ pub fn files(arch: &str) -> Result<Vec<(&'static str, Vec<u8>)>> {
 
 /// Whether a 64-bit little-endian ELF file has no program interpreter
 /// (`PT_INTERP`), that is, needs no dynamic loader.
-fn is_static_elf(bytes: &[u8]) -> Result<bool> {
+pub(crate) fn is_static_elf(bytes: &[u8]) -> Result<bool> {
     const PT_INTERP: u32 = 3;
     let field = |at: usize, len: usize| -> Result<u64> {
         let b = bytes.get(at..at + len).context("ELF file too short")?;

@@ -21,9 +21,12 @@ use crate::supervisor::{Exit, Spec};
 /// `vault` is the service's end of the vault socket: it is made inheritable
 /// and its number is put in [`ENV_FD`] (ADR-016). The caller closes its copy
 /// right after; nok-init has one thread, so no other child can get it.
-pub fn spawn(spec: &Spec, vault: Option<BorrowedFd<'_>>) -> io::Result<u32> {
+pub fn spawn(spec: &Spec, args: &[String], vault: Option<BorrowedFd<'_>>) -> io::Result<u32> {
     let mut command = Command::new(spec.path);
-    command.env_clear().env("PATH", "/usr/bin:/usr/sbin");
+    command
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/usr/sbin");
     // After env_clear, which would drop it.
     if let Some(fd) = vault {
         rustix::io::fcntl_setfd(fd, FdFlags::empty())?;

@@ -107,6 +107,11 @@ jobs:
       - name: Pinned CNI plugins (root filesystem, cni boot)
         timeout-minutes: 10
         run: cargo xtask cni
+      # On the runner too: the cache keeps the build, which is redone only
+      # when the version changes (WBS 3.9, ADR-019).
+      - name: kubelet from source without cgo (root filesystem)
+        timeout-minutes: 20
+        run: cargo xtask kubelet
       - name: Root filesystem, disk image (built twice, must match) and OVMF (WBS 1.9)
         run: |
           cargo xtask builder run cargo xtask rootfs
