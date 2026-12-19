@@ -23,5 +23,9 @@ rustix = { workspace = true, features = ["time"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-stream.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# sched: a network namespace for the cni-check example (WBS 3.6).
+nix = { workspace = true, features = ["sched"] }
+
 [lints]
 workspace = true
