@@ -14,6 +14,7 @@ clap.workspace = true
 nok-api.workspace = true
 nok-common.workspace = true
 nok-config.workspace = true
+nok-cri.workspace = true
 # Debug containers (WBS 2.13): pull, unpack and overlay snapshots.
 nok-image.workspace = true
 nok-net.workspace = true
