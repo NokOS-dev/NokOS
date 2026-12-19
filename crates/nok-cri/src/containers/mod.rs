@@ -6,6 +6,8 @@ pub mod convert;
 pub mod error;
 pub mod mounts;
 pub mod record;
+mod store;
 pub mod user;
 
 pub use backend::{Backend, BackendError, NoContainers, State};
+pub use store::Containers;

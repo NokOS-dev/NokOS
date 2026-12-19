@@ -1,0 +1,359 @@
+use std::collections::HashMap;
+
+use nok_image::config::RunConfig;
+use nok_runtime::config::Config;
+use nok_runtime::sandbox::SandboxSpec;
+
+use super::*;
+use crate::containers::convert::Prepared;
+use crate::v1::{
+    ContainerMetadata, ContainerStateValue, DnsConfig, ImageSpec, Mount, PodSandboxMetadata,
+};
+
+/// Sandboxes as directories only.
+#[derive(Debug)]
+struct Sandboxes(PathBuf);
+
+impl crate::sandbox::Backend for Sandboxes {
+    fn create(&self, id: &str, _spec: &SandboxSpec) -> Result<(), String> {
+        fs::create_dir_all(self.0.join(id)).map_err(|e| e.to_string())
+    }
+
+    fn remove(&self, id: &str) -> Result<(), String> {
+        let _ = fs::remove_dir_all(self.0.join(id));
+        Ok(())
+    }
+}
+
+/// A runtime in memory: containers end on the first signal unless told
+/// to ignore SIGTERM.
+#[derive(Debug, Default)]
+struct Fake {
+    states: Mutex<HashMap<String, State>>,
+    configs: Mutex<HashMap<String, Config>>,
+    signals: Mutex<Vec<(String, i32)>>,
+    ignore_term: bool,
+}
+
+impl Fake {
+    fn set(&self, id: &str, f: impl FnOnce(&mut State)) {
+        if let Some(state) = self.states.lock().unwrap().get_mut(id) {
+            f(state);
+        }
+    }
+}
+
+impl Backend for Fake {
+    fn prepare(&self, id: &str, image: &str) -> Result<Prepared, BackendError> {
+        if image != "nginx" {
+            return Err(BackendError::NoImage(image.to_owned()));
+        }
+        Ok(Prepared {
+            rootfs: PathBuf::from(format!("/var/lib/nok/containers/{id}/rootfs")),
+            image_id: "sha256:abc".into(),
+            image: RunConfig {
+                entrypoint: Some(vec!["/bin/app".into()]),
+                ..RunConfig::default()
+            },
+            passwd: Vec::new(),
+            group: Vec::new(),
+        })
+    }
+
+    fn create(&self, id: &str, config: &Config, _log: Option<&Path>) -> Result<(), BackendError> {
+        self.configs
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), config.clone());
+        self.states.lock().unwrap().insert(
+            id.to_owned(),
+            State {
+                status: nok_runtime::Status::Created,
+                created: 1,
+                started: None,
+                finished: None,
+                exit: None,
+                oom_killed: false,
+                pid: 42,
+            },
+        );
+        Ok(())
+    }
+
+    fn start(&self, id: &str) -> Result<(), BackendError> {
+        self.set(id, |s| {
+            s.status = nok_runtime::Status::Running;
+            s.started = Some(2);
+        });
+        Ok(())
+    }
+
+    fn signal(&self, id: &str, signal: i32) -> Result<(), BackendError> {
+        self.signals.lock().unwrap().push((id.to_owned(), signal));
+        if signal == 15 && self.ignore_term {
+            return Ok(());
+        }
+        self.set(id, |s| {
+            s.status = nok_runtime::Status::Stopped;
+            s.finished = Some(3);
+            s.exit = Some(nok_runtime::Exit::Signal(signal));
+        });
+        Ok(())
+    }
+
+    fn state(&self, id: &str) -> Option<State> {
+        self.states.lock().unwrap().get(id).copied()
+    }
+
+    fn remove(&self, id: &str) -> Result<(), BackendError> {
+        self.states.lock().unwrap().remove(id);
+        Ok(())
+    }
+}
+
+struct Setup {
+    dir: PathBuf,
+    fake: Arc<Fake>,
+    pods: Arc<Pods>,
+    containers: Containers,
+    sandbox: String,
+}
+
+impl Drop for Setup {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn setup(name: &str, fake: Fake) -> Setup {
+    let dir = std::env::temp_dir().join(format!("nok-cri-ctr-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let sandboxes = dir.join("sandboxes");
+    fs::create_dir_all(&sandboxes).unwrap();
+    let pods = Arc::new(Pods::open(&sandboxes, Arc::new(Sandboxes(sandboxes.clone()))).unwrap());
+    let sandbox_config = PodSandboxConfig {
+        metadata: Some(PodSandboxMetadata {
+            name: "web".into(),
+            uid: "u1".into(),
+            namespace: "default".into(),
+            attempt: 0,
+        }),
+        hostname: "web".into(),
+        log_directory: "/var/log/pods/default_web_u1".into(),
+        ..PodSandboxConfig::default()
+    };
+    let sandbox = pods.run(&sandbox_config, "").await.unwrap();
+    let fake = Arc::new(fake);
+    let containers = Containers::open(dir.join("containers"), fake.clone(), pods.clone()).unwrap();
+    Setup {
+        dir,
+        fake,
+        pods,
+        containers,
+        sandbox,
+    }
+}
+
+fn config(name: &str, image: &str) -> ContainerConfig {
+    ContainerConfig {
+        metadata: Some(ContainerMetadata {
+            name: name.into(),
+            attempt: 0,
+        }),
+        image: Some(ImageSpec {
+            image: image.into(),
+            ..ImageSpec::default()
+        }),
+        log_path: format!("{name}/0.log"),
+        labels: [("app".to_owned(), "web".to_owned())].into(),
+        ..ContainerConfig::default()
+    }
+}
+
+fn sandbox_config() -> PodSandboxConfig {
+    PodSandboxConfig {
+        dns_config: Some(DnsConfig {
+            servers: vec!["10.96.0.10".into()],
+            ..DnsConfig::default()
+        }),
+        ..PodSandboxConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn create_start_stop_remove() {
+    let s = setup("cycle", Fake::default()).await;
+    let mut cfg = config("app", "nginx");
+    let data = s.dir.join("volume");
+    cfg.mounts = vec![Mount {
+        container_path: "/data".into(),
+        host_path: data.to_string_lossy().into_owned(),
+        ..Mount::default()
+    }];
+    let id = s
+        .containers
+        .create(&s.sandbox, &cfg, Some(&sandbox_config()))
+        .await
+        .unwrap();
+    assert_eq!(id.len(), 64);
+    // The record and the files bound into the container.
+    let dir = s.dir.join("containers").join(&id);
+    assert!(dir.join("container.json").is_file());
+    assert_eq!(
+        fs::read_to_string(dir.join("resolv.conf")).unwrap(),
+        "nameserver 10.96.0.10\n"
+    );
+    assert_eq!(fs::read_to_string(dir.join("hostname")).unwrap(), "web\n");
+    assert!(data.is_dir(), "a missing mount source is made");
+    let runtime_config = s.fake.configs.lock().unwrap()[&id].clone();
+    assert!(
+        runtime_config
+            .mounts
+            .iter()
+            .any(|m| m.destination == "/etc/resolv.conf")
+    );
+
+    let (status, _) = s.containers.status(&id[..8]).unwrap();
+    assert_eq!(status.state, ContainerState::ContainerCreated as i32);
+    assert_eq!(status.log_path, "/var/log/pods/default_web_u1/app/0.log");
+    assert_eq!(status.image_ref, "sha256:abc");
+    s.containers.start(&id).await.unwrap();
+    assert!(s.containers.start(&id).await.is_err(), "started twice");
+    let running = ContainerFilter {
+        state: Some(ContainerStateValue {
+            state: ContainerState::ContainerRunning as i32,
+        }),
+        ..ContainerFilter::default()
+    };
+    assert_eq!(s.containers.list(Some(&running)).len(), 1);
+
+    s.containers
+        .stop(&id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    let (status, _) = s.containers.status(&id).unwrap();
+    assert_eq!(status.state, ContainerState::ContainerExited as i32);
+    assert_eq!(status.exit_code, 128 + 15);
+    assert_eq!(status.reason, "Error");
+    assert!(s.containers.list(Some(&running)).is_empty());
+    // Stopping again is fine.
+    s.containers
+        .stop(&id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(s.fake.signals.lock().unwrap().len(), 1);
+
+    s.containers.remove(&id).await.unwrap();
+    assert!(s.containers.list(None).is_empty());
+    assert!(!dir.exists());
+    s.containers.remove(&id).await.unwrap();
+}
+
+#[tokio::test]
+async fn sigkill_after_the_timeout() {
+    let fake = Fake {
+        ignore_term: true,
+        ..Fake::default()
+    };
+    let s = setup("kill", fake).await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+    s.containers
+        .stop(&id, Duration::from_millis(250))
+        .await
+        .unwrap();
+    let signals: Vec<i32> = s
+        .fake
+        .signals
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, n)| *n)
+        .collect();
+    assert_eq!(signals, [15, 9]);
+}
+
+#[tokio::test]
+async fn bad_requests_leave_nothing() {
+    let s = setup("bad", Fake::default()).await;
+    let missing_image = s
+        .containers
+        .create(&s.sandbox, &config("app", "redis"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(missing_image.code(), tonic::Code::NotFound);
+    let mut escaping = config("app", "nginx");
+    escaping.log_path = "../../etc/passwd".into();
+    assert_eq!(
+        s.containers
+            .create(&s.sandbox, &escaping, None)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    assert_eq!(
+        s.containers
+            .create("nope", &config("app", "nginx"), None)
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    assert!(s.containers.list(None).is_empty());
+    let left = fs::read_dir(s.dir.join("containers"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0);
+
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    let twice = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(twice.code(), tonic::Code::AlreadyExists);
+    // A stopped sandbox takes no new containers; its own are killed.
+    s.containers.start(&id).await.unwrap();
+    s.containers.stop_sandbox(&s.sandbox).await.unwrap();
+    s.pods.stop(&s.sandbox).unwrap();
+    let late = s
+        .containers
+        .create(&s.sandbox, &config("late", "nginx"), None)
+        .await
+        .unwrap_err();
+    assert_eq!(late.code(), tonic::Code::FailedPrecondition);
+    assert_eq!(s.containers.statuses_of(&s.sandbox).len(), 1);
+    s.containers.remove_sandbox(&s.sandbox).await.unwrap();
+    assert!(s.containers.list(None).is_empty());
+}
+
+#[tokio::test]
+async fn a_restart_keeps_known_containers_only() {
+    let s = setup("restart", Fake::default()).await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    let gone = s
+        .containers
+        .create(&s.sandbox, &config("gone", "nginx"), None)
+        .await
+        .unwrap();
+    s.fake.states.lock().unwrap().remove(&gone);
+    fs::create_dir_all(s.dir.join("containers/orphan")).unwrap();
+    let again = Containers::open(s.dir.join("containers"), s.fake.clone(), s.pods.clone()).unwrap();
+    let ids: Vec<String> = again.list(None).into_iter().map(|c| c.id).collect();
+    assert_eq!(ids, [id]);
+    assert!(!s.dir.join("containers").join(&gone).exists());
+    assert!(!s.dir.join("containers/orphan").exists());
+}
