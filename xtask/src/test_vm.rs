@@ -752,8 +752,11 @@ const CASES: &[Case] = &[
             // Version.
             "Container runtime initialized",
             "containerRuntime=\"nok\"",
-            // Status: no CNI network yet.
-            "Container runtime network not ready",
+            // Status, which kubelet 1.37 no longer logs by default (nokd
+            // says so). With no API server (3.10) kubelet keeps running and
+            // trying to register the node; those errors are expected.
+            "CRI: first runtime status request",
+            "Attempting to register node",
         ],
         messages: &[],
         end: None,
