@@ -11,6 +11,7 @@ mod disk;
 mod e2fsprogs;
 mod fuzz;
 mod kernel;
+mod kubelet;
 mod ovmf;
 mod proto;
 mod rootfs;
@@ -107,6 +108,16 @@ enum Cmd {
     Cni {
         #[arg(long, value_enum, default_value_t = Arch::X86_64)]
         arch: Arch,
+    },
+    /// Build the pinned kubelet from source without cgo (cached, SHA-256
+    /// checked) into target/kubelet (on the server only: Linux x86_64,
+    /// outside the builder, where the cache lasts).
+    Kubelet {
+        #[arg(long, value_enum, default_value_t = Arch::X86_64)]
+        arch: Arch,
+        /// Also download the official build and print its size.
+        #[arg(long)]
+        compare: bool,
     },
     /// Copy the pinned UEFI firmware of the builder image to target/ovmf
     /// (run it in the builder).
@@ -235,6 +246,7 @@ fn main() -> Result<()> {
         Cmd::Disk { arch, qcow2, check } => disk::run(arch, qcow2, check),
         Cmd::E2fsprogs => e2fsprogs::copy(),
         Cmd::Cni { arch } => cni::run(arch),
+        Cmd::Kubelet { arch, compare } => kubelet::run(arch, compare),
         Cmd::Ovmf => ovmf::copy(),
         Cmd::Proto { check } => proto::run(check),
         Cmd::Vm {
