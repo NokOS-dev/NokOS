@@ -15,12 +15,12 @@ thiserror.workspace = true
 # services share one socket through a small router of our own.
 tonic = { workspace = true, features = ["codegen", "server"] }
 tonic-prost.workspace = true
-tokio = { workspace = true, features = ["net", "sync"] }
+tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tracing.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
+tokio = { workspace = true, features = ["rt"] }
 
 [lints]
 workspace = true

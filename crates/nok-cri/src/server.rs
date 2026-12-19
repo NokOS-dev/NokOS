@@ -6,6 +6,7 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::net::UnixListener;
 use tokio::sync::watch;
@@ -24,6 +25,9 @@ pub const SOCKET: &str = "/run/nok/cri.sock";
 /// Path prefix of the image service's RPCs; everything else goes to the
 /// runtime service, which answers unknown paths as gRPC does.
 const IMAGE_SERVICE: &str = "/runtime.v1.ImageService/";
+/// How long open requests may run after the stop; nok-init kills nokd 10
+/// seconds after SIGTERM.
+const DRAIN: Duration = Duration::from_secs(5);
 
 /// Why the CRI server could not run.
 #[derive(Debug, thiserror::Error)]
@@ -56,11 +60,26 @@ pub async fn serve<I: ImageService>(
         runtime: RuntimeServiceServer::new(runtime),
         images: ImageServiceServer::new(images),
     };
-    let result = Server::builder()
-        .serve_with_incoming_shutdown(routes, UnixListenerStream::new(listener), async move {
+    let mut stop = stopping.clone();
+    let serving = Server::builder().serve_with_incoming_shutdown(
+        routes,
+        UnixListenerStream::new(listener),
+        async move {
+            let _ = stop.wait_for(|stop| *stop).await;
+        },
+    );
+    // Kubelet keeps its connection open, and an image pull can run for
+    // minutes: do not wait for them past the drain time.
+    let result = tokio::select! {
+        result = serving => result,
+        () = async {
             let _ = stopping.wait_for(|stop| *stop).await;
-        })
-        .await;
+            tokio::time::sleep(DRAIN).await;
+        } => {
+            tracing::warn!("closing CRI connections that did not finish");
+            Ok(())
+        }
+    };
     if let Err(e) = fs::remove_file(path) {
         tracing::warn!("cannot remove {}: {e}", path.display());
     }
