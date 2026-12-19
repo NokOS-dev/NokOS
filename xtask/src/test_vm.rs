@@ -37,7 +37,9 @@ use nok_state::gpt::{self, Guid, NewPartition};
 
 use crate::kernel::Profile;
 use crate::vm::{self, Arch, DirectBoot, Forward};
-use crate::{disk, e2fsprogs, ovmf, rootfs, test_images, test_net, test_ntp, test_registry, util};
+use crate::{
+    cni, disk, e2fsprogs, ovmf, rootfs, test_images, test_net, test_ntp, test_registry, util,
+};
 
 /// Messages nok-init prints on startup, in order.
 const EXPECTED: &[&str] = &[
@@ -227,6 +229,25 @@ const CASES: &[Case] = &[
         image: None,
         rdinit: None,
         absent: &[],
+    },
+    // The CNI plugins of the root filesystem through the executor (WBS 3.6).
+    Case {
+        name: "cni",
+        var: IN_MEMORY,
+        service: &[],
+        messages: &[
+            "cni-check: plugins run",
+            "cni-check: ADD ok",
+            "cni-check: CHECK ok",
+            "cni-check: DEL ok",
+            "cni-check: all passed",
+        ],
+        end: None,
+        outside: None,
+        state: None,
+        image: None,
+        rdinit: None,
+        absent: &["cni-check: FAILED"],
     },
     // Host paths for kubelet and the mount helper (WBS 3.4, #97).
     Case {
@@ -843,6 +864,10 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         "nok-image",
         "--example",
         "unpack-check",
+        "--package",
+        "nok-net",
+        "--example",
+        "cni-check",
         "--target",
         Arch::X86_64.musl_target(),
     ]);
@@ -893,6 +918,11 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             read(&examples.join("recover-check"))?,
         ),
         (
+            "usr/bin/cni-check",
+            0o755,
+            read(&examples.join("cni-check"))?,
+        ),
+        (
             "usr/bin/nokd-real",
             0o755,
             read(&init.with_file_name("nokd"))?,
@@ -914,6 +944,15 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         .map(|(name, data)| (format!("usr/sbin/{name}"), data))
         .collect();
     for (path, data) in &sbin {
+        files.push((path, 0o755, data.clone()));
+    }
+    // The plugins of the root filesystem, for the `cni` boot (WBS 3.6).
+    let plugins: Vec<_> = cni::files("x86_64")?
+        .into_iter()
+        .filter(|(name, _)| *name != cni::LICENSE)
+        .map(|(name, data)| (format!("usr/libexec/cni/{name}"), data))
+        .collect();
+    for (path, data) in &plugins {
         files.push((path, 0o755, data.clone()));
     }
     fs::write(&initrd, initramfs(&files)?)?;

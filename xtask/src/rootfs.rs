@@ -14,7 +14,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::vm::Arch;
-use crate::{e2fsprogs, kernel, util};
+use crate::{cni, e2fsprogs, kernel, util};
 
 /// OS binaries in `/usr/bin`; nokctl runs on the operator's machine.
 /// nok-mount comes with the nok-state package.
@@ -196,6 +196,25 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
         let from = e2fs.join(arch.name()).join(name);
         entries.push((format!("usr/sbin/{name}"), file(from, 0o755)));
     }
+    // The CNI plugins flannel calls (WBS 3.6, #94 decision 4).
+    let cni = cni::dir().join(arch.name());
+    for dir in [
+        "usr/libexec",
+        "usr/libexec/cni",
+        "usr/share/licenses/cni-plugins",
+    ] {
+        entries.push((dir.to_owned(), Entry::Dir));
+    }
+    for name in cni::PLUGINS {
+        entries.push((
+            format!("usr/libexec/cni/{name}"),
+            file(cni.join(name), 0o755),
+        ));
+    }
+    entries.push((
+        "usr/share/licenses/cni-plugins/LICENSE".to_owned(),
+        file(cni.join(cni::LICENSE), 0o644),
+    ));
     entries.push((
         "etc/os-release".to_owned(),
         Entry::File {
@@ -277,6 +296,20 @@ mod tests {
                 assert!(seen.contains(parent), "{path} before {parent}");
             }
             assert!(seen.insert(path.as_str()), "{path} twice");
+        }
+    }
+
+    #[test]
+    fn cni_plugins_and_their_license_are_there() {
+        let entries = entries(Arch::X86_64, Path::new("linux")).unwrap();
+        let paths: Vec<_> = entries.iter().map(|(p, _)| p.as_str()).collect();
+        for p in [
+            "usr/libexec/cni/bridge",
+            "usr/libexec/cni/host-local",
+            "usr/libexec/cni/portmap",
+            "usr/share/licenses/cni-plugins/LICENSE",
+        ] {
+            assert!(paths.contains(&p), "{p}");
         }
     }
 

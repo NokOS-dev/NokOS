@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 nok-common.workspace = true
+# CNI configurations and results are JSON (WBS 3.6).
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -17,8 +19,13 @@ tracing.workspace = true
 netlink-packet-route.workspace = true
 rtnetlink.workspace = true
 rustix = { workspace = true, features = ["time"] }
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+# io-util and process: running CNI plugins (WBS 3.6).
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-stream.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# sched: a network namespace for the cni-check example (WBS 3.6).
+nix = { workspace = true, features = ["sched"] }
 
 [lints]
 workspace = true

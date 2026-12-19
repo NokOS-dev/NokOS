@@ -24,6 +24,9 @@
 //! With `nok.test=node-host` it checks the host paths for kubelet and runs
 //! `mount` and `umount` (nok-mount), then asks PID 1 to reboot (WBS 3.4).
 //!
+//! With `nok.test=cni` it becomes `cni-check` (an example of nok-net), which
+//! runs the CNI plugins of the root filesystem (WBS 3.6).
+//!
 //! With `nok.test=runtime` it becomes `runtime-check` (the `vm-check` example of
 //! nok-runtime), which creates and runs containers (WBS 2.8).
 //!
@@ -134,6 +137,10 @@ fn main() {
     }
     if words.contains(&"nok.test=node-host") {
         node_host();
+    }
+    if words.contains(&"nok.test=cni") {
+        let error = Command::new("/usr/bin/cni-check").exec();
+        panic!("cannot run cni-check: {error}");
     }
     if words.contains(&"nok.test=runtime") {
         // Keeps the PID, so it runs as the supervised service.

@@ -6,6 +6,7 @@
 mod boot_loop;
 mod cc;
 mod cluster;
+mod cni;
 mod disk;
 mod e2fsprogs;
 mod fuzz;
@@ -100,6 +101,13 @@ enum Cmd {
     /// Copy the e2fsprogs programs built in the builder image to
     /// target/e2fsprogs (run it in the builder).
     E2fsprogs,
+    /// Download the pinned CNI plugins (cached, SHA-256 checked) and keep the
+    /// ones of the root filesystem in target/cni (run it outside the builder,
+    /// where the download cache lasts).
+    Cni {
+        #[arg(long, value_enum, default_value_t = Arch::X86_64)]
+        arch: Arch,
+    },
     /// Copy the pinned UEFI firmware of the builder image to target/ovmf
     /// (run it in the builder).
     Ovmf,
@@ -226,6 +234,7 @@ fn main() -> Result<()> {
         Cmd::Rootfs { arch } => rootfs::run(arch),
         Cmd::Disk { arch, qcow2, check } => disk::run(arch, qcow2, check),
         Cmd::E2fsprogs => e2fsprogs::copy(),
+        Cmd::Cni { arch } => cni::run(arch),
         Cmd::Ovmf => ovmf::copy(),
         Cmd::Proto { check } => proto::run(check),
         Cmd::Vm {
