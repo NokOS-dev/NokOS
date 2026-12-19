@@ -14,6 +14,7 @@ mod ovmf;
 mod proto;
 mod rootfs;
 mod test_apps;
+mod test_cri;
 mod test_ctr;
 mod test_images;
 mod test_net;
@@ -191,6 +192,9 @@ enum TestCmd {
         #[arg(long)]
         keep_vars: bool,
     },
+    /// Serve the CRI socket of nok-cri and check it with the pinned crictl
+    /// (Linux x86_64, no VM).
+    Cri,
 }
 
 #[derive(Debug, Subcommand)]
@@ -291,6 +295,7 @@ fn main() -> Result<()> {
             timeout: Duration::from_secs(timeout_secs),
             keep_vars,
         }),
+        Cmd::Test { what: TestCmd::Cri } => test_cri::run(),
         Cmd::Builder {
             action: BuilderAction::Image { fuzz },
         } => {
