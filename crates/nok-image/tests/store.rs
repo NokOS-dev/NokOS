@@ -175,3 +175,26 @@ fn names_point_at_digests() {
     assert!(!store.remove_ref(&nginx).unwrap());
     assert_eq!(store.refs().unwrap().len(), 1);
 }
+
+#[test]
+fn retain_blobs_removes_only_the_others() {
+    let dir = TempDir::new("retain");
+    let store = Store::open(&dir.0).unwrap();
+    let kept = sha256(b"kept");
+    let gone = sha256(b"gone, 10b");
+    let gone512 = Digest::of(Algorithm::Sha512, b"gone too");
+    store.put(&kept, b"kept").unwrap();
+    store.put(&gone, b"gone, 10b").unwrap();
+    store.put(&gone512, b"gone too").unwrap();
+    let stray = dir.0.join("blobs/sha256/not-a-digest");
+    fs::write(&stray, b"x").unwrap();
+
+    let keep = std::collections::HashSet::from([kept.clone()]);
+    let removed = store.retain_blobs(&keep).unwrap();
+    assert_eq!((removed.count, removed.bytes), (2, 17));
+    assert!(store.contains(&kept));
+    assert!(!store.contains(&gone));
+    assert!(!store.contains(&gone512));
+    assert!(stray.exists());
+    assert_eq!(store.retain_blobs(&keep).unwrap().count, 0);
+}
