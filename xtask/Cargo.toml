@@ -13,8 +13,10 @@ clap.workspace = true
 # Fetches the test images of `cargo xtask test vm` (#87) with the node's own
 # registry client, which checks every digest.
 nok-image.workspace = true
+# `cargo xtask test cri` serves the CRI socket in-process for crictl.
+nok-cri.workspace = true
 nok-state.workspace = true
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tonic-prost-build.workspace = true
 
 [lints]
