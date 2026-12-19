@@ -102,7 +102,8 @@ enum Cmd {
     /// Copy the pinned UEFI firmware of the builder image to target/ovmf
     /// (run it in the builder).
     Ovmf,
-    /// Generate the management API code from its proto file (needs protoc).
+    /// Generate the management API and CRI code from their proto files
+    /// (needs protoc).
     Proto {
         /// Only check that the committed code is up to date.
         #[arg(long)]
