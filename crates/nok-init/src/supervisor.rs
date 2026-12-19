@@ -15,6 +15,9 @@ pub struct Spec {
     pub path: &'static str,
     /// Gets its own end of the vault socket at each start (ADR-016).
     pub vault: bool,
+    /// A file of arguments, one per line, read at each start (ADR-021).
+    /// The service waits until the file exists.
+    pub args: Option<&'static str>,
 }
 
 /// How a process ended.
@@ -29,6 +32,8 @@ const MAX_DELAY: Duration = Duration::from_secs(30);
 /// A service that ran this long is healthy: the next failure starts over
 /// with the shortest delay.
 const STABLE: Duration = Duration::from_secs(60);
+/// How often a service that is not ready to start is looked at again.
+const NOT_READY_POLL: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 enum State {
@@ -48,6 +53,8 @@ struct Service {
     state: State,
     /// Failures in a row, used for the delay.
     failures: u32,
+    /// Whether the wait for it to be ready was logged; once is enough.
+    said_waiting: bool,
 }
 
 impl Service {
@@ -84,17 +91,20 @@ impl Supervisor {
                 spec,
                 state: State::Waiting(now),
                 failures: 0,
+                said_waiting: false,
             })
             .collect();
         Self { services }
     }
 
-    /// Starts every service whose time has come. `spawn` returns the PID.
+    /// Starts every service whose time has come. `spawn` returns the PID, or
+    /// `None` when the service is not ready yet: it is looked at again
+    /// later, and that is not a failure.
     pub fn start_due(
         &mut self,
         now: Instant,
         log: &mut Logger,
-        mut spawn: impl FnMut(&Spec) -> io::Result<u32>,
+        mut spawn: impl FnMut(&Spec) -> io::Result<Option<u32>>,
     ) {
         for service in &mut self.services {
             let State::Waiting(at) = service.state else {
@@ -104,9 +114,18 @@ impl Supervisor {
                 continue;
             }
             match spawn(service.spec) {
-                Ok(pid) => {
+                Ok(Some(pid)) => {
                     service.state = State::Running { pid, since: now };
+                    service.said_waiting = false;
                     log.info(&format!("{} started as pid {pid}", service.spec.name));
+                }
+                Ok(None) => {
+                    service.state = State::Waiting(now + NOT_READY_POLL);
+                    if !service.said_waiting {
+                        service.said_waiting = true;
+                        let what = service.spec.args.unwrap_or("its turn");
+                        log.info(&format!("{} waits for {what}", service.spec.name));
+                    }
                 }
                 Err(e) => service.retry(now, &format!("could not start: {e}"), log),
             }
@@ -173,17 +192,20 @@ mod tests {
         name: "a",
         path: "/a",
         vault: false,
+        args: None,
     }];
     const TWO: &[Spec] = &[
         Spec {
             name: "a",
             path: "/a",
             vault: false,
+            args: None,
         },
         Spec {
             name: "b",
             path: "/b",
             vault: false,
+            args: Some("/b.args"),
         },
     ];
 
@@ -196,7 +218,7 @@ mod tests {
         let mut names = Vec::new();
         s.start_due(now, &mut Logger::default(), |spec| {
             names.push(spec.name);
-            Ok(9 + names.len() as u32)
+            Ok(Some(9 + names.len() as u32))
         });
         names
     }
@@ -296,9 +318,43 @@ mod tests {
                 return Err(io::ErrorKind::NotFound.into());
             }
             started.push(spec.name);
-            Ok(10)
+            Ok(Some(10))
         });
         assert_eq!(started, ["b"]);
         assert_eq!(s.next_start(now), Some(ms(200)));
+    }
+
+    #[test]
+    fn a_service_not_ready_is_looked_at_again_without_backing_off() {
+        let now = Instant::now();
+        let mut s = Supervisor::new(TWO, now);
+        let mut ready = false;
+        let mut log = Logger::default();
+        let mut round = |s: &mut Supervisor, at: Instant, ready: bool| {
+            let mut started = Vec::new();
+            s.start_due(at, &mut log, |spec| {
+                if spec.name == "b" && !ready {
+                    return Ok(None);
+                }
+                started.push(spec.name);
+                Ok(Some(if spec.name == "a" { 10 } else { 20 }))
+            });
+            started
+        };
+        assert_eq!(round(&mut s, now, ready), ["a"]);
+        assert_eq!(s.next_start(now), Some(NOT_READY_POLL));
+        for i in 1..5 {
+            let at = now + NOT_READY_POLL * i;
+            assert!(round(&mut s, at, ready).is_empty());
+            // Never longer: waiting is not failing.
+            assert_eq!(s.next_start(at), Some(NOT_READY_POLL));
+        }
+        ready = true;
+        let at = now + NOT_READY_POLL * 5;
+        assert_eq!(round(&mut s, at, ready), ["b"]);
+        assert_eq!(s.running(), [("a", 10), ("b", 20)]);
+        // A failure after that backs off from the shortest delay.
+        exit(&mut s, 20, Exit::Code(1), at);
+        assert_eq!(s.next_start(at), Some(ms(200)));
     }
 }

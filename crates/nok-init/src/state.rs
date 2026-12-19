@@ -61,6 +61,7 @@ mod linux {
         name: "nok-state",
         path: "/usr/bin/nok-state",
         vault: false,
+        args: None,
     };
     /// Formatting, checking and growing a large disk takes a while.
     const LIMIT: Duration = Duration::from_secs(300);
@@ -76,7 +77,7 @@ mod linux {
     /// reboot. Also returns a shutdown request that came meanwhile.
     pub fn prepare(waiter: &mut Waiter, log: &mut Logger) -> (Verdict, Option<Action>) {
         let mut request = None;
-        let result = match process::spawn(&PROGRAM, None) {
+        let result = match process::spawn(&PROGRAM, &[], None) {
             Ok(pid) => {
                 log.info(&format!("nok-state started as pid {pid}"));
                 wait_for(pid, waiter, &mut request, log)
