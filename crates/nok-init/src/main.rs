@@ -25,6 +25,9 @@ mod console;
 mod events;
 #[cfg(any(target_os = "linux", test))]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod host;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod log;
 #[cfg(target_os = "linux")]
 mod mounts;
@@ -137,6 +140,8 @@ fn supervise(log: &mut log::Logger, boot: &mut boot::BootLog) -> ! {
     if state == state::Verdict::Reboot {
         shut_down(shutdown::Action::Reboot, &supervisor, &mut waiter, log);
     }
+    // Before kubelet and the CNI plugins, which nokd's containers install.
+    host::prepare(log);
     raise_open_files(log);
     let mut vault = vault::Vault::default();
     let mut channel: Option<channel::Channel> = None;

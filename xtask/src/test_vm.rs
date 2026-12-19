@@ -61,8 +61,8 @@ const SUPERVISED: &[&str] = &[
 ];
 
 /// Messages when the real nokd is asked to stop by a reboot. The CRI server
-/// says it stopped only if it served its socket. nokd adds one mount to the
-/// early ones: the private bind of /run/nok/sandboxes (WBS 3.5).
+/// says it stopped only if it served its socket. nokd adds one mount to
+/// nok-init's: the private bind of /run/nok/sandboxes (WBS 3.5).
 const NOKD_STOPS: &[&str] = &[
     "shutdown: Reboot requested",
     "shutdown: stopping nokd",
@@ -71,7 +71,7 @@ const NOKD_STOPS: &[&str] = &[
     "nokd stopped",
     "shutdown: nokd exited with code 0",
     "shutdown: all processes ended",
-    "shutdown: unmounted 10, 0 failed",
+    "shutdown: unmounted 14, 0 failed",
     "shutdown: reboot now",
 ];
 
@@ -98,7 +98,7 @@ const REBOOTS: &[&str] = &[
     "shutdown: stopping nokd",
     "shutdown: nokd ended by signal 15",
     "shutdown: all processes ended",
-    "shutdown: unmounted 9, 0 failed",
+    "shutdown: unmounted 13, 0 failed",
     "shutdown: reboot now",
 ];
 
@@ -126,12 +126,27 @@ pub(crate) enum DiskImage {
     Grown,
 }
 
+/// What nok-init says once the host paths for kubelet are ready (#97).
+const NODE_HOST: &str = "node host: 4 mounts ok, 0 failed, mounts shared";
+
 /// The real nokd on the disk image, before the clock is set from the network.
-/// nokd on the disk image: it logs the boot stages of nok-init, with `/var`
-/// on the disk, and then its own.
-const DISK_NOKD: &[&str] = &[
+/// nok-init readies the host paths first. nokd logs the boot stages of
+/// nok-init, with `/var` on the disk, and then its own; the machine ID is new
+/// on the first boot of the disk.
+const DISK_NOKD_FIRST: &[&str] = &[
+    NODE_HOST,
     "nokd started",
     "(disk), recorded by nok-init",
+    "machine id created",
+    "network configured",
+    "boot stage network.up at",
+];
+/// The same on the next boots, which keep the machine ID.
+const DISK_NOKD: &[&str] = &[
+    NODE_HOST,
+    "nokd started",
+    "(disk), recorded by nok-init",
+    "machine id kept",
     "network configured",
     "boot stage network.up at",
 ];
@@ -182,7 +197,7 @@ const CASES: &[Case] = &[
             "shutdown: stopping nokd",
             "shutdown: nokd ended by signal 15",
             "shutdown: all processes ended",
-            "shutdown: unmounted 9, 0 failed",
+            "shutdown: unmounted 13, 0 failed",
             "shutdown: reboot now",
         ],
         end: Some("guest-reset"),
@@ -204,7 +219,7 @@ const CASES: &[Case] = &[
             "shutdown: stopping remaining processes",
             "shutdown: killing remaining processes",
             "shutdown: all processes ended",
-            "shutdown: unmounted 9, 0 failed",
+            "shutdown: unmounted 13, 0 failed",
             "shutdown: power off now",
         ],
         end: Some("guest-shutdown"),
@@ -213,6 +228,29 @@ const CASES: &[Case] = &[
         image: None,
         rdinit: None,
         absent: &[],
+    },
+    // Host paths for kubelet and the mount helper (WBS 3.4, #97).
+    Case {
+        name: "node-host",
+        var: &[
+            "no STATE partition",
+            "/var is in memory: no STATE partition",
+            NODE_HOST,
+        ],
+        service: &[
+            "supervised: / is shared",
+            "supervised: host paths are shared mounts and writable",
+            "supervised: mount -t tmpfs ok",
+            "supervised: read-only bind ok",
+            "supervised: umount says not mounted",
+        ],
+        messages: REBOOTS,
+        end: Some("guest-reset"),
+        outside: None,
+        state: None,
+        image: None,
+        rdinit: None,
+        absent: &["node host: cannot"],
     },
     Case {
         name: "nokd",
@@ -544,7 +582,7 @@ const CASES: &[Case] = &[
             "shutdown: PowerOff requested",
             "shutdown: nokd ended by signal 15",
             "shutdown: all processes ended",
-            "shutdown: unmounted 9, 0 failed",
+            "shutdown: unmounted 13, 0 failed",
             "shutdown: power off now",
         ],
         end: Some("guest-shutdown"),
@@ -579,7 +617,7 @@ const CASES: &[Case] = &[
             "/dev/vda6 mounted on /var",
             "/var is on the STATE partition",
         ],
-        service: DISK_NOKD,
+        service: DISK_NOKD_FIRST,
         messages: &[],
         // Then QEMU is killed: a power failure with /var mounted.
         end: None,
@@ -635,7 +673,9 @@ const CASES: &[Case] = &[
         name: "disk-pki",
         var: DISK_GROWN_KEPT,
         service: &[
+            NODE_HOST,
             "nokd started",
+            "machine id kept",
             "management API certificates installed",
             "management API listening",
         ],
@@ -655,7 +695,12 @@ const CASES: &[Case] = &[
     Case {
         name: "disk-pki-kept",
         var: DISK_GROWN_KEPT,
-        service: &["nokd started", "management API listening"],
+        service: &[
+            NODE_HOST,
+            "nokd started",
+            "machine id kept",
+            "management API listening",
+        ],
         messages: DISK_NOKD_STOPS,
         end: Some("guest-reset"),
         outside: Some("10.0.2.15/24"),
@@ -824,6 +869,17 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             read(&init.with_file_name("nok-state"))?,
         ),
         ("usr/bin/nokd", 0o755, read(&service)?),
+        // The initramfs has no symbolic links: nok-mount goes in twice.
+        (
+            "usr/bin/mount",
+            0o755,
+            read(&init.with_file_name("nok-mount"))?,
+        ),
+        (
+            "usr/bin/umount",
+            0o755,
+            read(&init.with_file_name("nok-mount"))?,
+        ),
         ("tmpfs-root", 0o755, read(&examples.join("tmpfs-root"))?),
         (
             "usr/bin/runtime-check",
@@ -1560,12 +1616,17 @@ mod tests {
 
     #[test]
     fn disk_boots_check_the_boot_stages() {
-        let console = "nokd started\n\
+        let console = "node host: 4 mounts ok, 0 failed, mounts shared\n\
+            nokd started\n\
             boot stage state.done at 0.880 s (disk), recorded by nok-init\n\
+            machine id kept\n\
             network configured\n\
             boot stage network.up at 1.950 s (eth0 10.0.2.15/24)\n";
         assert_eq!(missing_of(&[DISK_NOKD], console), None);
         let in_memory = console.replace("(disk)", "(memory: no STATE partition)");
         assert!(missing_of(&[DISK_NOKD], &in_memory).is_some());
+        let first = console.replace("kept", "created");
+        assert_eq!(missing_of(&[DISK_NOKD_FIRST], &first), None);
+        assert!(missing_of(&[DISK_NOKD], &first).is_some());
     }
 }
