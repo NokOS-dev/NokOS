@@ -1,16 +1,22 @@
-//! The runtime service: version, status and runtime configuration.
+//! The runtime service: version, status, runtime configuration and pod
+//! sandboxes.
 //!
 //! Every other RPC answers `Unimplemented` until its WBS item adds it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use tonic::{Request, Response, Status};
 
+use crate::sandbox::Pods;
 use crate::v1::runtime_service_server::RuntimeService;
 use crate::v1::{
-    CgroupDriver, LinuxRuntimeConfiguration, RuntimeCondition, RuntimeConfigRequest,
-    RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler, RuntimeHandlerFeatures, RuntimeStatus,
-    StatusRequest, StatusResponse, VersionRequest, VersionResponse,
+    CgroupDriver, LinuxRuntimeConfiguration, ListPodSandboxRequest, ListPodSandboxResponse,
+    PodSandboxStatusRequest, PodSandboxStatusResponse, RemovePodSandboxRequest,
+    RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition,
+    RuntimeConfigRequest, RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler,
+    RuntimeHandlerFeatures, RuntimeStatus, StatusRequest, StatusResponse, StopPodSandboxRequest,
+    StopPodSandboxResponse, VersionRequest, VersionResponse,
 };
 
 /// Version of the kubelet runtime API that kubelet itself sends; every CRI
@@ -28,12 +34,14 @@ const NETWORK_READY: &str = "NetworkReady";
 const NETWORK_NOT_READY: &str = "NetworkPluginNotReady";
 
 /// The CRI runtime service of nokd.
-#[derive(Debug, Default)]
-pub struct Runtime {}
+#[derive(Debug)]
+pub struct Runtime {
+    pods: Arc<Pods>,
+}
 
 impl Runtime {
-    pub fn new() -> Self {
-        Self {}
+    pub fn new(pods: Arc<Pods>) -> Self {
+        Self { pods }
     }
 }
 
@@ -59,6 +67,64 @@ impl RuntimeService for Runtime {
         _request: Request<RuntimeConfigRequest>,
     ) -> Result<Response<RuntimeConfigResponse>, Status> {
         Ok(Response::new(runtime_config()))
+    }
+
+    async fn run_pod_sandbox(
+        &self,
+        request: Request<RunPodSandboxRequest>,
+    ) -> Result<Response<RunPodSandboxResponse>, Status> {
+        let request = request.into_inner();
+        let config = request
+            .config
+            .ok_or_else(|| Status::invalid_argument("no sandbox config"))?;
+        let pod_sandbox_id = self.pods.run(&config, &request.runtime_handler).await?;
+        Ok(Response::new(RunPodSandboxResponse { pod_sandbox_id }))
+    }
+
+    async fn stop_pod_sandbox(
+        &self,
+        request: Request<StopPodSandboxRequest>,
+    ) -> Result<Response<StopPodSandboxResponse>, Status> {
+        self.pods.stop(&request.into_inner().pod_sandbox_id)?;
+        Ok(Response::new(StopPodSandboxResponse {}))
+    }
+
+    async fn remove_pod_sandbox(
+        &self,
+        request: Request<RemovePodSandboxRequest>,
+    ) -> Result<Response<RemovePodSandboxResponse>, Status> {
+        self.pods
+            .remove(&request.into_inner().pod_sandbox_id)
+            .await?;
+        Ok(Response::new(RemovePodSandboxResponse {}))
+    }
+
+    async fn pod_sandbox_status(
+        &self,
+        request: Request<PodSandboxStatusRequest>,
+    ) -> Result<Response<PodSandboxStatusResponse>, Status> {
+        let request = request.into_inner();
+        let record = self.pods.status(&request.pod_sandbox_id)?;
+        let mut info = HashMap::new();
+        if request.verbose
+            && let Ok(json) = serde_json::to_string(&record)
+        {
+            info.insert("info".to_owned(), json);
+        }
+        Ok(Response::new(PodSandboxStatusResponse {
+            status: Some(record.status()),
+            info,
+            containers_statuses: Vec::new(),
+            timestamp: 0,
+        }))
+    }
+
+    async fn list_pod_sandbox(
+        &self,
+        request: Request<ListPodSandboxRequest>,
+    ) -> Result<Response<ListPodSandboxResponse>, Status> {
+        let items = self.pods.list(request.into_inner().filter.as_ref());
+        Ok(Response::new(ListPodSandboxResponse { items }))
     }
 }
 
@@ -129,8 +195,26 @@ fn runtime_config() -> RuntimeConfigResponse {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::sandbox::NoSandboxes;
+
+    /// A runtime with no sandboxes, which cannot create any.
+    pub(crate) fn test_runtime() -> Runtime {
+        let pods = Pods::open("/nonexistent/nok-cri-sandboxes", Arc::new(NoSandboxes))
+            .expect("open with a missing root");
+        Runtime::new(Arc::new(pods))
+    }
+
+    #[tokio::test]
+    async fn list_pod_sandbox_starts_empty() {
+        let list = test_runtime()
+            .list_pod_sandbox(Request::new(ListPodSandboxRequest::default()))
+            .await
+            .expect("list")
+            .into_inner();
+        assert!(list.items.is_empty());
+    }
 
     fn condition<'a>(status: &'a StatusResponse, kind: &str) -> &'a RuntimeCondition {
         let conditions = &status.status.as_ref().expect("runtime status").conditions;
@@ -142,7 +226,7 @@ mod tests {
 
     #[tokio::test]
     async fn version_names_the_runtime_and_api() {
-        let version = Runtime::new()
+        let version = test_runtime()
             .version(Request::new(VersionRequest::default()))
             .await
             .expect("version")
@@ -155,7 +239,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_is_ready_without_a_network() {
-        let status = Runtime::new()
+        let status = test_runtime()
             .status(Request::new(StatusRequest { verbose: true }))
             .await
             .expect("status")
@@ -178,7 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_config_says_cgroupfs() {
-        let config = Runtime::new()
+        let config = test_runtime()
             .runtime_config(Request::new(RuntimeConfigRequest::default()))
             .await
             .expect("runtime config")
@@ -189,7 +273,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_rpcs_are_unimplemented() {
-        let error = Runtime::new()
+        let error = test_runtime()
             .list_containers(Request::new(Default::default()))
             .await
             .expect_err("not implemented yet");

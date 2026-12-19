@@ -63,7 +63,8 @@ const SUPERVISED: &[&str] = &[
 ];
 
 /// Messages when the real nokd is asked to stop by a reboot. The CRI server
-/// says it stopped only if it served its socket.
+/// says it stopped only if it served its socket. nokd adds one mount to
+/// nok-init's: the private bind of /run/nok/sandboxes (WBS 3.5).
 const NOKD_STOPS: &[&str] = &[
     "shutdown: Reboot requested",
     "shutdown: stopping nokd",
@@ -72,7 +73,7 @@ const NOKD_STOPS: &[&str] = &[
     "nokd stopped",
     "shutdown: nokd exited with code 0",
     "shutdown: all processes ended",
-    "shutdown: unmounted 13, 0 failed",
+    "shutdown: unmounted 14, 0 failed",
     "shutdown: reboot now",
 ];
 
@@ -406,6 +407,9 @@ const CASES: &[Case] = &[
             "runtime-check: security user ok",
             // Output to a CRI log with rotation (WBS 2.12).
             "runtime-check: logs ok",
+            // Pod sandboxes without a process (WBS 3.5).
+            "runtime-check: sandbox ok",
+            "runtime-check: sandbox host and failure ok",
             // The vault of nok-init (WBS 2.3): the checker kills itself and
             // gets the container's pipe and exit code back after the restart.
             "runtime-check: vault misuse ok",

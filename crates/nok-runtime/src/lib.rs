@@ -17,6 +17,7 @@ pub mod kernel;
 mod linux;
 pub mod log;
 pub mod recover;
+pub mod sandbox;
 pub mod seccomp;
 pub mod state;
 #[cfg(target_os = "linux")]
@@ -24,7 +25,7 @@ pub mod vault;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    CGROUP_ROOT, Container, Error, Helper, Recovered, Recovery, Runtime, STATE_DIR, Stdio,
-    helper_main, key_container, vault_key,
+    CGROUP_ROOT, Container, Error, Helper, Recovered, Recovery, Runtime, SANDBOX_DIR, STATE_DIR,
+    Sandboxes, Stdio, helper_main, key_container, vault_key,
 };
 pub use state::{Exit, Status};

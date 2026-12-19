@@ -19,7 +19,9 @@
 mod helper;
 mod init;
 mod logs;
+mod loopback;
 mod recovery;
+mod sandbox;
 mod supervise;
 
 use std::fs;
@@ -36,6 +38,7 @@ use rustix::process::{Pid, PidfdFlags, Signal, WaitId, WaitIdOptions};
 
 pub use helper::helper_main;
 pub use recovery::{Recovered, Recovery};
+pub use sandbox::{SANDBOX_DIR, Sandboxes};
 pub use supervise::{key_container, vault_key};
 
 use crate::cgroup::{self, Stats};

@@ -16,7 +16,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix.workspace = true
+# sched: unshare for sandboxes. nix's unshare is a safe function; the only
+# unsound flag (CLONE_FILES) is never passed.
+nix = { workspace = true, features = ["sched"] }
 rustix = { workspace = true, features = ["net", "pipe", "thread"] }
 seccompiler.workspace = true
 

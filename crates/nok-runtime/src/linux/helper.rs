@@ -17,8 +17,13 @@ use crate::config::{Config, NamespaceType};
 /// Must be called first thing in a fresh process, before any thread starts:
 /// it forks and the child runs Rust code.
 pub fn helper_main(args: &[String]) -> i32 {
+    if let [mode, dir] = args
+        && mode == "sandbox"
+    {
+        return super::sandbox::helper_main(dir);
+    }
     let [dir, cgroup] = args else {
-        eprintln!("usage: runtime-init <container dir> <cgroup dir>");
+        eprintln!("usage: runtime-init <container dir> <cgroup dir> | sandbox <sandbox dir>");
         return 2;
     };
     // The helper and the container's init share the new mount namespace, so

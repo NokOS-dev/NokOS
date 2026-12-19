@@ -405,11 +405,36 @@ async fn management_api(
 /// The CRI server kubelet talks to (docs/plan.md §5.6). It logs "CRI server
 /// stopped" only after serving, which the boot test checks.
 async fn cri(stopping: watch::Receiver<bool>) {
+    let pods = match open_pods() {
+        Ok(pods) => pods,
+        Err(e) => {
+            tracing::error!("CRI server failed: sandboxes: {e:#}");
+            return;
+        }
+    };
     let path = std::path::Path::new(nok_cri::SOCKET);
-    let served = nok_cri::serve(path, nok_cri::Runtime::new(), nok_cri::NoImages, stopping).await;
+    let runtime = nok_cri::Runtime::new(pods);
+    let served = nok_cri::serve(path, runtime, nok_cri::NoImages, stopping).await;
     if let Err(e) = served {
         tracing::error!("CRI server failed: {e}");
     }
+}
+
+/// The sandboxes of an earlier nokd, under a private /run/nok/sandboxes.
+#[cfg(target_os = "linux")]
+fn open_pods() -> anyhow::Result<Arc<nok_cri::sandbox::Pods>> {
+    let sandboxes = nok_runtime::Sandboxes::system();
+    sandboxes.prepare()?;
+    let pods = nok_cri::sandbox::Pods::open(nok_runtime::SANDBOX_DIR, Arc::new(sandboxes))?;
+    Ok(Arc::new(pods))
+}
+
+/// No sandboxes outside Linux.
+#[cfg(not(target_os = "linux"))]
+fn open_pods() -> anyhow::Result<Arc<nok_cri::sandbox::Pods>> {
+    let root = std::env::temp_dir().join("nok-sandboxes");
+    let backend = Arc::new(nok_cri::sandbox::NoSandboxes);
+    Ok(Arc::new(nok_cri::sandbox::Pods::open(root, backend)?))
 }
 
 /// What the management API serves besides power requests.

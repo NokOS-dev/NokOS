@@ -7,6 +7,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -57,12 +58,14 @@ const CHECKS: &[Check] = &[
         succeeds: true,
         expect: &["cgroup driver:", "CGROUPFS"],
     },
-    // Not implemented yet (WBS 3.5, 3.7): the error must reach crictl.
+    // Sandboxes (WBS 3.5): this server cannot make any without root, so the
+    // list is empty: `-q` prints no IDs.
     Check {
-        args: &["pods"],
-        succeeds: false,
-        expect: &["code = Unimplemented"],
+        args: &["pods", "-q"],
+        succeeds: true,
+        expect: &[],
     },
+    // Not implemented yet (WBS 3.7): the error must reach crictl.
     Check {
         args: &["images"],
         succeeds: false,
@@ -89,13 +92,18 @@ pub fn run() -> Result<()> {
     let (stop, stopping) = watch::channel(false);
     let server = {
         let socket = socket.clone();
+        let sandboxes = work.join("sandboxes");
         std::thread::spawn(move || -> Result<()> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
+            // Without root no sandbox can be made; listing still works.
+            let pods =
+                nok_cri::sandbox::Pods::open(sandboxes, Arc::new(nok_cri::sandbox::NoSandboxes))?;
+            let runtime_service = nok_cri::Runtime::new(Arc::new(pods));
             runtime.block_on(nok_cri::serve(
                 &socket,
-                nok_cri::Runtime::new(),
+                runtime_service,
                 nok_cri::NoImages,
                 stopping,
             ))?;

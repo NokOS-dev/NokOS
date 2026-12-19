@@ -9,13 +9,19 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Atomic writes of sandbox records.
+nok-common.workspace = true
+# Sandboxes (WBS 3.5): the spec on every platform, creation on Linux.
+nok-runtime.workspace = true
 prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 # server: the CRI socket. No `router` feature (it would add axum); the two
 # services share one socket through a small router of our own.
 tonic = { workspace = true, features = ["codegen", "server"] }
 tonic-prost.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tracing.workspace = true
 

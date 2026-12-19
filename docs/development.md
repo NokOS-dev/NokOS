@@ -78,7 +78,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 | `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅. `--config-drive`, `--api-port`) | 권장 (없으면 TCG) |
 | `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서, nokd 강제 종료 뒤 컨테이너 복구, 관리 API로 디버그 컨테이너 pull·run·ps·stop·rm(시험용 레지스트리), 공식 nginx·redis·postgres 실행과 메모리·CPU 제한, 그 사이 nokd 강제 종료(`apps`). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask test boot-loop` | 동작: 디스크 이미지를 UEFI로 100번 부팅하고(매번 전원 차단), 디스크를 키운 뒤 5번 더 부팅. STATE 유지 확인, 부팅 단계별 통계(WBS 1.13). e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 필요 (서버에서만) |
-| `cargo xtask test cri` | 동작 (WBS 3.1): nok-cri의 CRI 소켓을 띄우고 고정한 crictl v1.37.0으로 `version`·`info`·`runtime-config`(CGROUPFS)와 구현 전 RPC의 `Unimplemented`를 확인. VM 없음, Linux x86_64 전용 | - (서버 kvm.yml에서 실행) |
+| `cargo xtask test cri` | 동작 (WBS 3.1): nok-cri의 CRI 소켓을 띄우고 고정한 crictl v1.37.0으로 `version`·`info`·`runtime-config`(CGROUPFS), `pods`(빈 목록), 구현 전 RPC(`images`)의 `Unimplemented`를 확인. VM 없음, Linux x86_64 전용 | - (서버 kvm.yml에서 실행) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask rootfs` | 동작 (WBS 1.9): 읽기 전용 루트 파일시스템(erofs)을 `target/image/x86_64`에 만듦. 빌더 안에서 실행 | - |
 | `cargo xtask disk` | 동작 (WBS 1.9): GPT 디스크 이미지와 GPL 소스(`sources/`), `SHA256SUMS`. `--qcow2`는 qcow2 사본, `--check`는 두 번 만들어 바이트 비교. 빌더 안에서 실행 | - |
@@ -308,6 +308,19 @@ cargo xtask test boot-loop --count 100 --grown-rounds 5 --timeout-secs 60
   - `pivot_root`는 initramfs 위에서 동작하지 않으므로, 시험용 `/init`(nok-init example `tmpfs-root`)이 루트를 tmpfs로 옮긴 뒤 nok-init을 실행합니다.
   - nok-runtime example `vm-check`가 nokd 대신 돌며, 컨테이너 안 상태와 각 동작을 확인합니다.
 - **fd 정리:** 컨테이너 init은 exec 직전에 3번 이상 fd에 CLOEXEC를 겁니다(`close_range`). 그래서 호출자가 무엇을 흘렸든 컨테이너는 표준 입출력만 받습니다.
+
+### Pod 샌드박스 (WBS 3.5)
+
+pause 프로세스 없이 namespace 파일을 bind mount해 고정합니다(ADR-006, #94 결정 3).
+
+- **만들기:** nokd가 `/run/nok/sandboxes/<id>/spec.json`을 쓰고 도우미를 샌드박스 모드(`nokd runtime-init sandbox <dir>`)로 실행합니다. 도우미는 net·ipc·uts를 `unshare`하고, 호스트 이름, `lo`(rtnetlink 요청 한 번), namespace sysctl을 설정한 뒤 `/proc/self/ns/<종류>`를 `<dir>/ns/<종류>`에 bind mount하고 끝납니다. 남는 프로세스가 없습니다.
+- **host 모드:** hostNetwork면 net과 uts(호스트 이름 포함)를, hostIPC면 ipc를 만들지 않습니다.
+- **전파:** `/run/nok/sandboxes`는 자기 자신에 bind한 private 마운트라 고정 파일이 다른 mount namespace로 퍼지지 않습니다.
+- **기록:** `<dir>/sandbox.json`(원자적 쓰기). nokd가 다시 시작하면 다시 읽고, 기록이 없는 디렉터리는 지웁니다. 재부팅하면 `/run`과 함께 사라집니다.
+- **CRI:** `RunPodSandbox`·`StopPodSandbox`·`RemovePodSandbox`·`PodSandboxStatus`·`ListPodSandbox`. 중지·삭제는 여러 번 불러도 됩니다. ID는 64자리 16진수이고, 겹치지 않는 앞부분으로도 찾습니다.
+- **거부:** shareProcessNamespace(PID `POD`, 아직 지원 안 함), user namespace, TARGET 모드, 평범한 절대 경로가 아닌 `cgroup_parent`, namespace에 속하지 않거나 그 namespace가 호스트 것인 sysctl.
+- **아직 없는 것:** 컨테이너 합류(3.8), CNI 네트워크와 Pod IP(3.6). `cgroup_parent`는 기록만 하고 3.8에서 씁니다.
+- **시험:** `cargo xtask test vm`의 `runtime` 사례(`sandbox`, `sandbox host and failure`). 단위 시험은 가짜 백엔드로 RPC 동작을 확인합니다.
 
 ### 보안 기본값 (WBS 2.10)
 
