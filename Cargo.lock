@@ -746,6 +746,15 @@ dependencies = [
 [[package]]
 name = "nok-cri"
 version = "0.0.0"
+dependencies = [
+ "prost",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
+ "tracing",
+]
 
 [[package]]
 name = "nok-image"
