@@ -4,6 +4,7 @@
 //! committed, so that building does not need protoc.
 
 pub mod runtime;
+pub mod sandbox;
 pub mod server;
 
 pub use runtime::Runtime;
