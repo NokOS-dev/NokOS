@@ -100,6 +100,20 @@ VM 사례 `apps`는 nginx·redis·postgres 공식 이미지를 씁니다. #52 �
 | 시험 VM | 인터넷에 나가지 않습니다. 이미지를 `test.local/...` 이름으로 받고, 미러는 `127.0.0.1`의 xtask 읽기 전용 레지스트리(QEMU 게이트웨이 `10.0.2.2`)뿐입니다. `test.local`은 밖에 없는 이름이라 미러가 실패해도 Docker Hub로 넘어가지 않습니다 |
 | 다이제스트 바꾸기 | `test_images.rs`의 값을 PR로 바꿉니다. 새 다이제스트는 다음 실행에서 한 번 받습니다. 옛 blob은 남으므로 디스크가 부족하면 사람이 `test-images` 디렉터리를 지웁니다(다음 실행에서 다시 받음) |
 
+### 4.2 CNI 플러그인 (WBS 3.6, #99)
+
+rootfs의 `/usr/libexec/cni`에 들어가는 bridge·host-local·portmap(#94 결정 4)은 `cargo xtask cni`가 러너(빌더 밖)에서 받습니다. 이 바이너리는 OS 이미지에 들어가므로 해시로 고정합니다.
+
+| 항목 | 내용 |
+|---|---|
+| 받는 곳 | GitHub 릴리스 `github.com/containernetworking/plugins/releases/download/v1.10.0/` (익명, HTTPS, `curl --proto =https`). 자격 증명·시크릿 없음 |
+| 받는 것 | `cni-plugins-linux-amd64-v1.10.0.tgz`(약 79MB). `xtask/src/cni.rs`에 **sha256으로 고정**(arm64도 같이 고정). 태그를 따라가지 않음 |
+| 검사 | 받은 파일의 sha256이 다르면 지우고 실패. 푼 뒤 세 플러그인이 정적 링크(ELF에 `PT_INTERP` 없음)인지 확인하고, 아니면 실패 |
+| 캐시 위치 | `$NOK_CACHE_DIR/cni-plugins-linux-amd64-v1.10.0.tgz` (서버: `/home/runner/.cache/nokos/`). 쓸 때마다 sha256을 다시 검사하고, 다르면 한 번 다시 받음 |
+| 결과 | `target/cni/x86_64/`에 세 플러그인과 `LICENSE`(Apache-2.0)만. 빌더 안의 `cargo xtask rootfs`가 여기서 읽음 |
+| 시험 VM | `cni` 사례가 같은 플러그인을 initramfs에 넣어 실행. VM은 인터넷에 나가지 않음 |
+| 버전 바꾸기 | `cni.rs`의 URL·sha256을 PR로 바꿈. 릴리스 페이지의 다이제스트와 대조 |
+
 ## 5. 나중에 검토할 것
 
 - **일회용(ephemeral) 러너**: `config.sh --ephemeral`로 작업 하나마다 러너를 새로 등록합니다. 작업 사이에 남는 상태를 없앨 수 있지만, 재등록 자동화(토큰 발급)가 필요합니다. 외부 기여자를 받기 시작하면 도입을 검토합니다.
