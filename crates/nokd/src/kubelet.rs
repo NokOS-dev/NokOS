@@ -22,6 +22,8 @@ const BOOTSTRAP: &str = "/run/nok/kubelet/bootstrap-kubeconfig";
 const CA: &str = "/etc/kubernetes/pki/ca.crt";
 /// Written by kubelet after the TLS bootstrap, and kept on STATE.
 const KUBECONFIG: &str = "/etc/kubernetes/kubelet.conf";
+/// FlexVolume drivers: kubelet makes it, so it must be writable (ADR-020).
+const VOLUME_PLUGINS: &str = "/var/lib/kubelet/volumeplugins";
 /// Written by nokd's network task (WBS 1.6).
 const RESOLV_CONF: &str = "/run/nok/resolv.conf";
 
@@ -101,6 +103,8 @@ fn kubelet_config(cluster: &Cluster) -> String {
         // Serving certificates through CSRs come in Phase 4.
         "serverTLSBootstrap": false,
         "readOnlyPort": 0,
+        // The default under /usr/libexec is on the read-only root.
+        "volumePluginDir": VOLUME_PLUGINS,
         "authentication": {
             "anonymous": { "enabled": false },
             "webhook": { "enabled": true },
@@ -190,6 +194,7 @@ mod tests {
         assert_eq!(config["authentication"]["anonymous"]["enabled"], false);
         assert_eq!(config["authentication"]["x509"]["clientCAFile"], CA);
         assert_eq!(config["clusterDomain"], "cluster.local");
+        assert_eq!(config["volumePluginDir"], VOLUME_PLUGINS);
         assert_eq!(config["clusterDNS"], json!([]));
         assert_eq!(config["registerWithTaints"], json!([]));
         // From RuntimeConfig, never the file.
