@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tonic::{Request, Response, Status};
@@ -43,11 +44,18 @@ const NETWORK_NOT_READY: &str = "NetworkPluginNotReady";
 pub struct Runtime {
     pods: Arc<Pods>,
     containers: Arc<Containers>,
+    /// Whether `Status` was asked for: kubelet does so every few seconds, and
+    /// the first time is logged (WBS 3.9).
+    status_asked: AtomicBool,
 }
 
 impl Runtime {
     pub fn new(pods: Arc<Pods>, containers: Arc<Containers>) -> Self {
-        Self { pods, containers }
+        Self {
+            pods,
+            containers,
+            status_asked: AtomicBool::new(false),
+        }
     }
 
     /// The full ID of a sandbox; `None` if there is none.
@@ -69,6 +77,9 @@ impl RuntimeService for Runtime {
         &self,
         _request: Request<StatusRequest>,
     ) -> Result<Response<StatusResponse>, Status> {
+        if !self.status_asked.swap(true, Ordering::Relaxed) {
+            tracing::info!("CRI: first runtime status request");
+        }
         // The CNI executor (WBS 3.6) reports the network; until then, none.
         Ok(Response::new(status(false)))
     }
