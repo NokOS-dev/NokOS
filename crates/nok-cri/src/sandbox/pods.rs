@@ -1,0 +1,238 @@
+//! The sandboxes nokd knows: records in memory and on disk, namespaces
+//! through a [`Backend`].
+
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use nok_runtime::sandbox::SandboxSpec;
+use tonic::Status;
+
+use super::convert::convert;
+use super::record::{self, Record, SandboxState};
+use crate::v1::{PodSandbox, PodSandboxConfig, PodSandboxFilter};
+
+/// Creates and removes the namespaces of sandboxes. Blocking.
+pub trait Backend: Send + Sync + 'static {
+    /// Creates the sandbox directory `<root>/<id>` and its namespaces.
+    fn create(&self, id: &str, spec: &SandboxSpec) -> Result<(), String>;
+    /// Removes the namespaces and the directory; a missing one is fine.
+    fn remove(&self, id: &str) -> Result<(), String>;
+}
+
+/// The Linux backend: the helper's sandbox mode.
+#[cfg(target_os = "linux")]
+impl Backend for nok_runtime::Sandboxes {
+    fn create(&self, id: &str, spec: &SandboxSpec) -> Result<(), String> {
+        nok_runtime::Sandboxes::create(self, id, spec).map_err(|e| e.to_string())
+    }
+
+    fn remove(&self, id: &str) -> Result<(), String> {
+        nok_runtime::Sandboxes::remove(self, id).map_err(|e| e.to_string())
+    }
+}
+
+/// For hosts that cannot make sandboxes (tests outside Linux, crictl tests
+/// without root): every create fails.
+#[derive(Debug, Default)]
+pub struct NoSandboxes;
+
+impl Backend for NoSandboxes {
+    fn create(&self, _id: &str, _spec: &SandboxSpec) -> Result<(), String> {
+        Err("this host cannot create sandboxes".to_owned())
+    }
+
+    fn remove(&self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+pub struct Pods {
+    root: PathBuf,
+    backend: Arc<dyn Backend>,
+    records: Mutex<BTreeMap<String, Record>>,
+}
+
+impl std::fmt::Debug for Pods {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pods").field("root", &self.root).finish()
+    }
+}
+
+impl Pods {
+    /// Finds the sandboxes of an earlier nokd under `root` and removes the
+    /// ones it left without a record.
+    pub fn open(root: impl Into<PathBuf>, backend: Arc<dyn Backend>) -> io::Result<Self> {
+        let root = root.into();
+        let found = record::scan(&root)?;
+        for id in &found.orphans {
+            match backend.remove(id) {
+                Ok(()) => tracing::info!("removed sandbox {id}, which had no record"),
+                Err(e) => tracing::warn!("cannot remove sandbox {id} without a record: {e}"),
+            }
+        }
+        if !found.records.is_empty() {
+            tracing::info!("{} sandboxes found", found.records.len());
+        }
+        let records = found
+            .records
+            .into_iter()
+            .map(|r| (r.id.clone(), r))
+            .collect();
+        Ok(Self {
+            root,
+            backend,
+            records: Mutex::new(records),
+        })
+    }
+
+    fn records(&self) -> MutexGuard<'_, BTreeMap<String, Record>> {
+        self.records.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub async fn run(&self, config: &PodSandboxConfig, handler: &str) -> Result<String, Status> {
+        let (spec, mut record) =
+            convert(config, handler).map_err(|e| Status::invalid_argument(e.to_string()))?;
+        if let Some(old) = self.records().values().find(|r| r.same_pod(&record)) {
+            return Err(Status::already_exists(format!(
+                "sandbox {} already runs this Pod attempt",
+                old.id
+            )));
+        }
+        record.id = new_id().map_err(|e| Status::internal(format!("sandbox ID: {e}")))?;
+        record.created_at = now();
+        let backend = Arc::clone(&self.backend);
+        let id = record.id.clone();
+        blocking(move || backend.create(&id, &spec)).await?;
+        if let Err(e) = record.save(&self.root) {
+            let backend = Arc::clone(&self.backend);
+            let id = record.id.clone();
+            let _ = blocking(move || backend.remove(&id)).await;
+            return Err(Status::internal(format!("save sandbox {}: {e}", record.id)));
+        }
+        tracing::info!(id = %record.id, pod = %format!("{}/{}", record.namespace, record.name), "sandbox created");
+        let id = record.id.clone();
+        self.records().insert(id.clone(), record);
+        Ok(id)
+    }
+
+    /// Marks the sandbox not ready. Its containers (WBS 3.8) and network
+    /// (WBS 3.6) stop here too. A missing sandbox is not an error.
+    pub fn stop(&self, id: &str) -> Result<(), Status> {
+        let mut records = self.records();
+        let Ok(id) = resolve(&records, id) else {
+            return Ok(());
+        };
+        let Some(record) = records.get_mut(&id) else {
+            return Ok(());
+        };
+        if record.state == SandboxState::NotReady {
+            return Ok(());
+        }
+        let mut stopped = record.clone();
+        stopped.state = SandboxState::NotReady;
+        stopped
+            .save(&self.root)
+            .map_err(|e| Status::internal(format!("save sandbox {id}: {e}")))?;
+        *record = stopped;
+        tracing::info!(%id, "sandbox stopped");
+        Ok(())
+    }
+
+    /// Unpins the namespaces and forgets the sandbox. A missing sandbox is
+    /// not an error.
+    pub async fn remove(&self, id: &str) -> Result<(), Status> {
+        let Ok(id) = resolve(&self.records(), id) else {
+            return Ok(());
+        };
+        let backend = Arc::clone(&self.backend);
+        let target = id.clone();
+        blocking(move || backend.remove(&target)).await?;
+        self.records().remove(&id);
+        tracing::info!(%id, "sandbox removed");
+        Ok(())
+    }
+
+    pub fn status(&self, id: &str) -> Result<Record, Status> {
+        let records = self.records();
+        let id = resolve(&records, id)?;
+        records
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("sandbox {id} not found")))
+    }
+
+    pub fn list(&self, filter: Option<&PodSandboxFilter>) -> Vec<PodSandbox> {
+        self.records()
+            .values()
+            .filter(|r| filter.is_none_or(|f| matches(r, f)))
+            .map(Record::to_cri)
+            .collect()
+    }
+
+    /// The sandbox directory root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+/// The full ID for `id`, which may be a unique prefix (as crictl allows).
+fn resolve(records: &BTreeMap<String, Record>, id: &str) -> Result<String, Status> {
+    if id.is_empty() {
+        return Err(Status::invalid_argument("no sandbox ID"));
+    }
+    if records.contains_key(id) {
+        return Ok(id.to_owned());
+    }
+    let mut found = records.keys().filter(|key| key.starts_with(id));
+    match (found.next(), found.next()) {
+        (Some(key), None) => Ok(key.clone()),
+        (Some(_), Some(_)) => Err(Status::invalid_argument(format!(
+            "sandbox ID prefix {id} is ambiguous"
+        ))),
+        (None, _) => Err(Status::not_found(format!("sandbox {id} not found"))),
+    }
+}
+
+fn matches(record: &Record, filter: &PodSandboxFilter) -> bool {
+    (filter.id.is_empty() || record.id.starts_with(&filter.id))
+        && filter
+            .state
+            .as_ref()
+            .is_none_or(|s| s.state == record.state.to_cri())
+        && filter
+            .label_selector
+            .iter()
+            .all(|(key, value)| record.labels.get(key) == Some(value))
+}
+
+async fn blocking<F>(work: F) -> Result<(), Status>
+where
+    F: FnOnce() -> Result<(), String> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(Status::internal(e)),
+        Err(e) => Err(Status::internal(format!("sandbox task: {e}"))),
+    }
+}
+
+/// 64 random hex digits, as other runtimes use.
+fn new_id() -> io::Result<String> {
+    let mut raw = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
+    Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+#[path = "pods_tests.rs"]
+mod tests;
