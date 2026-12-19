@@ -9,7 +9,11 @@
 //! <root>/<id>/upper    the container's writes
 //! <root>/<id>/work     overlayfs work directory
 //! <root>/<id>/rootfs   the overlay mount: the container's root
+//! <root>/<id>/lowers   its lowerdirs, for garbage collection (WBS 3.7)
 //! ```
+//!
+//! Hold [`crate::store::Store::gc_lock`] shared from unpacking the layers
+//! until [`Snapshotter::prepare`] returns.
 
 use std::fs;
 use std::io;
@@ -107,6 +111,9 @@ impl Snapshotter for Overlay {
         if is_mount_point(&rootfs)? {
             return Ok(rootfs);
         }
+        // Before the mount: garbage collection must never miss a layer in use.
+        crate::gc::write_lowers(&dir, lowers)
+            .map_err(io_error(dir.join(crate::gc::LOWERS).display()))?;
         // An image without layers still needs one lowerdir.
         let empty = dir.join("empty");
         let lowers: Vec<&Path> = if lowers.is_empty() {

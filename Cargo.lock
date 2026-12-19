@@ -747,7 +747,10 @@ dependencies = [
 name = "nok-cri"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "nok-common",
+ "nok-config",
+ "nok-image",
  "nok-runtime",
  "prost",
  "serde",

@@ -72,7 +72,7 @@ jobs:
           cargo xtask builder run cargo deny check all
           cargo xtask builder run cargo xtask build
           cargo xtask builder run cargo xtask proto --check
-      - name: CRI socket checked with crictl (WBS 3.1)
+      - name: CRI socket checked with crictl (WBS 3.1, 3.5, 3.7)
         timeout-minutes: 10
         run: cargo xtask test cri
       - name: Prune dangling images

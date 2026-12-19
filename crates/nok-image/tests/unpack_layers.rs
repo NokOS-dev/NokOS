@@ -10,7 +10,9 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use nok_image::digest::{Algorithm, Digest};
+use nok_image::gc;
 use nok_image::manifest::Descriptor;
+use nok_image::reference::Reference;
 use nok_image::store::{ImageRecord, Store};
 use nok_image::unpack::apply::Options;
 use nok_image::unpack::layers::{LayerError, Layers};
@@ -96,6 +98,26 @@ fn every_compression_unpacks_to_the_same_layer() {
 }
 
 #[test]
+fn retain_keeps_named_and_used_layers() {
+    let (_dir, store, layers) = setup("retain");
+    let mut unpacked = Vec::new();
+    for name in ["named", "used", "unused"] {
+        let tar = Tar::new().file(name, b"1").finish();
+        let (layer, diff_id) = put_layer(&store, TAR, &tar);
+        layers.unpack(&store, &layer, &diff_id).unwrap();
+        unpacked.push(diff_id);
+    }
+    let keep = std::collections::HashSet::from([unpacked[0].clone()]);
+    let in_use = std::collections::HashSet::from([layers.path(&unpacked[1])]);
+    let removed = layers.retain(&keep, &in_use).unwrap();
+    assert_eq!(removed.count, 1);
+    assert!(layers.contains(&unpacked[0]));
+    assert!(layers.contains(&unpacked[1]));
+    assert!(!layers.contains(&unpacked[2]));
+    assert!(!layers.path(&unpacked[2]).exists());
+}
+
+#[test]
 fn a_wrong_diff_id_leaves_nothing() {
     let (_dir, store, layers) = setup("diff-id");
     let tar = Tar::new().file("a", b"1").finish();
@@ -153,23 +175,36 @@ fn an_image_gives_its_lowerdirs_bottom_first() {
     let (_dir, store, layers) = setup("image");
     let bottom = Tar::new().file("etc/os", b"bottom").finish();
     let top = Tar::new().file("etc/os", b"top").finish();
-    let (l1, d1) = put_layer(&store, GZIP, &bottom);
-    let (l2, d2) = put_layer(&store, ZSTD, &top);
+    let l1 = put_layer(&store, GZIP, &bottom);
+    let l2 = put_layer(&store, ZSTD, &top);
+    let (d1, d2) = (l1.1.clone(), l2.1.clone());
+    let record = put_image(&store, &[l1, l2]);
+    let lowers = layers.unpack_image(&store, &record).unwrap();
+    assert_eq!(lowers, [layers.path(&d1), layers.path(&d2)]);
+    assert_eq!(fs::read(lowers[1].join("etc/os")).unwrap(), b"top");
+}
+
+/// Stores the config and manifest of an image of `layers`; its record.
+fn put_image(store: &Store, layers: &[(Descriptor, Digest)]) -> ImageRecord {
+    let diff_ids: Vec<String> = layers.iter().map(|(_, d)| format!("\"{d}\"")).collect();
     let config = format!(
-        r#"{{"architecture":"amd64","os":"linux","rootfs":{{"type":"layers","diff_ids":["{d1}","{d2}"]}}}}"#
+        r#"{{"architecture":"amd64","os":"linux","rootfs":{{"type":"layers","diff_ids":[{}]}}}}"#,
+        diff_ids.join(",")
     );
-    let layer = |l: &Descriptor| {
-        format!(
-            r#"{{"mediaType":"{}","digest":"{}","size":{}}}"#,
-            l.media_type, l.digest, l.size
-        )
-    };
+    let descriptors: Vec<String> = layers
+        .iter()
+        .map(|(l, _)| {
+            format!(
+                r#"{{"mediaType":"{}","digest":"{}","size":{}}}"#,
+                l.media_type, l.digest, l.size
+            )
+        })
+        .collect();
     let manifest = format!(
-        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{}","size":{}}},"layers":[{},{}]}}"#,
+        r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{}","size":{}}},"layers":[{}]}}"#,
         sha(config.as_bytes()),
         config.len(),
-        layer(&l1),
-        layer(&l2)
+        descriptors.join(",")
     );
     store
         .put(&sha(config.as_bytes()), config.as_bytes())
@@ -177,14 +212,54 @@ fn an_image_gives_its_lowerdirs_bottom_first() {
     store
         .put(&sha(manifest.as_bytes()), manifest.as_bytes())
         .unwrap();
-    let record = ImageRecord {
+    ImageRecord {
         reference: "example.test/app:1".to_owned(),
         top: sha(manifest.as_bytes()),
         top_media_type: "application/vnd.oci.image.manifest.v1+json".to_owned(),
         manifest: sha(manifest.as_bytes()),
         config: sha(config.as_bytes()),
-    };
-    let lowers = layers.unpack_image(&store, &record).unwrap();
-    assert_eq!(lowers, [layers.path(&d1), layers.path(&d2)]);
-    assert_eq!(fs::read(lowers[1].join("etc/os")).unwrap(), b"top");
+    }
+}
+
+#[test]
+fn gc_removes_what_no_name_or_container_uses() {
+    let (dir, store, layers) = setup("gc");
+    let shared = put_layer(&store, TAR, &Tar::new().file("shared", b"1").finish());
+    let own = put_layer(&store, TAR, &Tar::new().file("own", b"2").finish());
+    let used = put_layer(&store, TAR, &Tar::new().file("used", b"3").finish());
+    let kept = put_image(&store, std::slice::from_ref(&shared));
+    let dropped = put_image(&store, &[shared.clone(), own.clone(), used.clone()]);
+    let app = Reference::parse("example.test/app:1").unwrap();
+    let old = Reference::parse("example.test/old:1").unwrap();
+    store.set_ref(&app, kept.clone()).unwrap();
+    store.set_ref(&old, dropped.clone()).unwrap();
+    layers.unpack_image(&store, &dropped).unwrap();
+    // A container still runs on the third layer.
+    let containers = dir.0.join("containers");
+    fs::create_dir_all(containers.join("c1")).unwrap();
+    gc::write_lowers(&containers.join("c1"), &[layers.path(&used.1)]).unwrap();
+
+    let nothing = gc::collect(&store, &layers, &containers).unwrap();
+    assert_eq!((nothing.blobs.count, nothing.layers.count), (0, 0));
+
+    store.remove_ref(&old).unwrap();
+    let collected = gc::collect(&store, &layers, &containers).unwrap();
+    // The old manifest, its config and two layer blobs; one layer directory.
+    assert_eq!(collected.blobs.count, 4);
+    assert_eq!(collected.layers.count, 1);
+    for digest in [&kept.manifest, &kept.config, &shared.0.digest] {
+        assert!(store.contains(digest), "{digest}");
+    }
+    assert!(!store.contains(&dropped.manifest));
+    assert!(!store.contains(&own.0.digest));
+    assert!(layers.contains(&shared.1));
+    assert!(layers.contains(&used.1));
+    assert!(!layers.contains(&own.1));
+
+    // A container that does not say what it uses keeps every layer.
+    fs::create_dir_all(containers.join("old")).unwrap();
+    fs::remove_dir_all(containers.join("c1")).unwrap();
+    let kept_all = gc::collect(&store, &layers, &containers).unwrap();
+    assert!(kept_all.layers_kept);
+    assert!(layers.contains(&used.1));
 }

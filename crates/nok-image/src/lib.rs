@@ -18,11 +18,15 @@
 //! that cannot be escaped, with whiteouts in overlayfs form, and `snapshot`
 //! (Linux) mounts them for a container with overlayfs (ADR-005).
 //!
+//! WBS 3.7 (#105): [`gc`] removes the blobs and layers that no image name
+//! and no container uses.
+//!
 //! The parsers take bytes and return a `Result`, never panic, and are the
 //! fuzzing entry points of WBS 2.7.
 
 pub mod config;
 pub mod digest;
+pub mod gc;
 pub mod limits;
 pub mod manifest;
 pub mod platform;
