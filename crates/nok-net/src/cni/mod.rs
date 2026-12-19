@@ -9,3 +9,5 @@ pub mod result;
 
 #[cfg(test)]
 mod config_tests;
+#[cfg(test)]
+mod result_tests;
