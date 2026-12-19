@@ -3,6 +3,10 @@
 //! The protocol code is generated from `proto/` by `cargo xtask proto` and
 //! committed, so that building does not need protoc.
 
+pub mod runtime;
+
+pub use runtime::Runtime;
+
 /// CRI v1 (`runtime.v1`), from cri-api v0.37.4. Every RPC that is not
 /// implemented answers `Unimplemented`.
 #[allow(clippy::all, missing_debug_implementations)]
