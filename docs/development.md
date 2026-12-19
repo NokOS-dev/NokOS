@@ -84,6 +84,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 | `cargo xtask disk` | 동작 (WBS 1.9): GPT 디스크 이미지와 GPL 소스(`sources/`), `SHA256SUMS`. `--qcow2`는 qcow2 사본, `--check`는 두 번 만들어 바이트 비교. 빌더 안에서 실행 | - |
 | `cargo xtask ovmf` | 동작 (WBS 1.9): 빌더 이미지의 고정 OVMF를 `target/ovmf`로 복사(시험 전용). 빌더 안에서 실행 | - |
 | `cargo xtask e2fsprogs` | 동작 (WBS 1.8): 빌더 이미지의 mke2fs, e2fsck, resize2fs를 `target/e2fsprogs`로 복사. 빌더 안에서 실행 | - |
+| `cargo xtask kubelet` | 동작 (WBS 3.9): 고정한 소스와 Go로 kubelet을 CGO 없이 빌드해 `target/kubelet`에 둠(결과 sha256 검사, `NOK_CACHE_DIR`에 캐시). `--compare`는 공식 빌드 크기 비교. 서버(Linux x86_64)에서 빌더 밖에서만 | - (서버 kvm.yml에서 실행) |
 | `cargo xtask proto` | 동작: 관리 API와 CRI(`crates/nok-cri/proto/README.md`)의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
 | `cargo xtask builder image / run` | 동작. `--fuzz`는 퍼징 이미지 | - |
 | `cargo xtask fuzz build / run / cmin` | 동작 (WBS 2.7): 퍼징 이미지 안에서 실행 | - |
@@ -130,6 +131,17 @@ registries:                      # 선택 (WBS 2.13)
   mirrors: {docker.io: ["https://mirror.example.com"]}
   insecure: ["10.0.0.9:5000"]
   auth: {ghcr.io: {username: bot, password: "..."}}
+cluster:                         # 선택 (WBS 3.9, ADR-021). 있으면 hostname 필수
+  server: https://10.0.0.1:6443
+  ca: |                          # 클러스터 CA 인증서(PEM)
+    -----BEGIN CERTIFICATE-----
+    ...
+    -----END CERTIFICATE-----
+  bootstrap_token: abcdef.0123456789abcdef
+  dns: [10.96.0.10]              # 선택: clusterDNS
+  domain: cluster.local          # 선택
+  labels: {nokos.dev/pool: a}    # 선택
+  taints: [{key: dedicated, value: gpu, effect: NoSchedule}]   # 선택
 ```
 
 ```sh
@@ -321,6 +333,20 @@ pause 프로세스 없이 namespace 파일을 bind mount해 고정합니다(ADR-
 - **거부:** shareProcessNamespace(PID `POD`, 아직 지원 안 함), user namespace, TARGET 모드, 평범한 절대 경로가 아닌 `cgroup_parent`, namespace에 속하지 않거나 그 namespace가 호스트 것인 sysctl.
 - **아직 없는 것:** 컨테이너 합류(3.8), CNI 네트워크와 Pod IP(3.6). `cgroup_parent`는 기록만 하고 3.8에서 씁니다.
 - **시험:** `cargo xtask test vm`의 `runtime` 사례(`sandbox`, `sandbox host and failure`). 단위 시험은 가짜 백엔드로 RPC 동작을 확인합니다.
+
+### kubelet (WBS 3.9)
+
+rootfs의 `/usr/bin/kubelet`은 공식 소스를 CGO 없이 빌드한 정적 바이너리입니다(ADR-019). 머신 설정에 `cluster:`가 있을 때만 뜹니다(ADR-021).
+
+| 단계 | 누가 | 무엇을 |
+|---|---|---|
+| 1 | nokd | 설정을 읽은 뒤 `/etc/kubernetes/pki/ca.crt`, `/run/nok/kubelet/bootstrap-kubeconfig`(0600, 토큰), `/run/nok/kubelet/config.json`(KubeletConfiguration), 마지막으로 `/run/nok/kubelet/args`를 씀. 로그: `kubelet settings written` |
+| 2 | nok-init | `args`가 생길 때까지 2초마다 확인(`kubelet waits for /run/nok/kubelet/args`를 한 번 남김). 생기면 그 줄들을 인자로 kubelet 시작. 죽으면 nokd처럼 재시작, 종료 때는 nokd보다 먼저 멈춤 |
+| 3 | kubelet | CRI 소켓 `/run/nok/cri.sock`에 붙어 `RuntimeConfig`(cgroupfs)·`Version`·`Status`를 부름. 부트스트랩 토큰으로 클라이언트 인증서를 받아 `/etc/kubernetes/kubelet.conf`·`/var/lib/kubelet/pki`(STATE)에 둠 |
+
+- KubeletConfiguration에 `cgroupDriver`는 없습니다. 런타임이 `RuntimeConfig`로 알립니다.
+- 인증서를 5분 안에 받지 못하면 kubelet이 끝나고 nok-init이 다시 띄웁니다.
+- **시험:** `cargo xtask test vm`의 `disk-kubelet` 사례. 없는 API 서버 주소로 설정하고, kubelet이 세 RPC를 부르는 로그와 토큰이 콘솔에 없는지 확인합니다. 클러스터 합류(노드 Ready)는 3.10입니다.
 
 ### 보안 기본값 (WBS 2.10)
 

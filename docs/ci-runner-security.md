@@ -114,6 +114,21 @@ rootfs의 `/usr/libexec/cni`에 들어가는 bridge·host-local·portmap(#94 결
 | 시험 VM | `cni` 사례가 같은 플러그인을 initramfs에 넣어 실행. VM은 인터넷에 나가지 않음 |
 | 버전 바꾸기 | `cni.rs`의 URL·sha256을 PR로 바꿈. 릴리스 페이지의 다이제스트와 대조 |
 
+### 4.3 kubelet 소스와 Go 툴체인 (WBS 3.9, ADR-019)
+
+rootfs의 `/usr/bin/kubelet`은 `cargo xtask kubelet`이 러너(빌더 밖)에서 소스로 빌드합니다. 빌드 결과가 OS 이미지에 들어가므로 입력과 결과를 모두 해시로 고정합니다.
+
+| 항목 | 내용 |
+|---|---|
+| 받는 곳 | `dl.k8s.io/v1.37.4/kubernetes-src.tar.gz`, `go.dev/dl/go1.26.11.linux-amd64.tar.gz` (익명, HTTPS, `curl --proto =https`). `--compare`일 때만 공식 바이너리 `dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubelet`. 자격 증명·시크릿 없음 |
+| 고정 | 세 파일의 sha256과 **빌드 결과의 sha256**을 `xtask/src/kubelet.rs`에 고정. 결과가 다르면 실패(재현성 검사) |
+| 빌드 | Go를 `GOFLAGS=-mod=vendor GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOENV=off`로 실행: 소스에 든 vendor만 쓰고 네트워크에 나가지 않음. `CGO_ENABLED=0`이라 C 컴파일러를 쓰지 않음 |
+| 작업 디렉터리 | `target/kubelet-build`(소스·Go 캐시, 수 GB). 빌드가 끝나면 지움 |
+| 캐시 위치 | 받은 파일은 `$NOK_CACHE_DIR/`에, 빌드 결과와 고지문은 `$NOK_CACHE_DIR/kubelet-v1.37.4-linux-amd64/`에. 결과의 sha256이 맞으면 빌드를 건너뜀 |
+| 결과 | `target/kubelet/x86_64/`에 `kubelet`, Kubernetes `LICENSE`, Go `LICENSE`. 빌더 안의 `cargo xtask rootfs`가 여기서 읽음 |
+| 노트북 | Linux x86_64가 아니면 실행을 거절함(x86_64 빌드는 서버에서만) |
+| 버전 바꾸기 | `kubelet.rs`의 버전·커밋과 해시 네 개(소스, Go, 공식 바이너리, 빌드 결과)를 PR로 바꿈. CRI proto도 같은 태그로(ADR-019) |
+
 ## 5. 나중에 검토할 것
 
 - **일회용(ephemeral) 러너**: `config.sh --ephemeral`로 작업 하나마다 러너를 새로 등록합니다. 작업 사이에 남는 상태를 없앨 수 있지만, 재등록 자동화(토큰 발급)가 필요합니다. 외부 기여자를 받기 시작하면 도입을 검토합니다.
