@@ -88,12 +88,19 @@ pub fn env(command: Command, attachment: Option<&Attachment>, path: &str) -> Vec
 }
 
 /// `K=V;K2=V2`. Pairs that would break the format are left out.
+/// `IgnoreUnknown=1` comes first, as containerd sends it: plugins refuse
+/// keys they do not know (such as `K8S_POD_NAME` for bridge) without it.
 fn cni_args(args: &[(String, String)]) -> String {
-    args.iter()
+    let pairs: Vec<String> = args
+        .iter()
         .filter(|(k, v)| !k.is_empty() && !k.contains(['=', ';']) && !v.contains(';'))
+        .filter(|(k, _)| k != "IgnoreUnknown")
         .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join(";")
+        .collect();
+    if pairs.is_empty() {
+        return String::new();
+    }
+    format!("IgnoreUnknown=1;{}", pairs.join(";"))
 }
 
 #[cfg(test)]
@@ -173,7 +180,7 @@ mod tests {
         assert_eq!(get("CNI_IFNAME"), Some("eth0"));
         assert_eq!(
             get("CNI_ARGS"),
-            Some("K8S_POD_NAMESPACE=default;K8S_POD_NAME=web")
+            Some("IgnoreUnknown=1;K8S_POD_NAMESPACE=default;K8S_POD_NAME=web")
         );
         let status = env(Command::Status, Some(&a), "/p");
         assert_eq!(status.len(), 2);
