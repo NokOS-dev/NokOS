@@ -440,8 +440,19 @@ async fn cri(images: CriImages, stopping: watch::Receiver<bool>) {
             return;
         }
     };
+    let containers = match nok_cri::containers::Containers::open(
+        nok_cri::containers::record::ROOT,
+        Arc::new(nok_cri::containers::NoContainers),
+        Arc::clone(&pods),
+    ) {
+        Ok(containers) => Arc::new(containers),
+        Err(e) => {
+            tracing::error!("CRI server failed: containers: {e:#}");
+            return;
+        }
+    };
     let path = std::path::Path::new(nok_cri::SOCKET);
-    let runtime = nok_cri::Runtime::new(pods);
+    let runtime = nok_cri::Runtime::new(pods, containers);
     #[cfg(target_os = "linux")]
     let served = match images {
         Some(images) => nok_cri::serve(path, runtime, images, stopping).await,

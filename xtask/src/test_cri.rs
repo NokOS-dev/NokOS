@@ -155,7 +155,14 @@ pub fn run() -> Result<()> {
                 work.join("sandboxes"),
                 Arc::new(nok_cri::sandbox::NoSandboxes),
             )?;
-            let runtime_service = nok_cri::Runtime::new(Arc::new(pods));
+            let pods = Arc::new(pods);
+            // Nor containers; listing them still works.
+            let containers = nok_cri::containers::Containers::open(
+                work.join("containers-records"),
+                Arc::new(nok_cri::containers::NoContainers),
+                Arc::clone(&pods),
+            )?;
+            let runtime_service = nok_cri::Runtime::new(pods, Arc::new(containers));
             let images = images(&work, &registry)?;
             runtime.block_on(nok_cri::serve(&socket, runtime_service, images, stopping))?;
             Ok(())
