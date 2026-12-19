@@ -14,7 +14,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 
 use crate::vm::Arch;
-use crate::{cni, e2fsprogs, kernel, util};
+use crate::{cni, e2fsprogs, kernel, kubelet, util};
 
 /// OS binaries in `/usr/bin`; nokctl runs on the operator's machine.
 /// nok-mount comes with the nok-state package.
@@ -127,6 +127,9 @@ pub fn make(arch: Arch, out: &Path) -> Result<()> {
     let _ = fs::remove_file(&image);
     util::run(mkfs(&image, &staging))?;
     fs::write(out.join(MANIFEST), manifest)?;
+    // For the image size targets: the CI log keeps it.
+    let size = fs::metadata(&image)?.len();
+    println!("{IMAGE}: {size} bytes ({:.1} MiB)", size as f64 / 1048576.0);
     Ok(())
 }
 
@@ -215,6 +218,14 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
         "usr/share/licenses/cni-plugins/LICENSE".to_owned(),
         file(cni.join(cni::LICENSE), 0o644),
     ));
+    // kubelet built without cgo, supervised by nok-init (ADR-019, WBS 3.9).
+    let kubelet = kubelet::dir().join(arch.name());
+    for dir in ["usr/share/licenses/kubernetes", "usr/share/licenses/go"] {
+        entries.push((dir.to_owned(), Entry::Dir));
+    }
+    for (name, path, mode) in kubelet::FILES {
+        entries.push(((*path).to_owned(), file(kubelet.join(name), *mode)));
+    }
     entries.push((
         "etc/os-release".to_owned(),
         Entry::File {
@@ -310,6 +321,25 @@ mod tests {
             "usr/share/licenses/cni-plugins/LICENSE",
         ] {
             assert!(paths.contains(&p), "{p}");
+        }
+    }
+
+    #[test]
+    fn kubelet_and_its_notices_are_there() {
+        let entries = entries(Arch::X86_64, Path::new("linux")).unwrap();
+        let find = |path: &str| entries.iter().find(|(p, _)| p == path).map(|(_, e)| e);
+        assert!(matches!(
+            find("usr/bin/kubelet"),
+            Some(Entry::File { mode: 0o755, .. })
+        ));
+        for notice in [
+            "usr/share/licenses/kubernetes/LICENSE",
+            "usr/share/licenses/go/LICENSE",
+        ] {
+            assert!(
+                matches!(find(notice), Some(Entry::File { mode: 0o644, .. })),
+                "{notice}"
+            );
         }
     }
 
