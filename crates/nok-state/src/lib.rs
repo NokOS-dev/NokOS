@@ -13,6 +13,7 @@ pub mod crc;
 pub mod disk;
 pub mod ext4;
 pub mod gpt;
+pub mod mount_cmd;
 
 /// Exit codes of the `nok-state` program. nok-init has its own copy.
 pub mod exit {
