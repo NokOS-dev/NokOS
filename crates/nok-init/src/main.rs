@@ -51,14 +51,25 @@ mod system;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod vault;
 
-/// Started in this order.
+/// Started in this order and stopped in the reverse order. kubelet starts
+/// once nokd has written its arguments, which it does only when the machine
+/// joins a cluster (ADR-021); it finds the CRI socket on its own.
 #[cfg(target_os = "linux")]
-const SERVICES: &[supervisor::Spec] = &[supervisor::Spec {
-    name: "nokd",
-    path: "/usr/bin/nokd",
-    vault: true,
-    args: None,
-}];
+const SERVICES: &[supervisor::Spec] = &[
+    supervisor::Spec {
+        name: "nokd",
+        path: "/usr/bin/nokd",
+        vault: true,
+        args: None,
+    },
+    supervisor::Spec {
+        name: "kubelet",
+        path: "/usr/bin/kubelet",
+        vault: false,
+        // nokd's `kubelet::ARGS`.
+        args: Some("/run/nok/kubelet/args"),
+    },
+];
 
 /// Descriptors nok-init may hold: the vault's ([`vault::MAX_TOTAL_FDS`])
 /// with room to spare. Services inherit the limit.
