@@ -362,3 +362,199 @@ fn propagation(word: &str) -> Option<Propagation> {
     };
     Some(Propagation { kind, recursive })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn program_comes_from_the_file_name() {
+        assert_eq!(program("/usr/bin/mount"), Some(Program::Mount));
+        assert_eq!(program("umount"), Some(Program::Umount));
+        assert_eq!(program("/usr/bin/nok-mount"), None);
+    }
+
+    #[test]
+    fn tmpfs_for_a_secret_volume() {
+        let steps = mount(&args("-t tmpfs -o size=1048576,nosuid,nodev tmpfs /v")).unwrap();
+        assert_eq!(
+            steps,
+            [Step::Mount {
+                source: "tmpfs".into(),
+                target: "/v".into(),
+                fstype: "tmpfs".into(),
+                flags: Flags(Flags::NOSUID.0 | Flags::NODEV.0),
+                data: "size=1048576".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn read_only_bind_is_a_bind_then_a_remount() {
+        let steps = mount(&args("-o bind,ro /a /b")).unwrap();
+        assert_eq!(
+            steps,
+            [
+                Step::Bind {
+                    source: "/a".into(),
+                    target: "/b".into(),
+                    recursive: false,
+                },
+                Step::Remount {
+                    target: "/b".into(),
+                    bind: true,
+                    flags: Flags::RDONLY,
+                    data: String::new(),
+                },
+            ]
+        );
+        // A bind alone needs one call.
+        assert_eq!(mount(&args("--bind /a /b")).unwrap().len(), 1);
+        assert_eq!(
+            mount(&args("--rbind /a /b")).unwrap(),
+            [Step::Bind {
+                source: "/a".into(),
+                target: "/b".into(),
+                recursive: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn kubelet_remounts_a_bind_read_only() {
+        let steps = mount(&args("-t ext4 -o bind,remount,ro /a /b")).unwrap();
+        assert_eq!(
+            steps,
+            [Step::Remount {
+                target: "/b".into(),
+                bind: true,
+                flags: Flags::RDONLY,
+                data: String::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn propagation_alone_or_after_a_mount() {
+        assert_eq!(
+            mount(&args("--make-rshared /")).unwrap(),
+            [Step::Propagate {
+                target: "/".into(),
+                propagation: Propagation {
+                    kind: PropagationKind::Shared,
+                    recursive: true,
+                },
+            }]
+        );
+        let steps = mount(&args("-o bind,slave /a /b")).unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(matches!(
+            steps[1],
+            Step::Propagate {
+                propagation: Propagation {
+                    kind: PropagationKind::Slave,
+                    recursive: false
+                },
+                ..
+            }
+        ));
+        assert!(mount(&args("-o shared,private /a")).is_err());
+        assert!(mount(&args("--make-ro /a")).is_err());
+    }
+
+    #[test]
+    fn value_forms_and_later_words_win() {
+        let joined = mount(&args("-ttmpfs -oro,rw,noexec --options=mode=0755 tmpfs /t")).unwrap();
+        let spaced = mount(&args("--types tmpfs -o noexec -o mode=0755 tmpfs /t")).unwrap();
+        assert_eq!(joined, spaced);
+        assert_eq!(
+            joined,
+            [Step::Mount {
+                source: "tmpfs".into(),
+                target: "/t".into(),
+                fstype: "tmpfs".into(),
+                flags: Flags::NOEXEC,
+                data: "mode=0755".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn fstab_words_are_dropped_and_flags_from_short_options() {
+        let steps = mount(&args("-n -r -t ext4 -o defaults,nofail,x-a=b /dev/vdb /m")).unwrap();
+        assert_eq!(
+            steps,
+            [Step::Mount {
+                source: "/dev/vdb".into(),
+                target: "/m".into(),
+                fstype: "ext4".into(),
+                flags: Flags::RDONLY,
+                data: String::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn double_dash_ends_options() {
+        let steps = mount(&args("--bind -- -a -b")).unwrap();
+        assert_eq!(
+            steps,
+            [Step::Bind {
+                source: "-a".into(),
+                target: "-b".into(),
+                recursive: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn forms_it_does_not_take() {
+        for line in [
+            "",
+            "-a",
+            "/only-target",
+            "/dev/vdb /m",
+            "-t",
+            "-t ext4 a b c",
+            "--bind /b",
+            "--fake /a /b",
+            "-L label /m",
+        ] {
+            assert!(mount(&args(line)).is_err(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn umount_forms() {
+        assert_eq!(
+            umount(&args("/v")).unwrap(),
+            [Step::Unmount {
+                target: "/v".into(),
+                lazy: false,
+                force: false,
+            }]
+        );
+        assert_eq!(
+            umount(&args("-l -f /a /b")).unwrap(),
+            [
+                Step::Unmount {
+                    target: "/a".into(),
+                    lazy: true,
+                    force: true,
+                },
+                Step::Unmount {
+                    target: "/b".into(),
+                    lazy: true,
+                    force: true,
+                },
+            ]
+        );
+        assert!(umount(&args("")).is_err());
+        assert!(umount(&args("-a")).is_err());
+        assert!(umount(&args("-R /a")).is_err());
+    }
+}
