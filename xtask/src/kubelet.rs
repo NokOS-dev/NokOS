@@ -42,8 +42,9 @@ const OFFICIAL: Pinned = Pinned {
     sha256: "a5ff029af81e589483737d40bf1e1a755bdee0cc84eebddcb270999cfbe209cf",
     file: "kubelet-v1.37.4-linux-amd64.official",
 };
-/// What the build gives (first seen in the 3.3 spike as d10184d417c53f77).
-const BUILT_SHA256: &str = "d10184d417c53f77000000000000000000000000000000000000000000000000";
+/// What the build gives: the same bytes in the 3.3 spike (in the builder)
+/// and on the runner.
+const BUILT_SHA256: &str = "d10184d417c53f7714aa84d984fb9e0a0d61a886f0ca2a65dc9e40ba9566a621";
 /// The tags of the official build; others change the size a lot (3.3).
 const TAGS: &str = "selinux,notest,grpcnotrace";
 
