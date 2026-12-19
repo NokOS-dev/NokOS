@@ -273,6 +273,28 @@ fn cri_log() -> Vec<Vec<u8>> {
     .to_vec()
 }
 
+/// CNI configurations as flannel and the plugin documentation write them.
+fn cni_config() -> Vec<Vec<u8>> {
+    [
+        r#"{"name":"cbr0","cniVersion":"0.3.1","plugins":[{"type":"flannel","delegate":{"hairpinMode":true,"isDefaultGateway":true}},{"type":"portmap","capabilities":{"portMappings":true}}]}"#,
+        r#"{"name":"nok","cniVersion":"1.0.0","cniVersions":["1.0.0","1.1.0"],"disableCheck":"true","plugins":[{"type":"bridge","bridge":"cni0","ipam":{"type":"host-local","ranges":[[{"subnet":"10.88.0.0/16"}]]}}]}"#,
+        r#"{"name":"single","cniVersion":"0.4.0","type":"bridge","bridge":"cni0"}"#,
+    ]
+    .map(|s| s.as_bytes().to_vec())
+    .to_vec()
+}
+
+/// Results of bridge and host-local, and a plugin error.
+fn cni_result() -> Vec<Vec<u8>> {
+    [
+        r#"{"cniVersion":"1.0.0","interfaces":[{"name":"cni0","mac":"aa:bb:cc:00:00:01"},{"name":"eth0","sandbox":"/run/netns/p"}],"ips":[{"address":"10.88.0.5/16","gateway":"10.88.0.1","interface":1}],"routes":[{"dst":"0.0.0.0/0","gw":"10.88.0.1"}],"dns":{"nameservers":["10.96.0.10"]}}"#,
+        r#"{"cniVersion":"0.3.1","ips":[{"version":"6","address":"fd00::5/64"}]}"#,
+        r#"{"cniVersion":"1.0.0","code":7,"msg":"invalid config","details":"x"}"#,
+    ]
+    .map(|s| s.as_bytes().to_vec())
+    .to_vec()
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -298,5 +320,7 @@ fn main() -> io::Result<()> {
     write(dir, "cgroup_stats", cgroup_stats())?;
     write(dir, "machine_config", machine_config())?;
     write(dir, "cri_log", cri_log())?;
+    write(dir, "cni_config", cni_config())?;
+    write(dir, "cni_result", cni_result())?;
     Ok(())
 }
