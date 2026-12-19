@@ -868,6 +868,7 @@ dependencies = [
  "nok-api",
  "nok-common",
  "nok-config",
+ "nok-cri",
  "nok-image",
  "nok-net",
  "nok-runtime",
