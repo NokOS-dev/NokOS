@@ -3,6 +3,7 @@
 //! Node network (docs/plan.md §5.7): loopback, one network card with DHCPv4 or
 //! static settings, resolv.conf, and the clock (SNTP).
 
+pub mod cni;
 pub mod config;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod lease;
