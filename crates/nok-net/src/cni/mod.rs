@@ -5,6 +5,8 @@
 //! the plugins is Linux only.
 
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod exec;
 pub mod invoke;
 pub mod result;
 
