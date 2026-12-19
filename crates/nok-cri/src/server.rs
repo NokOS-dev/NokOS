@@ -216,7 +216,10 @@ mod tests {
         let (stop, stopping) = watch::channel(false);
         let server = tokio::spawn({
             let path = path.clone();
-            async move { serve(&path, Runtime::new(), NoImages, stopping).await }
+            async move {
+                let runtime = crate::runtime::tests::test_runtime();
+                serve(&path, runtime, NoImages, stopping).await
+            }
         });
         for _ in 0..100 {
             if path.exists() {
