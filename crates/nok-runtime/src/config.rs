@@ -576,6 +576,17 @@ impl Config {
         self.linux.namespaces.iter().any(|ns| ns.typ == typ)
     }
 
+    /// The propagation of the container's root: `rslave` when a bind mount
+    /// asks for it, so that its source still receives the host's mounts
+    /// (runc's `rootfsPropagation`).
+    pub fn root_propagation(&self) -> Propagation {
+        self.mounts
+            .iter()
+            .filter_map(|m| m.options().ok()?.propagation)
+            .max()
+            .unwrap_or(Propagation::Private)
+    }
+
     /// Whether the container gets a new namespace of this type.
     pub fn creates(&self, typ: NamespaceType) -> bool {
         self.linux
@@ -606,8 +617,21 @@ pub struct MountOptions {
     pub bind: bool,
     /// `rbind`: submounts too.
     pub recursive: bool,
+    /// Bind mounts only: how mounts below propagate (always recursive).
+    pub propagation: Option<Propagation>,
     /// `key=value` and other filesystem options, joined by commas.
     pub data: String,
+}
+
+/// Mount propagation of a bind mount (CRI `MountPropagation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Propagation {
+    /// `rprivate`: nothing propagates (the default).
+    Private,
+    /// `rslave`: mounts on the host appear in the container. `rshared`
+    /// (both ways) is refused: the root would have to be shared, which
+    /// `pivot_root` does not allow without more work (#108).
+    Slave,
 }
 
 /// Filesystem types a mount may name, besides bind mounts.
@@ -632,6 +656,9 @@ impl Mount {
                 _ => return Err(self.fail("a bind mount needs an absolute source without ..")),
             }
         } else {
+            if options.propagation == Some(Propagation::Slave) {
+                return Err(self.fail("propagation is for bind mounts"));
+            }
             match self.typ.as_deref() {
                 Some(t) if FILESYSTEMS.contains(&t) => {}
                 Some(t) => return Err(self.fail(format!("filesystem type {t:?} is not supported"))),
@@ -658,7 +685,9 @@ impl Mount {
                 "noexec" => o.noexec = true,
                 "noatime" => o.noatime = true,
                 "strictatime" => o.strictatime = true,
-                "relatime" | "suid" | "dev" | "exec" | "private" | "rprivate" => {}
+                "relatime" | "suid" | "dev" | "exec" => {}
+                "private" | "rprivate" => o.propagation = Some(Propagation::Private),
+                "slave" | "rslave" => o.propagation = Some(Propagation::Slave),
                 "bind" => o.bind = true,
                 "rbind" => {
                     o.bind = true;
@@ -941,7 +970,23 @@ mod tests {
         };
         let o = bind.options().unwrap();
         assert!(o.bind && o.recursive && o.readonly);
+        assert_eq!(o.propagation, None);
         assert_eq!(bind.check(), Ok(()));
+
+        let mut c = config();
+        assert_eq!(c.root_propagation(), Propagation::Private);
+        for (option, propagation) in [
+            ("rprivate", Propagation::Private),
+            ("rslave", Propagation::Slave),
+        ] {
+            let mut shared = bind.clone();
+            shared.options.push(option.to_owned());
+            assert_eq!(shared.options().unwrap().propagation, Some(propagation));
+            assert_eq!(shared.check(), Ok(()));
+            c.mounts.push(shared);
+            // The root follows the widest propagation, as runc.
+            assert_eq!(c.root_propagation(), propagation);
+        }
     }
 
     #[test]
