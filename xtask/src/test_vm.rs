@@ -60,11 +60,13 @@ const SUPERVISED: &[&str] = &[
     "supervised: run 3, 0 zombies",
 ];
 
-/// Messages when the real nokd is asked to stop by a reboot.
+/// Messages when the real nokd is asked to stop by a reboot. The CRI server
+/// says it stopped only if it served its socket.
 const NOKD_STOPS: &[&str] = &[
     "shutdown: Reboot requested",
     "shutdown: stopping nokd",
     "nokd stopping",
+    "CRI server stopped",
     "nokd stopped",
     "shutdown: nokd exited with code 0",
     "shutdown: all processes ended",
@@ -723,6 +725,7 @@ const DISK_NOKD_STOPS: &[&str] = &[
     "shutdown: Reboot requested",
     "shutdown: stopping nokd",
     "nokd stopping",
+    "CRI server stopped",
     "nokd stopped",
     "shutdown: nokd exited with code 0",
     "shutdown: all processes ended",
@@ -793,6 +796,7 @@ pub(crate) const FORBIDDEN: &[&str] = &[
     "Kernel panic",
     "panicked at",
     "shutdown: still running",
+    "CRI server failed",
     // The initramfs boots must never try the built-in root=.
     "Waiting for root device",
     "Cannot open root device",
