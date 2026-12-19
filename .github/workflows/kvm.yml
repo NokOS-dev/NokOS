@@ -100,6 +100,10 @@ jobs:
         run: cargo xtask builder run cargo xtask kernel
       - name: Copy e2fsprogs from the builder (STATE partition boots)
         run: cargo xtask builder run cargo xtask e2fsprogs
+      # On the runner, so that NOK_CACHE_DIR keeps the download (WBS 3.6).
+      - name: Pinned CNI plugins (root filesystem, cni boot)
+        timeout-minutes: 10
+        run: cargo xtask cni
       - name: Root filesystem, disk image (built twice, must match) and OVMF (WBS 1.9)
         run: |
           cargo xtask builder run cargo xtask rootfs
