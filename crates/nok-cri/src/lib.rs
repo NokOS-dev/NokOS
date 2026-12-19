@@ -4,8 +4,10 @@
 //! committed, so that building does not need protoc.
 
 pub mod runtime;
+pub mod server;
 
 pub use runtime::Runtime;
+pub use server::{NoImages, SOCKET, ServeError, serve};
 
 /// CRI v1 (`runtime.v1`), from cri-api v0.37.4. Every RPC that is not
 /// implemented answers `Unimplemented`.
