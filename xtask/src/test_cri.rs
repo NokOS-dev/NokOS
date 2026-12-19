@@ -76,6 +76,13 @@ const CHECKS: &[Check] = &[
         expect: &[],
         absent: &[],
     },
+    // Containers (WBS 3.8): none can run here either; the list answers.
+    Check {
+        args: &["ps", "-a", "-q"],
+        succeeds: true,
+        expect: &[],
+        absent: &[],
+    },
     // Images (WBS 3.7), from the xtask registry over plain HTTP.
     Check {
         args: &["pull", IMAGE],
