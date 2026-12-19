@@ -19,7 +19,7 @@ use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 
 use super::{ERROR, FIFO};
 use crate::capability;
-use crate::config::{Capabilities, Config, Mount, MountOptions, resolve_executable};
+use crate::config::{Capabilities, Config, Mount, MountOptions, Propagation, resolve_executable};
 use crate::seccomp;
 
 /// Host devices bound into the container's `/dev`.
@@ -94,11 +94,8 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
     )
     .map_err(|e| format!("open {FIFO}: {e}"))?;
 
-    rustix::mount::mount_change(
-        "/",
-        MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
-    )
-    .map_err(|e| format!("make mounts private: {e}"))?;
+    rustix::mount::mount_change("/", propagation(config.root_propagation()))
+        .map_err(|e| format!("set the propagation of /: {e}"))?;
     let root = Path::new(&config.root.path);
     rustix::mount::mount_bind_recursive(root, root)
         .map_err(|e| format!("bind {}: {e}", root.display()))?;
@@ -261,6 +258,14 @@ fn dev(root: &OwnedFd) -> Result<(), String> {
     Ok(())
 }
 
+fn propagation(p: Propagation) -> MountPropagationFlags {
+    MountPropagationFlags::REC
+        | match p {
+            Propagation::Private => MountPropagationFlags::PRIVATE,
+            Propagation::Slave => MountPropagationFlags::DOWNSTREAM,
+        }
+}
+
 fn flags(o: &MountOptions) -> MountFlags {
     let mut flags = MountFlags::empty();
     for (on, flag) in [
@@ -345,12 +350,18 @@ fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
             rustix::mount::mount_bind(source, fd_path(&at))
         }
         .map_err(|e| format!("bind {source}: {e}"))?;
-        if !flags.is_empty() {
+        if !flags.is_empty() || o.propagation.is_some() {
             // The fd still names the directory under the new mount.
             let mounted =
                 open_in(root, &mount.destination, OFlags::PATH).map_err(|e| e.to_string())?;
-            rustix::mount::mount_remount(fd_path(&mounted), MountFlags::BIND | flags, "")
-                .map_err(|e| format!("remount: {e}"))?;
+            if !flags.is_empty() {
+                rustix::mount::mount_remount(fd_path(&mounted), MountFlags::BIND | flags, "")
+                    .map_err(|e| format!("remount: {e}"))?;
+            }
+            if let Some(p) = o.propagation {
+                rustix::mount::mount_change(fd_path(&mounted), propagation(p))
+                    .map_err(|e| format!("propagation: {e}"))?;
+            }
         }
     } else {
         let typ = mount.typ.as_deref().unwrap_or_default();

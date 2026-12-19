@@ -170,6 +170,64 @@ mod linux {
                 "sandbox host and failure",
                 super::sandbox::host_and_failure(helper()),
             )
+            + report("sandbox join", sandbox_join(&runtime))
+    }
+
+    /// A container joins a sandbox's network, IPC and UTS namespaces by path
+    /// (WBS 3.8): it sees the sandbox's host name and pinned namespaces.
+    fn sandbox_join(runtime: &Runtime) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+
+        use nok_runtime::Sandboxes;
+        use nok_runtime::sandbox::{NsKind, SandboxSpec};
+
+        let sandboxes = Sandboxes::new("/run/runtime-check/join", helper());
+        sandboxes.prepare().map_err(|e| format!("prepare: {e}"))?;
+        let spec = SandboxSpec {
+            network: true,
+            ipc: true,
+            uts: true,
+            hostname: Some("joined".to_owned()),
+            ..SandboxSpec::default()
+        };
+        sandboxes
+            .create("pod", &spec)
+            .map_err(|e| format!("create sandbox: {e}"))?;
+        let checked = (|| {
+            let mut config = config("joined", "namespaces");
+            config.hostname = None;
+            config.linux.namespaces.retain(|ns| {
+                !matches!(
+                    ns.typ,
+                    NamespaceType::Network | NamespaceType::Ipc | NamespaceType::Uts
+                )
+            });
+            let mut expected = "host=joined".to_owned();
+            for (kind, typ) in [
+                (NsKind::Net, NamespaceType::Network),
+                (NsKind::Ipc, NamespaceType::Ipc),
+                (NsKind::Uts, NamespaceType::Uts),
+            ] {
+                let path = sandboxes.ns_path("pod", kind);
+                let inode = fs::metadata(&path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?
+                    .ino();
+                expected.push_str(&format!(" {}={inode}", kind.name()));
+                config
+                    .linux
+                    .namespaces
+                    .push(Namespace::join(typ, path.to_string_lossy()));
+            }
+            let (exit, out) = run_with(runtime, "joined", &config, None)?;
+            if exit != Exit::Code(0) || out.trim() != expected {
+                return Err(format!("{exit}: {:?}, expected {expected:?}", out.trim()));
+            }
+            Ok(())
+        })();
+        let removed = sandboxes
+            .remove("pod")
+            .map_err(|e| format!("remove sandbox: {e}"));
+        checked.and(removed)
     }
 
     /// This program as the helper, as in [`runtime`].
@@ -678,7 +736,7 @@ mod linux {
                     NamespaceType::Cgroup,
                 ]
                 .into_iter()
-                .map(|typ| Namespace { typ })
+                .map(Namespace::new)
                 .collect(),
                 cgroups_path: None,
                 resources: None,
@@ -976,6 +1034,19 @@ mod linux {
                 0
             }
             "chatty" => chatty(),
+            // The host name and the namespaces this process is in (WBS 3.8).
+            "namespaces" => {
+                use std::os::unix::fs::MetadataExt;
+                let uname = rustix::system::uname();
+                let mut line = format!("host={}", uname.nodename().to_string_lossy());
+                for kind in ["net", "ipc", "uts"] {
+                    let inode =
+                        fs::metadata(format!("/proc/self/ns/{kind}")).map_or(0, |m| m.ino());
+                    line.push_str(&format!(" {kind}={inode}"));
+                }
+                println!("{line}");
+                0
+            }
             _ => 2,
         }
     }

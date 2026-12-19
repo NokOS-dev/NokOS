@@ -30,8 +30,18 @@ pub fn start(
     container: &mut Container,
     pipes: Pipes,
 ) -> Result<(), ContainerError> {
+    let path = path(container.id());
+    start_at(runtime, container, pipes, path)
+}
+
+/// [`start`] into the log at `path`: kubelet's for a CRI container (WBS 3.8).
+pub fn start_at(
+    runtime: &Runtime,
+    container: &mut Container,
+    pipes: Pipes,
+    path: PathBuf,
+) -> Result<(), ContainerError> {
     let id = container.id().to_owned();
-    let path = path(&id);
     let output = runtime
         .log_to(container, pipes, &path)
         .map_err(|e| ContainerError::Failed(format!("log: {e}")))?;

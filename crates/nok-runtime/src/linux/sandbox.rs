@@ -17,12 +17,11 @@ use rustix::mount::{MountPropagationFlags, UnmountFlags};
 
 use super::{ERROR, Error, Helper, io_error, loopback};
 use crate::config::check_id;
-use crate::sandbox::{NsKind, SandboxSpec};
+use crate::sandbox::{NS_DIR, NsKind, SandboxSpec};
 
 /// Where nokd keeps sandbox directories (a private mount).
 pub const SANDBOX_DIR: &str = "/run/nok/sandboxes";
 const SPEC: &str = "spec.json";
-const NS_DIR: &str = "ns";
 
 /// Creates and removes sandboxes under one directory.
 #[derive(Debug, Clone)]

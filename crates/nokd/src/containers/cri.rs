@@ -1,0 +1,243 @@
+//! Kubelet's containers (WBS 3.8, #108) on the node of the debug
+//! containers: the same runtime, watch thread, overlay root, image store
+//! and log copy. nok-cri decides what to run; this runs it.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nok_cri::containers::convert::Prepared;
+use nok_cri::containers::user::MAX_FILE;
+use nok_cri::containers::{Backend, BackendError, State};
+use nok_image::config::parse_config;
+use nok_image::snapshot::Snapshotter;
+use nok_image::store::read_blob;
+use nok_runtime::config::Config;
+use nok_runtime::{Error as RunError, Status, Stdio};
+use rustix::fs::{Mode, OFlags, ResolveFlags};
+use rustix::process::Signal;
+
+use super::logs;
+use super::node::{Entry, Node, lock};
+
+/// How long a killed container may take to be reaped before it is deleted.
+const REAP_WAIT: Duration = Duration::from_secs(10);
+
+/// The node, as nok-cri's backend.
+#[derive(Debug, Clone)]
+pub struct Cri(pub Arc<Node>);
+
+fn failed(context: &str) -> impl FnOnce(String) -> BackendError + '_ {
+    move |e| BackendError::Failed(format!("{context}: {e}"))
+}
+
+fn run_error(id: &str, e: RunError) -> BackendError {
+    match e {
+        RunError::Exists(_) => BackendError::Failed(format!("container {id} exists")),
+        other => BackendError::Failed(other.to_string()),
+    }
+}
+
+/// Reads `path` inside `root` without leaving it: an image's symlink cannot
+/// point the read at the host (`RESOLVE_IN_ROOT`). Missing is empty.
+fn read_in_root(root: &Path, path: &str, max: u64) -> Result<Vec<u8>, String> {
+    let dir = rustix::fs::open(
+        root,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("open {}: {e}", root.display()))?;
+    let fd = match rustix::fs::openat2(
+        &dir,
+        path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+        ResolveFlags::IN_ROOT | ResolveFlags::NO_MAGICLINKS,
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(format!("open {path} in the image: {e}")),
+    };
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(max)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read {path} in the image: {e}"))?;
+    Ok(bytes)
+}
+
+impl Cri {
+    /// Waits until the watch thread has reaped `id`.
+    fn wait_stopped(&self, id: &str) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < REAP_WAIT {
+            let stopped = lock(&self.0.table)
+                .get(id)
+                .is_none_or(|e| self.0.runtime.status(&e.container) == Status::Stopped);
+            if stopped {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+impl Backend for Cri {
+    fn prepare(&self, id: &str, image: &str) -> Result<Prepared, BackendError> {
+        let node = &self.0;
+        // Until the root filesystem records its layers.
+        let _preparing = node.store.gc_lock().blocking_read();
+        let records = node
+            .store
+            .refs()
+            .map_err(|e| failed("image store")(e.to_string()))?;
+        let image_id = nok_cri::images::convert::resolve(image, &records)
+            .map_err(|e| BackendError::Failed(e.to_string()))?
+            .ok_or_else(|| BackendError::NoImage(image.to_owned()))?;
+        let record = records
+            .into_iter()
+            .find(|r| r.config == image_id)
+            .ok_or_else(|| BackendError::NoImage(image.to_owned()))?;
+        let bytes = read_blob(
+            &node.store,
+            &record.config,
+            nok_image::limits::MAX_CONFIG as u64,
+        )
+        .map_err(|e| failed("image config")(e.to_string()))?;
+        let config = parse_config(&bytes).map_err(|e| failed("image config")(e.to_string()))?;
+        let lowers = node
+            .layers
+            .unpack_image(&node.store, &record)
+            .map_err(|e| failed("layers")(e.to_string()))?;
+        let rootfs = node
+            .overlay
+            .prepare(id, &lowers)
+            .map_err(|e| failed("root filesystem")(e.to_string()))?;
+        let passwd = read_in_root(&rootfs, "etc/passwd", MAX_FILE).map_err(BackendError::Failed)?;
+        let group = read_in_root(&rootfs, "etc/group", MAX_FILE).map_err(BackendError::Failed)?;
+        Ok(Prepared {
+            rootfs,
+            image_id: image_id.to_string(),
+            image: config.config,
+            passwd,
+            group,
+        })
+    }
+
+    fn create(&self, id: &str, config: &Config, log: Option<&Path>) -> Result<(), BackendError> {
+        let node = &self.0;
+        if lock(&node.table).contains_key(id) {
+            return Err(BackendError::Failed(format!("container {id} exists")));
+        }
+        let (stdio, pipes) = match log {
+            Some(_) => {
+                let (stdio, pipes) =
+                    logs::pipes().map_err(|e| BackendError::Failed(e.to_string()))?;
+                (stdio, Some(pipes))
+            }
+            None => (Stdio::default(), None),
+        };
+        let mut container = node
+            .runtime
+            .create(id, config, stdio)
+            .map_err(|e| run_error(id, e))?;
+        if let (Some(path), Some(pipes)) = (log, pipes)
+            && let Err(e) =
+                logs::start_at(&node.runtime, &mut container, pipes, PathBuf::from(path))
+        {
+            let _ = node.runtime.kill(&container, Signal::KILL);
+            let _ = node.runtime.wait(&mut container);
+            let _ = node.runtime.delete(container);
+            return Err(BackendError::Failed(e.to_string()));
+        }
+        let mut table = lock(&node.table);
+        if let Some(pidfd) = container.pidfd()
+            && let Err(e) = node.watcher.watch(id, pidfd)
+        {
+            tracing::error!("container {id}: cannot watch it: {e}");
+        }
+        table.insert(
+            id.to_owned(),
+            Entry {
+                container,
+                record: None,
+                cri: true,
+            },
+        );
+        Ok(())
+    }
+
+    fn start(&self, id: &str) -> Result<(), BackendError> {
+        let node = &self.0;
+        let mut table = lock(&node.table);
+        let entry = table
+            .get_mut(id)
+            .filter(|e| e.cri)
+            .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
+        node.runtime
+            .start(&mut entry.container)
+            .map_err(|e| run_error(id, e))
+    }
+
+    fn signal(&self, id: &str, signal: i32) -> Result<(), BackendError> {
+        let node = &self.0;
+        let signal = Signal::from_named_raw(signal)
+            .ok_or_else(|| BackendError::Failed(format!("signal {signal} cannot be sent")))?;
+        let table = lock(&node.table);
+        let entry = table
+            .get(id)
+            .filter(|e| e.cri)
+            .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
+        if node.runtime.status(&entry.container) == Status::Stopped {
+            return Ok(());
+        }
+        match node.runtime.kill(&entry.container, signal) {
+            Ok(()) | Err(RunError::Ended(_)) => Ok(()),
+            Err(e) => Err(run_error(id, e)),
+        }
+    }
+
+    fn state(&self, id: &str) -> Option<State> {
+        let node = &self.0;
+        let table = lock(&node.table);
+        let entry = table.get(id).filter(|e| e.cri)?;
+        let c = &entry.container;
+        let state = c.state();
+        Some(State {
+            status: node.runtime.status(c),
+            created: state.created,
+            started: state.started,
+            finished: state.finished,
+            exit: c.exit(),
+            oom_killed: c.oom_killed(),
+            pid: state.pid,
+        })
+    }
+
+    fn remove(&self, id: &str) -> Result<(), BackendError> {
+        let node = &self.0;
+        let known = lock(&node.table).get(id).is_some_and(|e| e.cri);
+        if known {
+            self.signal(id, Signal::KILL.as_raw())?;
+            if !self.wait_stopped(id) {
+                return Err(BackendError::Failed(format!(
+                    "container {id} did not end after SIGKILL"
+                )));
+            }
+            let entry = lock(&node.table).remove(id);
+            if let Some(entry) = entry {
+                // The state file stays if this fails: a restarted nokd finds it.
+                node.runtime
+                    .delete(entry.container)
+                    .map_err(|e| run_error(id, e))?;
+            }
+        }
+        // Also after a failed create: the root filesystem may be there alone.
+        node.overlay
+            .remove(id)
+            .map_err(|e| failed("root filesystem")(e.to_string()))
+    }
+}

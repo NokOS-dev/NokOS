@@ -330,13 +330,31 @@ pub struct Pids {
     pub limit: Option<i64>,
 }
 
-/// A new namespace. Joining an existing one (`path`) comes with Pod
-/// sandboxes (Phase 3).
+/// A new namespace, or with `path` an existing one to join: the pinned
+/// namespaces of a Pod sandbox (WBS 3.8). Only network, IPC and UTS
+/// namespaces can be joined.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Namespace {
     #[serde(rename = "type")]
     pub typ: NamespaceType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl Namespace {
+    /// A new namespace of this type.
+    pub fn new(typ: NamespaceType) -> Self {
+        Self { typ, path: None }
+    }
+
+    /// The existing namespace at `path` (an nsfs file).
+    pub fn join(typ: NamespaceType, path: impl Into<String>) -> Self {
+        Self {
+            typ,
+            path: Some(path.into()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -367,8 +385,10 @@ pub enum ConfigError {
     DuplicateNamespace(NamespaceType),
     #[error("a mount namespace is required")]
     NoMountNamespace,
-    #[error("hostname needs a UTS namespace")]
+    #[error("hostname needs a new UTS namespace")]
     HostnameWithoutUts,
+    #[error("namespace {0:?} cannot be joined: only network, ipc and uts")]
+    JoinNamespace(NamespaceType),
     #[error("hostname {0:?} is not 1 to 64 bytes of letters, digits, - and .")]
     Hostname(String),
     #[error("mount {destination}: {reason}")]
@@ -451,12 +471,26 @@ impl Config {
             if !seen.insert(ns.typ) {
                 return Err(ConfigError::DuplicateNamespace(ns.typ));
             }
+            if let Some(path) = &ns.path {
+                if !matches!(
+                    ns.typ,
+                    NamespaceType::Network | NamespaceType::Ipc | NamespaceType::Uts
+                ) {
+                    return Err(ConfigError::JoinNamespace(ns.typ));
+                }
+                if !clean_absolute(path) {
+                    return Err(ConfigError::Path {
+                        field: "linux.namespaces.path",
+                        path: path.clone(),
+                    });
+                }
+            }
         }
-        if !self.has(NamespaceType::Mount) {
+        if !self.creates(NamespaceType::Mount) {
             return Err(ConfigError::NoMountNamespace);
         }
         if let Some(name) = &self.hostname {
-            if !self.has(NamespaceType::Uts) {
+            if !self.creates(NamespaceType::Uts) {
                 return Err(ConfigError::HostnameWithoutUts);
             }
             let ok = !name.is_empty()
@@ -536,8 +570,29 @@ impl Config {
         Ok(())
     }
 
+    /// Whether the container has its own namespace of this type, new or
+    /// joined.
     pub fn has(&self, typ: NamespaceType) -> bool {
         self.linux.namespaces.iter().any(|ns| ns.typ == typ)
+    }
+
+    /// The propagation of the container's root: `rslave` when a bind mount
+    /// asks for it, so that its source still receives the host's mounts
+    /// (runc's `rootfsPropagation`).
+    pub fn root_propagation(&self) -> Propagation {
+        self.mounts
+            .iter()
+            .filter_map(|m| m.options().ok()?.propagation)
+            .max()
+            .unwrap_or(Propagation::Private)
+    }
+
+    /// Whether the container gets a new namespace of this type.
+    pub fn creates(&self, typ: NamespaceType) -> bool {
+        self.linux
+            .namespaces
+            .iter()
+            .any(|ns| ns.typ == typ && ns.path.is_none())
     }
 
     /// `PATH` from the process environment, or the usual default.
@@ -562,8 +617,21 @@ pub struct MountOptions {
     pub bind: bool,
     /// `rbind`: submounts too.
     pub recursive: bool,
+    /// Bind mounts only: how mounts below propagate (always recursive).
+    pub propagation: Option<Propagation>,
     /// `key=value` and other filesystem options, joined by commas.
     pub data: String,
+}
+
+/// Mount propagation of a bind mount (CRI `MountPropagation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Propagation {
+    /// `rprivate`: nothing propagates (the default).
+    Private,
+    /// `rslave`: mounts on the host appear in the container. `rshared`
+    /// (both ways) is refused: the root would have to be shared, which
+    /// `pivot_root` does not allow without more work (#108).
+    Slave,
 }
 
 /// Filesystem types a mount may name, besides bind mounts.
@@ -588,6 +656,9 @@ impl Mount {
                 _ => return Err(self.fail("a bind mount needs an absolute source without ..")),
             }
         } else {
+            if options.propagation == Some(Propagation::Slave) {
+                return Err(self.fail("propagation is for bind mounts"));
+            }
             match self.typ.as_deref() {
                 Some(t) if FILESYSTEMS.contains(&t) => {}
                 Some(t) => return Err(self.fail(format!("filesystem type {t:?} is not supported"))),
@@ -614,7 +685,9 @@ impl Mount {
                 "noexec" => o.noexec = true,
                 "noatime" => o.noatime = true,
                 "strictatime" => o.strictatime = true,
-                "relatime" | "suid" | "dev" | "exec" | "private" | "rprivate" => {}
+                "relatime" | "suid" | "dev" | "exec" => {}
+                "private" | "rprivate" => o.propagation = Some(Propagation::Private),
+                "slave" | "rslave" => o.propagation = Some(Propagation::Slave),
                 "bind" => o.bind = true,
                 "rbind" => {
                     o.bind = true;
@@ -676,7 +749,7 @@ mod tests {
             linux: Linux {
                 namespaces: [NamespaceType::Mount, NamespaceType::Uts, NamespaceType::Pid]
                     .into_iter()
-                    .map(|typ| Namespace { typ })
+                    .map(Namespace::new)
                     .collect(),
                 cgroups_path: Some("/nok/ctr-1".to_owned()),
                 resources: Some(Resources {
@@ -733,7 +806,7 @@ mod tests {
         assert!(err.to_string().contains("intelRdt"), "{err}");
 
         let mut value = serde_json::to_value(config()).unwrap();
-        value["linux"]["namespaces"][0]["path"] = "/proc/1/ns/net".into();
+        value["linux"]["namespaces"][0]["inode"] = 1.into();
         assert!(serde_json::from_value::<Config>(value).is_err());
 
         let mut value = serde_json::to_value(config()).unwrap();
@@ -805,13 +878,50 @@ mod tests {
     #[test]
     fn namespaces_and_hostname_rules() {
         let mut c = config();
-        c.linux.namespaces.push(Namespace {
-            typ: NamespaceType::Pid,
-        });
+        c.linux.namespaces.push(Namespace::new(NamespaceType::Pid));
         assert_eq!(
             c.validate(),
             Err(ConfigError::DuplicateNamespace(NamespaceType::Pid))
         );
+        // Pod sandboxes: network, IPC and UTS are joined by path.
+        let mut c = config();
+        c.hostname = None;
+        c.linux.namespaces.retain(|ns| ns.typ != NamespaceType::Uts);
+        c.linux.namespaces.extend([
+            Namespace::join(NamespaceType::Network, "/run/nok/sandboxes/s/ns/net"),
+            Namespace::join(NamespaceType::Uts, "/run/nok/sandboxes/s/ns/uts"),
+        ]);
+        assert_eq!(c.validate(), Ok(()));
+        assert!(c.has(NamespaceType::Uts) && !c.creates(NamespaceType::Uts));
+        c.hostname = Some("web".to_owned());
+        assert_eq!(c.validate(), Err(ConfigError::HostnameWithoutUts));
+        let mut c = config();
+        c.linux.namespaces.retain(|ns| ns.typ != NamespaceType::Pid);
+        c.linux
+            .namespaces
+            .push(Namespace::join(NamespaceType::Pid, "/proc/1/ns/pid"));
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::JoinNamespace(NamespaceType::Pid))
+        );
+        let mut c = config();
+        c.linux
+            .namespaces
+            .retain(|ns| ns.typ != NamespaceType::Mount);
+        c.linux
+            .namespaces
+            .push(Namespace::join(NamespaceType::Mount, "/proc/1/ns/mnt"));
+        assert_eq!(
+            c.validate(),
+            Err(ConfigError::JoinNamespace(NamespaceType::Mount))
+        );
+        let mut c = config();
+        c.hostname = None;
+        c.linux.namespaces.retain(|ns| ns.typ != NamespaceType::Uts);
+        c.linux
+            .namespaces
+            .push(Namespace::join(NamespaceType::Uts, "relative/uts"));
+        assert!(matches!(c.validate(), Err(ConfigError::Path { .. })));
         let mut c = config();
         c.linux
             .namespaces
@@ -860,7 +970,23 @@ mod tests {
         };
         let o = bind.options().unwrap();
         assert!(o.bind && o.recursive && o.readonly);
+        assert_eq!(o.propagation, None);
         assert_eq!(bind.check(), Ok(()));
+
+        let mut c = config();
+        assert_eq!(c.root_propagation(), Propagation::Private);
+        for (option, propagation) in [
+            ("rprivate", Propagation::Private),
+            ("rslave", Propagation::Slave),
+        ] {
+            let mut shared = bind.clone();
+            shared.options.push(option.to_owned());
+            assert_eq!(shared.options().unwrap().propagation, Some(propagation));
+            assert_eq!(shared.check(), Ok(()));
+            c.mounts.push(shared);
+            // The root follows the widest propagation, as runc.
+            assert_eq!(c.root_propagation(), propagation);
+        }
     }
 
     #[test]

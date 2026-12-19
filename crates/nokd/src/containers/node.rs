@@ -33,16 +33,38 @@ pub const MAX_CONTAINERS: usize = 32;
 const MAX_PULLS: usize = 2;
 
 #[derive(Debug)]
-struct Entry {
-    container: Container,
+pub(super) struct Entry {
+    pub(super) container: Container,
     /// `None` for a container not made through the management API.
-    record: Option<Record>,
+    pub(super) record: Option<Record>,
+    /// Kubelet's (WBS 3.8): the management API neither shows nor touches it.
+    pub(super) cri: bool,
 }
 
-type Table = Arc<Mutex<BTreeMap<String, Entry>>>;
+pub(super) type Table = Arc<Mutex<BTreeMap<String, Entry>>>;
 
-fn lock(table: &Table) -> MutexGuard<'_, BTreeMap<String, Entry>> {
+pub(super) fn lock(table: &Table) -> MutexGuard<'_, BTreeMap<String, Entry>> {
     table.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A debug container of the management API; CRI containers are not found.
+fn debug_entry<'a>(
+    table: &'a BTreeMap<String, Entry>,
+    id: &str,
+) -> Result<&'a Entry, ContainerError> {
+    table
+        .get(id)
+        .filter(|entry| !entry.cri)
+        .ok_or_else(|| ContainerError::NotFound(id.to_owned()))
+}
+
+/// Whether a container found after a restart is kubelet's: nok-cri wrote
+/// its record before creating it.
+fn is_cri(id: &str) -> bool {
+    std::path::Path::new(nok_cri::containers::record::ROOT)
+        .join(id)
+        .join(nok_cri::containers::record::FILE)
+        .is_file()
 }
 
 /// The image store, unpacked layers and registry client, opened once and
@@ -80,14 +102,14 @@ impl ImageParts {
 /// The node: everything a debug container needs.
 #[derive(Debug)]
 pub struct Node {
-    runtime: Runtime,
-    store: Arc<Store>,
-    layers: Arc<Layers>,
-    overlay: Overlay,
+    pub(super) runtime: Runtime,
+    pub(super) store: Arc<Store>,
+    pub(super) layers: Arc<Layers>,
+    pub(super) overlay: Overlay,
     client: Arc<Client>,
     records: Records,
-    table: Table,
-    watcher: Watcher,
+    pub(super) table: Table,
+    pub(super) watcher: Watcher,
     pulls: Semaphore,
 }
 
@@ -152,7 +174,15 @@ impl Node {
                 tracing::error!("container {id}: cannot watch it: {e}");
             }
             let record = self.records.read(&id);
-            table.insert(id, Entry { container, record });
+            let cri = record.is_none() && is_cri(&id);
+            table.insert(
+                id,
+                Entry {
+                    container,
+                    record,
+                    cri,
+                },
+            );
         }
     }
 
@@ -264,15 +294,20 @@ impl Node {
             tracing::error!("container {id}: cannot watch it: {e}");
         }
         let record = Some(record);
-        table.insert(id.to_owned(), Entry { container, record });
+        table.insert(
+            id.to_owned(),
+            Entry {
+                container,
+                record,
+                cri: false,
+            },
+        );
         Ok(pid)
     }
 
     fn remove_blocking(&self, id: &str) -> Result<(), ContainerError> {
         let mut table = lock(&self.table);
-        let entry = table
-            .get(id)
-            .ok_or_else(|| ContainerError::NotFound(id.to_owned()))?;
+        let entry = debug_entry(&table, id)?;
         if self.runtime.status(&entry.container) != Status::Stopped {
             return Err(ContainerError::Running(id.to_owned()));
         }
@@ -295,9 +330,7 @@ impl Node {
     /// The log of `id`, and whether its process may still write to it.
     fn log(&self, id: &str) -> Result<(PathBuf, bool), ContainerError> {
         let table = lock(&self.table);
-        let entry = table
-            .get(id)
-            .ok_or_else(|| ContainerError::NotFound(id.to_owned()))?;
+        let entry = debug_entry(&table, id)?;
         let path = entry
             .container
             .log_path()
@@ -421,6 +454,7 @@ impl Containers for Shared {
         let table = lock(&node.table);
         table
             .iter()
+            .filter(|(_, entry)| !entry.cri)
             .map(|(id, entry)| info(&node.runtime, id, entry))
             .collect()
     }
@@ -429,9 +463,7 @@ impl Containers for Shared {
         let node = &self.0;
         let process = {
             let table = lock(&node.table);
-            let entry = table
-                .get(id)
-                .ok_or_else(|| ContainerError::NotFound(id.to_owned()))?;
+            let entry = debug_entry(&table, id)?;
             let c = &entry.container;
             if node.runtime.status(c) == Status::Stopped {
                 return Ok(());

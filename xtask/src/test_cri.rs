@@ -76,6 +76,13 @@ const CHECKS: &[Check] = &[
         expect: &[],
         absent: &[],
     },
+    // Containers (WBS 3.8): none can run here either; the list answers.
+    Check {
+        args: &["ps", "-a", "-q"],
+        succeeds: true,
+        expect: &[],
+        absent: &[],
+    },
     // Images (WBS 3.7), from the xtask registry over plain HTTP.
     Check {
         args: &["pull", IMAGE],
@@ -155,7 +162,14 @@ pub fn run() -> Result<()> {
                 work.join("sandboxes"),
                 Arc::new(nok_cri::sandbox::NoSandboxes),
             )?;
-            let runtime_service = nok_cri::Runtime::new(Arc::new(pods));
+            let pods = Arc::new(pods);
+            // Nor containers; listing them still works.
+            let containers = nok_cri::containers::Containers::open(
+                work.join("containers-records"),
+                Arc::new(nok_cri::containers::NoContainers),
+                Arc::clone(&pods),
+            )?;
+            let runtime_service = nok_cri::Runtime::new(pods, Arc::new(containers));
             let images = images(&work, &registry)?;
             runtime.block_on(nok_cri::serve(&socket, runtime_service, images, stopping))?;
             Ok(())
