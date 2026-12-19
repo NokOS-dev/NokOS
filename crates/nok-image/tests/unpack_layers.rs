@@ -96,6 +96,26 @@ fn every_compression_unpacks_to_the_same_layer() {
 }
 
 #[test]
+fn retain_keeps_named_and_used_layers() {
+    let (_dir, store, layers) = setup("retain");
+    let mut unpacked = Vec::new();
+    for name in ["named", "used", "unused"] {
+        let tar = Tar::new().file(name, b"1").finish();
+        let (layer, diff_id) = put_layer(&store, TAR, &tar);
+        layers.unpack(&store, &layer, &diff_id).unwrap();
+        unpacked.push(diff_id);
+    }
+    let keep = std::collections::HashSet::from([unpacked[0].clone()]);
+    let in_use = std::collections::HashSet::from([layers.path(&unpacked[1])]);
+    let removed = layers.retain(&keep, &in_use).unwrap();
+    assert_eq!(removed.count, 1);
+    assert!(layers.contains(&unpacked[0]));
+    assert!(layers.contains(&unpacked[1]));
+    assert!(!layers.contains(&unpacked[2]));
+    assert!(!layers.path(&unpacked[2]).exists());
+}
+
+#[test]
 fn a_wrong_diff_id_leaves_nothing() {
     let (_dir, store, layers) = setup("diff-id");
     let tar = Tar::new().file("a", b"1").finish();
