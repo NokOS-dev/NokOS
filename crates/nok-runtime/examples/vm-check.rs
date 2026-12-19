@@ -9,6 +9,7 @@
 //!
 //! It checks cgroup limits and statistics (WBS 2.9): an over-limit
 //! container is OOM-killed, a CPU quota throttles, a pids limit stops fork.
+//! And pod sandboxes (WBS 3.5): pinned namespaces, host name, sysctls, `lo`.
 //!
 //! It also tests nok-init's vault (WBS 2.3): it puts a container's output pipe
 //! in the vault and kills itself; nok-init starts it again, and the second run
@@ -23,6 +24,10 @@ fn main() {
 fn main() {
     linux::main();
 }
+
+#[cfg(target_os = "linux")]
+#[path = "vm-check/sandbox.rs"]
+mod sandbox;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -160,6 +165,19 @@ mod linux {
             + report("security root", security(&runtime, 0))
             + report("security user", security(&runtime, 1000))
             + report("logs", logs(&runtime))
+            + report("sandbox", super::sandbox::own_namespaces(helper()))
+            + report(
+                "sandbox host and failure",
+                super::sandbox::host_and_failure(helper()),
+            )
+    }
+
+    /// This program as the helper, as in [`runtime`].
+    fn helper() -> Helper {
+        Helper {
+            program: std::env::current_exe().unwrap_or_else(|_| "/usr/bin/runtime-check".into()),
+            args: vec!["runtime-init".to_owned()],
+        }
     }
 
     /// A container's output to its CRI log (WBS 2.12): both streams, a line

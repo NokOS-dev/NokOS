@@ -347,6 +347,9 @@ const CASES: &[Case] = &[
             "runtime-check: security user ok",
             // Output to a CRI log with rotation (WBS 2.12).
             "runtime-check: logs ok",
+            // Pod sandboxes without a process (WBS 3.5).
+            "runtime-check: sandbox ok",
+            "runtime-check: sandbox host and failure ok",
             // The vault of nok-init (WBS 2.3): the checker kills itself and
             // gets the container's pipe and exit code back after the restart.
             "runtime-check: vault misuse ok",
