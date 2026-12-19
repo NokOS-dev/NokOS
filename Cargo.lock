@@ -792,6 +792,7 @@ dependencies = [
  "nok-common",
  "rtnetlink",
  "rustix",
+ "serde_json",
  "thiserror",
  "tokio",
  "tokio-stream",

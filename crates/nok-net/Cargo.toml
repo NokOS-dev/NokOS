@@ -10,6 +10,8 @@ publish.workspace = true
 
 [dependencies]
 nok-common.workspace = true
+# CNI configurations and results are JSON (WBS 3.6).
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
