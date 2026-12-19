@@ -13,6 +13,7 @@
 //! and renamed into `blobs/` only when both match. Readers never see a
 //! partial or wrong blob. Only nokd uses the store.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -57,6 +58,7 @@ fn io_error(context: impl Into<String>) -> impl FnOnce(io::Error) -> StoreError 
 pub struct Store {
     root: PathBuf,
     next: AtomicU64,
+    gc: tokio::sync::RwLock<()>,
 }
 
 impl Store {
@@ -91,6 +93,7 @@ impl Store {
         Ok(Self {
             root,
             next: AtomicU64::new(0),
+            gc: tokio::sync::RwLock::new(()),
         })
     }
 
@@ -98,6 +101,58 @@ impl Store {
         &self.root
     }
 
+    /// Held shared by whatever needs blobs and layers to stay before a name
+    /// or a container points at them (a pull, an unpack, a root filesystem
+    /// being made), and exclusive by garbage collection. Share one `Store`
+    /// for this to work.
+    pub fn gc_lock(&self) -> &tokio::sync::RwLock<()> {
+        &self.gc
+    }
+
+    /// Removes every blob not in `keep`. Returns how many went and their
+    /// bytes. Files whose names are not digests are left alone.
+    pub fn retain_blobs(&self, keep: &HashSet<Digest>) -> Result<Removed, StoreError> {
+        let mut removed = Removed::default();
+        for algorithm in [Algorithm::Sha256, Algorithm::Sha512] {
+            let dir = self.root.join("blobs").join(algorithm.name());
+            let entries =
+                fs::read_dir(&dir).map_err(io_error(format!("read {}", dir.display())))?;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Ok(digest) = Digest::parse(&format!("{}:{name}", algorithm.name())) else {
+                    continue;
+                };
+                if keep.contains(&digest) {
+                    continue;
+                }
+                let size = entry.metadata().map_or(0, |m| m.len());
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => removed.add(size),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(format!("remove blob {digest}"))(e)),
+                }
+            }
+        }
+        Ok(removed)
+    }
+}
+
+/// What garbage collection removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Removed {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+impl Removed {
+    pub fn add(&mut self, bytes: u64) {
+        self.count = self.count.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+impl Store {
     /// Where the blob `digest` is, whether or not it is there.
     pub fn blob_path(&self, digest: &Digest) -> PathBuf {
         self.root

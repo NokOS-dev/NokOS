@@ -2,7 +2,8 @@
 //!
 //! Serves nok-cri on a socket under target/ in this process and runs the
 //! pinned crictl against it: the same code nokd serves at /run/nok/cri.sock,
-//! without a VM. Linux x86_64 only (the server, kvm.yml).
+//! without a VM. Images come from the xtask registry on 127.0.0.1
+//! ([`crate::test_registry`]). Linux x86_64 only (the server, kvm.yml).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use tokio::sync::watch;
 
+use crate::test_registry;
 use crate::util::{self, Pinned};
 
 /// cri-tools of the same minor as kubelet (#94 decision 7).
@@ -25,6 +27,9 @@ const CRICTL: Pinned = Pinned {
 /// Hard limit for one crictl call, past crictl's own `--timeout`.
 const CALL_LIMIT: &str = "30";
 
+/// Stands for the test image of the xtask registry in [`Check::args`].
+const IMAGE: &str = "{image}";
+
 /// One crictl call and what its output must hold.
 struct Check {
     args: &'static [&'static str],
@@ -32,6 +37,8 @@ struct Check {
     succeeds: bool,
     /// Text that must all be in stdout and stderr together.
     expect: &'static [&'static str],
+    /// Text that must not be there.
+    absent: &'static [&'static str],
 }
 
 const CHECKS: &[Check] = &[
@@ -43,6 +50,7 @@ const CHECKS: &[Check] = &[
             "RuntimeName:  nok",
             "RuntimeApiVersion:  v1",
         ],
+        absent: &[],
     },
     Check {
         args: &["info", "-o", "json"],
@@ -52,11 +60,13 @@ const CHECKS: &[Check] = &[
             "\"NetworkReady\"",
             "\"NetworkPluginNotReady\"",
         ],
+        absent: &[],
     },
     Check {
         args: &["runtime-config"],
         succeeds: true,
         expect: &["cgroup driver:", "CGROUPFS"],
+        absent: &[],
     },
     // Sandboxes (WBS 3.5): this server cannot make any without root, so the
     // list is empty: `-q` prints no IDs.
@@ -64,12 +74,44 @@ const CHECKS: &[Check] = &[
         args: &["pods", "-q"],
         succeeds: true,
         expect: &[],
+        absent: &[],
     },
-    // Not implemented yet (WBS 3.7): the error must reach crictl.
+    // Images (WBS 3.7), from the xtask registry over plain HTTP.
+    Check {
+        args: &["pull", IMAGE],
+        succeeds: true,
+        expect: &["Image is up to date for sha256:"],
+        absent: &[],
+    },
     Check {
         args: &["images"],
-        succeeds: false,
-        expect: &["code = Unimplemented"],
+        succeeds: true,
+        expect: &["nokos/check"],
+        absent: &[],
+    },
+    Check {
+        args: &["inspecti", IMAGE],
+        succeeds: true,
+        expect: &["\"repoTags\"", "nokos/check:1", "\"repoDigests\""],
+        absent: &[],
+    },
+    Check {
+        args: &["imagefsinfo"],
+        succeeds: true,
+        expect: &["imageFilesystems", "usedBytes"],
+        absent: &[],
+    },
+    Check {
+        args: &["rmi", IMAGE],
+        succeeds: true,
+        expect: &["Deleted:"],
+        absent: &[],
+    },
+    Check {
+        args: &["images"],
+        succeeds: true,
+        expect: &[],
+        absent: &["nokos/check"],
     },
 ];
 
@@ -89,31 +131,40 @@ pub fn run() -> Result<()> {
         format!("runtime-endpoint: {endpoint}\nimage-endpoint: {endpoint}\ntimeout: 10\n"),
     )?;
 
+    // The registry's image needs a file to carry; nothing runs it here.
+    let payload = work.join("payload");
+    fs::write(&payload, b"not run by this test\n")?;
+    let port = test_registry::start(&work.join("registry"), &payload, &[])?;
+    let registry = format!("127.0.0.1:{port}");
+    let image = format!(
+        "{registry}/{}:{}",
+        test_registry::REPOSITORY,
+        test_registry::TAG
+    );
+
     let (stop, stopping) = watch::channel(false);
     let server = {
         let socket = socket.clone();
-        let sandboxes = work.join("sandboxes");
+        let work = work.clone();
         std::thread::spawn(move || -> Result<()> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
             // Without root no sandbox can be made; listing still works.
-            let pods =
-                nok_cri::sandbox::Pods::open(sandboxes, Arc::new(nok_cri::sandbox::NoSandboxes))?;
+            let pods = nok_cri::sandbox::Pods::open(
+                work.join("sandboxes"),
+                Arc::new(nok_cri::sandbox::NoSandboxes),
+            )?;
             let runtime_service = nok_cri::Runtime::new(Arc::new(pods));
-            runtime.block_on(nok_cri::serve(
-                &socket,
-                runtime_service,
-                nok_cri::NoImages,
-                stopping,
-            ))?;
+            let images = images(&work, &registry)?;
+            runtime.block_on(nok_cri::serve(&socket, runtime_service, images, stopping))?;
             Ok(())
         })
     };
     let checked = wait_for(&socket).and_then(|()| {
         CHECKS
             .iter()
-            .try_for_each(|check| run_check(&crictl, &config, check))
+            .try_for_each(|check| run_check(&crictl, &config, check, &image))
     });
     let _ = stop.send(true);
     let served = server
@@ -126,6 +177,35 @@ pub fn run() -> Result<()> {
     }
     println!("CRI socket: {} crictl checks passed", CHECKS.len());
     Ok(())
+}
+
+/// The image service on a store under `work`, which may use `registry`
+/// over plain HTTP.
+#[cfg(target_os = "linux")]
+fn images(work: &Path, registry: &str) -> Result<nok_cri::images::Images> {
+    use nok_image::registry::client::Client;
+    use nok_image::registry::config::RegistryConfig;
+    use nok_image::registry::http::roots_from;
+    use nok_image::store::Store;
+    use nok_image::unpack::apply::Options;
+    use nok_image::unpack::layers::Layers;
+
+    let store = Store::open(work.join("images"))?;
+    let layers = Layers::open(&store, Options::for_this_process())?;
+    let mut config = RegistryConfig::default();
+    config.insecure.insert(registry.to_owned());
+    let client = Client::new(config, roots_from(Vec::new()))?;
+    Ok(nok_cri::images::Images::new(
+        Arc::new(store),
+        Arc::new(layers),
+        Arc::new(client),
+        work.join("containers"),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn images(_work: &Path, _registry: &str) -> Result<nok_cri::NoImages> {
+    bail!("the image service runs on Linux only")
 }
 
 fn unpack_crictl(work: &Path) -> Result<PathBuf> {
@@ -151,13 +231,18 @@ fn wait_for(socket: &Path) -> Result<()> {
     Ok(())
 }
 
-fn run_check(crictl: &Path, config: &Path, check: &Check) -> Result<()> {
+fn run_check(crictl: &Path, config: &Path, check: &Check, image: &str) -> Result<()> {
+    let args: Vec<&str> = check
+        .args
+        .iter()
+        .map(|arg| if *arg == IMAGE { image } else { arg })
+        .collect();
     let mut cmd = Command::new("timeout");
     cmd.args(["-k", "5", CALL_LIMIT])
         .arg(crictl)
         .arg("--config")
         .arg(config)
-        .args(check.args);
+        .args(&args);
     let output = cmd
         .output()
         .with_context(|| format!("run {}", util::render(&cmd)))?;
@@ -176,6 +261,9 @@ fn run_check(crictl: &Path, config: &Path, check: &Check) -> Result<()> {
     }
     if let Some(missing) = check.expect.iter().find(|e| !text.contains(*e)) {
         bail!("crictl {name}: {missing:?} not in the output\n{text}");
+    }
+    if let Some(found) = check.absent.iter().find(|a| text.contains(*a)) {
+        bail!("crictl {name}: {found:?} is in the output\n{text}");
     }
     println!("crictl {name}: ok");
     Ok(())

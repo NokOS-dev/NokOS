@@ -21,6 +21,12 @@ use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 
+/// The CRI image service, when the image store is open (WBS 3.7).
+#[cfg(target_os = "linux")]
+type CriImages = Option<nok_cri::images::Images>;
+#[cfg(not(target_os = "linux"))]
+type CriImages = Option<std::convert::Infallible>;
+
 /// How long to wait before trying to open the management API again.
 const RETRY: Duration = Duration::from_secs(10);
 /// Longest wait for unfinished blocking work at exit.
@@ -96,7 +102,7 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     #[cfg(target_os = "linux")]
     kubelet_files(config.as_ref());
     let registries = config.as_ref().and_then(|c| c.registries.clone());
-    let containers = node.open(registries).await;
+    let (containers, images) = node.open(registries).await;
 
     let (stop, stopping) = watch::channel(false);
     let network = tokio::spawn(network(
@@ -105,7 +111,7 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
         boot.clone(),
         stopping.clone(),
     ));
-    let cri = tokio::spawn(cri(stopping.clone()));
+    let cri = tokio::spawn(cri(images, stopping.clone()));
     let api = tokio::spawn(management_api(
         args.listen,
         pki_paths,
@@ -270,12 +276,17 @@ struct NodeStart {
 struct NodeStart;
 
 impl NodeStart {
+    /// The debug containers and the CRI image service, which share the image
+    /// store (WBS 3.7). Neither runs without nok-init.
     #[cfg(target_os = "linux")]
-    async fn open(self, registries: Option<nok_config::Registries>) -> Arc<dyn Containers> {
-        use nokd::containers::node::{Node, Shared};
+    async fn open(
+        self,
+        registries: Option<nok_config::Registries>,
+    ) -> (Arc<dyn Containers>, CriImages) {
+        use nokd::containers::node::{ImageParts, Node, Shared};
         let Some(runtime) = self.runtime else {
             tracing::info!("containers: not started by nok-init: the management API runs none");
-            return Arc::new(Unsupported);
+            return (Arc::new(Unsupported), None);
         };
         let settings =
             nokd::containers::registry::settings(registries.as_ref()).unwrap_or_else(|e| {
@@ -283,22 +294,39 @@ impl NodeStart {
                 Default::default()
             });
         let found = self.found;
-        match tokio::task::spawn_blocking(move || Node::start(runtime, found, settings)).await {
-            Ok(Ok(node)) => Arc::new(Shared(node)),
+        let started = tokio::task::spawn_blocking(move || {
+            let parts = ImageParts::open(settings)?;
+            let node = Node::start(runtime, found, parts.clone())?;
+            Ok::<_, nokd::containers::ContainerError>((node, parts))
+        })
+        .await;
+        match started {
+            Ok(Ok((node, parts))) => {
+                let images = nok_cri::images::Images::new(
+                    parts.store,
+                    parts.layers,
+                    parts.client,
+                    nok_image::snapshot::ROOT,
+                );
+                (Arc::new(Shared(node)), Some(images))
+            }
             Ok(Err(e)) => {
                 tracing::error!("containers: {e}");
-                Arc::new(Unsupported)
+                (Arc::new(Unsupported), None)
             }
             Err(e) => {
                 tracing::error!("containers: {e}");
-                Arc::new(Unsupported)
+                (Arc::new(Unsupported), None)
             }
         }
     }
 
     #[cfg(not(target_os = "linux"))]
-    async fn open(self, _registries: Option<nok_config::Registries>) -> Arc<dyn Containers> {
-        Arc::new(Unsupported)
+    async fn open(
+        self,
+        _registries: Option<nok_config::Registries>,
+    ) -> (Arc<dyn Containers>, CriImages) {
+        (Arc::new(Unsupported), None)
     }
 }
 
@@ -423,7 +451,7 @@ async fn management_api(
 
 /// The CRI server kubelet talks to (docs/plan.md §5.6). It logs "CRI server
 /// stopped" only after serving, which the boot test checks.
-async fn cri(stopping: watch::Receiver<bool>) {
+async fn cri(images: CriImages, stopping: watch::Receiver<bool>) {
     let pods = match open_pods() {
         Ok(pods) => pods,
         Err(e) => {
@@ -433,7 +461,16 @@ async fn cri(stopping: watch::Receiver<bool>) {
     };
     let path = std::path::Path::new(nok_cri::SOCKET);
     let runtime = nok_cri::Runtime::new(pods);
-    let served = nok_cri::serve(path, runtime, nok_cri::NoImages, stopping).await;
+    #[cfg(target_os = "linux")]
+    let served = match images {
+        Some(images) => nok_cri::serve(path, runtime, images, stopping).await,
+        None => nok_cri::serve(path, runtime, nok_cri::NoImages, stopping).await,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let served = {
+        let _ = images;
+        nok_cri::serve(path, runtime, nok_cri::NoImages, stopping).await
+    };
     if let Err(e) = served {
         tracing::error!("CRI server failed: {e}");
     }

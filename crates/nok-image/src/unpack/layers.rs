@@ -9,9 +9,10 @@
 //!
 //! A layer is unpacked in `tmp/`, checked against its diff_id, synced and
 //! renamed into place; `done` comes after. A directory without `done` is
-//! the leftover of a crash and is unpacked again. Removing layers is
-//! Phase 3 (garbage collection).
+//! the leftover of a crash and is unpacked again. [`Layers::retain`]
+//! removes the layers no image or container uses (WBS 3.7).
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,10 +23,10 @@ use rustix::fd::AsFd;
 use super::apply::{Options, UnpackError, apply};
 use super::stream::{MAX_UNPACKED, Measured, decode};
 use crate::config::{ConfigError, parse_config};
-use crate::digest::Digest;
+use crate::digest::{Algorithm, Digest};
 use crate::limits;
 use crate::manifest::{Descriptor, ManifestError, Parsed, layer_compression, parse_manifest};
-use crate::store::{ImageRecord, Store, StoreError, read_blob};
+use crate::store::{ImageRecord, Removed, Store, StoreError, read_blob};
 
 const DONE: &str = "done";
 
@@ -178,6 +179,44 @@ impl Layers {
             },
         )?;
         Ok(self.path(diff_id))
+    }
+
+    /// Removes every unpacked layer whose diff_id is not in `keep` and whose
+    /// lowerdir is not in `in_use`. `done` goes first, so that a layer cut
+    /// short by a crash is unpacked again rather than used.
+    pub fn retain(
+        &self,
+        keep: &HashSet<Digest>,
+        in_use: &HashSet<PathBuf>,
+    ) -> Result<Removed, LayerError> {
+        let mut removed = Removed::default();
+        for algorithm in [Algorithm::Sha256, Algorithm::Sha512] {
+            let dir = self.root.join(algorithm.name());
+            let entries = fs::read_dir(&dir).map_err(io_error(dir.display()))?;
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Ok(diff_id) = Digest::parse(&format!("{}:{name}", algorithm.name())) else {
+                    continue;
+                };
+                if keep.contains(&diff_id) || in_use.contains(&self.path(&diff_id)) {
+                    continue;
+                }
+                let layer = entry.path();
+                match fs::remove_file(layer.join(DONE)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(layer.display())(e)),
+                }
+                // Never follows links: a layer's symlinks stay inside it.
+                match fs::remove_dir_all(&layer) {
+                    Ok(()) => removed.add(0),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error(layer.display())(e)),
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Unpacks every layer of a pulled image; its lowerdirs, bottom first.

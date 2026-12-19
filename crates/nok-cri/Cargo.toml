@@ -9,8 +9,14 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+# Image RPCs (WBS 3.7): the `auth` field of kubelet's credentials.
+base64.workspace = true
 # Atomic writes of sandbox records.
 nok-common.workspace = true
+# Image RPCs (WBS 3.7): registry passwords stay `Secret`.
+nok-config.workspace = true
+# Image RPCs (WBS 3.7): pulls, names, unpacked layers and their collection.
+nok-image.workspace = true
 # Sandboxes (WBS 3.5): the spec on every platform, creation on Linux.
 nok-runtime.workspace = true
 prost.workspace = true

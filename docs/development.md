@@ -78,7 +78,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 | `cargo xtask vm` | 동작 (커널 직접 지정, 또는 디스크 이미지를 UEFI로 부팅. `--config-drive`, `--api-port`) | 권장 (없으면 TCG) |
 | `cargo xtask test vm` | 동작: NokOS 커널로 nok-init을 PID 1로 부팅해 마운트, 로그, 서비스 재시작, 좀비 회수, 재부팅, 전원 차단, 진짜 nokd의 시작과 정상 종료, DHCP와 정적 IP, 시간 동기화, 설정 드라이브, STATE 파티션, VM 밖에서 nokctl로 접속과 재부팅 확인, 부팅 타임라인, 디스크 이미지를 UEFI로 부팅, 설정 드라이브의 관리 API 인증서, nokd 강제 종료 뒤 컨테이너 복구, 관리 API로 디버그 컨테이너 pull·run·ps·stop·rm(시험용 레지스트리), 공식 nginx·redis·postgres 실행과 메모리·CPU 제한, 그 사이 nokd 강제 종료(`apps`). 커널, e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 권장 (없으면 TCG) |
 | `cargo xtask test boot-loop` | 동작: 디스크 이미지를 UEFI로 100번 부팅하고(매번 전원 차단), 디스크를 키운 뒤 5번 더 부팅. STATE 유지 확인, 부팅 단계별 통계(WBS 1.13). e2fsprogs, 디스크 이미지, OVMF를 먼저 준비해야 함 | 필요 (서버에서만) |
-| `cargo xtask test cri` | 동작 (WBS 3.1): nok-cri의 CRI 소켓을 띄우고 고정한 crictl v1.37.0으로 `version`·`info`·`runtime-config`(CGROUPFS), `pods`(빈 목록), 구현 전 RPC(`images`)의 `Unimplemented`를 확인. VM 없음, Linux x86_64 전용 | - (서버 kvm.yml에서 실행) |
+| `cargo xtask test cri` | 동작 (WBS 3.1): nok-cri의 CRI 소켓을 띄우고 고정한 crictl v1.37.0으로 `version`·`info`·`runtime-config`(CGROUPFS), `pods`(빈 목록), xtask 레지스트리 이미지의 `pull`·`images`·`inspecti`·`imagefsinfo`·`rmi`(WBS 3.7)를 확인. VM 없음, Linux x86_64 전용 | - (서버 kvm.yml에서 실행) |
 | `cargo xtask kernel` | 동작 (WBS 1.1): 고정 버전 커널을 `kernel/` 설정 조각으로 빌드. 리눅스 전용 | - |
 | `cargo xtask rootfs` | 동작 (WBS 1.9): 읽기 전용 루트 파일시스템(erofs)을 `target/image/x86_64`에 만듦. 빌더 안에서 실행 | - |
 | `cargo xtask disk` | 동작 (WBS 1.9): GPT 디스크 이미지와 GPL 소스(`sources/`), `SHA256SUMS`. `--qcow2`는 qcow2 사본, `--check`는 두 번 만들어 바이트 비교. 빌더 안에서 실행 | - |
@@ -347,6 +347,18 @@ rootfs의 `/usr/bin/kubelet`은 공식 소스를 CGO 없이 빌드한 정적 바
 - KubeletConfiguration에 `cgroupDriver`는 없습니다. 런타임이 `RuntimeConfig`로 알립니다.
 - 인증서를 5분 안에 받지 못하면 kubelet이 끝나고 nok-init이 다시 띄웁니다.
 - **시험:** `cargo xtask test vm`의 `disk-kubelet` 사례. 없는 API 서버 주소로 설정하고, kubelet이 세 RPC를 부르는 로그와 토큰이 콘솔에 없는지 확인합니다. 클러스터 합류(노드 Ready)는 3.10입니다.
+
+### CRI 이미지 RPC (WBS 3.7)
+
+nok-image(2.4~2.6)의 저장소 위에서 답합니다(#105).
+
+- **공유:** nokd가 이미지 저장소·풀린 레이어·레지스트리 클라이언트를 한 번만 열어 디버그 컨테이너와 CRI가 함께 씁니다. nok-init 밖에서 실행한 nokd에는 이미지 서비스가 없습니다(`Unimplemented`).
+- **ID와 찾기:** 이미지 ID는 설정 다이제스트(`sha256:…`)입니다. 전체 ID, 이름(`nginx` = `docker.io/library/nginx:latest`, `이름@레지스트리 다이제스트`), 겹치지 않는 ID 앞부분 순서로 찾습니다. 같은 ID의 이름은 `Image` 하나로 묶습니다.
+- **`PullImage`:** 레이어를 받고 풀기까지 합니다(동시에 2개). kubelet 자격 증명은 `username`·`password`나 `auth`(base64)만 받고, 토큰만 있으면 거부합니다. 자격 증명은 레지스트리 자신에만 보내고 미러에는 보내지 않습니다.
+- **`RemoveImage`:** 그 ID의 이름을 모두 지운 뒤 GC를 돌립니다. 없는 이미지도 성공입니다.
+- **GC:** 남은 이름이 쓰지 않는 블롭과 풀린 레이어를 지웁니다. 컨테이너는 루트 파일시스템을 마운트하기 전에 `/var/lib/nok/containers/<id>/lowers`에 레이어 목록을 적고, 그 레이어는 남깁니다. 목록이 없는 컨테이너가 있으면 그 회차에는 레이어를 지우지 않습니다. 받기·풀기·루트 준비는 `Store::gc_lock`을 공유로, GC는 독점으로 잡습니다.
+- **`ImageFsInfo`:** 이미지 파일시스템 하나(마운트 지점 `/var/lib/nok/images`). 사용량은 이미지 저장소와 컨테이너 쓰기 계층의 du(마운트를 넘지 않음)이고 30초 동안 재사용합니다.
+- **시험:** 단위 시험(저장소에 직접 넣은 이미지로 RPC), 서버에서 `cargo xtask test cri`가 xtask 레지스트리로 `crictl pull`·`images`·`inspecti`·`imagefsinfo`·`rmi`를 확인합니다.
 
 ### 보안 기본값 (WBS 2.10)
 
