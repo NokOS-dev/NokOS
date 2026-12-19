@@ -1,6 +1,6 @@
 [package]
 name = "nok-state"
-description = "Prepares the STATE partition and mounts it on /var (ADR-014)"
+description = "Prepares the STATE partition and mounts it on /var (ADR-014); the host mount helper (ADR-019)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

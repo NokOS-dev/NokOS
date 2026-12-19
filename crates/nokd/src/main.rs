@@ -79,6 +79,8 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "nokd started");
     let boot = Arc::new(boot::Recorder::system(power::started_by_init()));
     boot.record(stage::NOKD_START, env!("CARGO_PKG_VERSION"));
+    #[cfg(target_os = "linux")]
+    machine_id();
     // The runtime keeps the vault open while nokd runs: nok-init closes its
     // end when this one closes.
     let (_runtime, node) = containers(vault_hello(vault).await).await;
@@ -101,6 +103,7 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
         boot.clone(),
         stopping.clone(),
     ));
+    let cri = tokio::spawn(cri(stopping.clone()));
     let api = tokio::spawn(management_api(
         args.listen,
         pki_paths,
@@ -120,11 +123,26 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     if let Err(e) = api.await {
         tracing::error!("management API task failed: {e}");
     }
+    if let Err(e) = cri.await {
+        tracing::error!("CRI server task failed: {e}");
+    }
     if let Err(e) = network.await {
         tracing::error!("network task failed: {e}");
     }
     tracing::info!("nokd stopped");
     Ok(())
+}
+
+/// `/etc/machine-id`, before kubelet reads it (#97). Small files: no need to
+/// leave the async thread.
+#[cfg(target_os = "linux")]
+fn machine_id() {
+    use nokd::machine_id::{KEPT, Origin, PUBLISHED, ensure, urandom};
+    match ensure(KEPT.as_ref(), PUBLISHED.as_ref(), urandom) {
+        Ok(Origin::Created) => tracing::info!("machine id created"),
+        Ok(Origin::Kept) => tracing::info!("machine id kept"),
+        Err(e) => tracing::error!("no machine id: {e}"),
+    }
 }
 
 /// The vault socket nok-init passed, if any (ADR-016).
@@ -381,6 +399,16 @@ async fn management_api(
             }
         }
         let _ = tokio::time::timeout(RETRY, stopping.wait_for(|stop| *stop)).await;
+    }
+}
+
+/// The CRI server kubelet talks to (docs/plan.md §5.6). It logs "CRI server
+/// stopped" only after serving, which the boot test checks.
+async fn cri(stopping: watch::Receiver<bool>) {
+    let path = std::path::Path::new(nok_cri::SOCKET);
+    let served = nok_cri::serve(path, nok_cri::Runtime::new(), nok_cri::NoImages, stopping).await;
+    if let Err(e) = served {
+        tracing::error!("CRI server failed: {e}");
     }
 }
 

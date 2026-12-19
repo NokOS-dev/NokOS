@@ -17,7 +17,19 @@ use crate::vm::Arch;
 use crate::{cni, e2fsprogs, kernel, util};
 
 /// OS binaries in `/usr/bin`; nokctl runs on the operator's machine.
-pub const BINARIES: &[&str] = &["nok-init", "nok-state", "nokd"];
+/// nok-mount comes with the nok-state package.
+pub const BINARIES: &[&str] = &["nok-init", "nok-state", "nok-mount", "nokd"];
+/// Names that run nok-mount (ADR-019, #97); kubelet looks them up in PATH.
+const MOUNT_NAMES: &[&str] = &["mount", "umount"];
+/// Mount points of the writable host paths that nok-init binds (ADR-020).
+const HOST_MOUNT_POINTS: &[&str] = &[
+    "etc/cni",
+    "etc/cni/net.d",
+    "etc/kubernetes",
+    "opt",
+    "opt/cni",
+    "opt/cni/bin",
+];
 /// UUID of the erofs filesystem, fixed for reproducible images.
 const UUID: &str = "a6a80b5a-4dcd-429b-9b19-9ad309de9bdb";
 /// Mount points: a read-only root cannot get them at boot.
@@ -171,8 +183,14 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
     ] {
         entries.push((dir.to_owned(), Entry::Dir));
     }
+    for dir in HOST_MOUNT_POINTS {
+        entries.push(((*dir).to_owned(), Entry::Dir));
+    }
     for name in BINARIES {
         entries.push((format!("usr/bin/{name}"), file(bin.join(name), 0o755)));
+    }
+    for name in MOUNT_NAMES {
+        entries.push((format!("usr/bin/{name}"), Entry::Link("nok-mount")));
     }
     for name in e2fsprogs::PROGRAMS {
         let from = e2fs.join(arch.name()).join(name);
@@ -208,6 +226,11 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
     entries.push((
         "etc/resolv.conf".to_owned(),
         Entry::Link("../run/nok/resolv.conf"),
+    ));
+    // nokd keeps it on STATE and copies it there (#97).
+    entries.push((
+        "etc/machine-id".to_owned(),
+        Entry::Link("../run/nok/machine-id"),
     ));
     entries.push((
         "etc/ssl/certs/ca-certificates.crt".to_owned(),
@@ -288,6 +311,25 @@ mod tests {
         ] {
             assert!(paths.contains(&p), "{p}");
         }
+    }
+
+    #[test]
+    fn node_host_files_are_there() {
+        let entries = entries(Arch::X86_64, Path::new("linux")).unwrap();
+        let find = |path: &str| entries.iter().find(|(p, _)| p == path).map(|(_, e)| e);
+        for dir in ["etc/cni/net.d", "opt/cni/bin", "etc/kubernetes"] {
+            assert!(matches!(find(dir), Some(Entry::Dir)), "{dir}");
+        }
+        for name in ["usr/bin/mount", "usr/bin/umount"] {
+            assert!(
+                matches!(find(name), Some(Entry::Link("nok-mount"))),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            find("etc/machine-id"),
+            Some(Entry::Link("../run/nok/machine-id"))
+        ));
     }
 
     #[test]

@@ -21,6 +21,9 @@
 //! The certificates of the test are in [`TEST_PKI`]: `/var` is mounted over the
 //! initramfs.
 //!
+//! With `nok.test=node-host` it checks the host paths for kubelet and runs
+//! `mount` and `umount` (nok-mount), then asks PID 1 to reboot (WBS 3.4).
+//!
 //! With `nok.test=cni` it becomes `cni-check` (an example of nok-net), which
 //! runs the CNI plugins of the root filesystem (WBS 3.6).
 //!
@@ -131,6 +134,9 @@ fn main() {
     let words: Vec<_> = cmdline.split_whitespace().collect();
     if let Some(test) = words.iter().find_map(|w| w.strip_prefix("nok.test=state-")) {
         state(test);
+    }
+    if words.contains(&"nok.test=node-host") {
+        node_host();
     }
     if words.contains(&"nok.test=cni") {
         let error = Command::new("/usr/bin/cni-check").exec();
@@ -262,6 +268,93 @@ fn state(test: &str) -> ! {
         signals::ask_reboot();
     }
     forever()
+}
+
+/// Checks the host paths and the mount helper for kubelet, then asks PID 1 to
+/// reboot (#97).
+fn node_host() -> ! {
+    let info = fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo");
+    assert!(shared(&info, "/"), "/ is not shared");
+    println!("supervised: / is shared");
+    for path in [
+        "/etc/cni/net.d",
+        "/opt/cni/bin",
+        "/etc/kubernetes",
+        "/var/lib/kubelet",
+    ] {
+        assert!(shared(&info, path), "{path} is not a shared mount");
+        let file = format!("{path}/.nok-test");
+        fs::write(&file, "x").unwrap_or_else(|e| panic!("write in {path}: {e}"));
+        fs::remove_file(&file).expect("remove the test file");
+    }
+    println!("supervised: host paths are shared mounts and writable");
+
+    let tmpfs = "/var/lib/kubelet/nok-tmpfs";
+    fs::create_dir_all(tmpfs).expect("make the tmpfs mount point");
+    helper(
+        "mount",
+        &["-t", "tmpfs", "-o", "size=1m,nosuid,nodev", "tmpfs", tmpfs],
+    );
+    let info = fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo");
+    assert_eq!(mount_line(&info, tmpfs).map(|l| l.1), Some("tmpfs"));
+    println!("supervised: mount -t tmpfs ok");
+
+    let (source, target) = ("/var/lib/kubelet/nok-source", "/var/lib/kubelet/nok-ro");
+    for dir in [source, target] {
+        fs::create_dir_all(dir).expect("make a bind folder");
+    }
+    fs::write(format!("{source}/file"), "kept").expect("write the bind source");
+    helper("mount", &["-o", "bind,ro", source, target]);
+    let read = fs::read_to_string(format!("{target}/file")).expect("read through the bind");
+    assert_eq!(read, "kept");
+    let error = fs::write(format!("{target}/new"), "x").expect_err("the bind is read-only");
+    assert_eq!(error.raw_os_error(), Some(30), "EROFS: {error}");
+    println!("supervised: read-only bind ok");
+
+    helper("umount", &[target]);
+    helper("umount", &[tmpfs]);
+    let again = Command::new("/usr/bin/umount")
+        .arg(tmpfs)
+        .output()
+        .expect("run umount");
+    let stderr = String::from_utf8_lossy(&again.stderr);
+    assert_eq!(again.status.code(), Some(32), "{stderr}");
+    assert!(stderr.contains("not mounted"), "{stderr}");
+    println!("supervised: umount says not mounted");
+    signals::ask_reboot();
+    forever()
+}
+
+/// Runs `/usr/bin/<name>` with `args`; it must succeed.
+fn helper(name: &str, args: &[&str]) {
+    let out = Command::new(format!("/usr/bin/{name}"))
+        .args(args)
+        .output()
+        .unwrap_or_else(|e| panic!("run {name}: {e}"));
+    assert!(
+        out.status.success(),
+        "{name} {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Whether the mount on `path` takes part in shared propagation.
+fn shared(info: &str, path: &str) -> bool {
+    mount_line(info, path).is_some_and(|(optional, _)| optional.contains("shared:"))
+}
+
+/// The optional fields and the filesystem type of the last mount on `path`.
+fn mount_line<'a>(info: &'a str, path: &str) -> Option<(&'a str, &'a str)> {
+    // "id parent major:minor root mount-point options optional... - type ...".
+    info.lines().rev().find_map(|line| {
+        let (left, right) = line.split_once(" - ")?;
+        let mut fields = left.splitn(7, ' ').skip(4);
+        if fields.next()? != path {
+            return None;
+        }
+        let optional = fields.nth(1).unwrap_or("");
+        Some((optional, right.split(' ').next()?))
+    })
 }
 
 /// Filesystem type and options of `/var`.
