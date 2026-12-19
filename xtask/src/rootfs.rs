@@ -233,6 +233,18 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
             mode: 0o644,
         },
     ));
+    // kubelet looks up its own user for user namespace mappings, with Go's
+    // reader of these files (no cgo); without them it does not start.
+    // No `kubelet` user: it then uses its default mappings.
+    for (path, text) in [("etc/passwd", PASSWD), ("etc/group", GROUP)] {
+        entries.push((
+            path.to_owned(),
+            Entry::File {
+                from: Source::Text(text.to_owned()),
+                mode: 0o644,
+            },
+        ));
+    }
     // nokd writes the DNS servers there (WBS 1.6); musl reads it at every lookup.
     entries.push((
         "etc/resolv.conf".to_owned(),
@@ -282,6 +294,13 @@ fn os_release() -> String {
     let version = env!("CARGO_PKG_VERSION");
     format!("NAME=\"NokOS\"\nID=nokos\nVERSION_ID={version}\nPRETTY_NAME=\"NokOS {version}\"\n")
 }
+
+/// Only root and nobody: there is no login on the node (ADR-011).
+const PASSWD: &str = "\
+root:x:0:0:root:/root:/sbin/nologin
+nobody:x:65534:65534:nobody:/nonexistent:/sbin/nologin
+";
+const GROUP: &str = "root:x:0:\nnobody:x:65534:\n";
 
 const SOURCES_NOTE: &str = "\
 The Linux kernel (on the EFI system partition) and e2fsprogs (mke2fs, e2fsck,
@@ -360,6 +379,10 @@ mod tests {
             find("etc/machine-id"),
             Some(Entry::Link("../run/nok/machine-id"))
         ));
+        for path in ["etc/passwd", "etc/group"] {
+            assert!(matches!(find(path), Some(Entry::File { .. })), "{path}");
+        }
+        assert!(!PASSWD.contains("kubelet") && PASSWD.starts_with("root:x:0:0:"));
     }
 
     #[test]
