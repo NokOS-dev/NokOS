@@ -45,12 +45,44 @@ fn lock(table: &Table) -> MutexGuard<'_, BTreeMap<String, Entry>> {
     table.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The image store, unpacked layers and registry client, opened once and
+/// shared by the debug containers and the CRI (WBS 3.7): opening the store
+/// twice would empty the other's `ingest/`, and the GC lock lives in it.
+#[derive(Debug, Clone)]
+pub struct ImageParts {
+    pub store: Arc<Store>,
+    pub layers: Arc<Layers>,
+    pub client: Arc<Client>,
+}
+
+impl ImageParts {
+    /// Opens `/var/lib/nok/images`. Blocks.
+    pub fn open(registry: RegistryConfig) -> Result<Self, ContainerError> {
+        let store = Store::open(store::ROOT).map_err(|e| failed("image store")(e.to_string()))?;
+        let layers = Layers::open(&store, Options::for_this_process())
+            .map_err(|e| failed("layers")(e.to_string()))?;
+        let roots = match load_roots(std::path::Path::new(CA_BUNDLE), &registry.extra_ca) {
+            Ok(roots) => roots,
+            Err(e) => {
+                tracing::warn!("registries: {e}; only plain HTTP mirrors can be used");
+                roots_from(registry.extra_ca.clone())
+            }
+        };
+        let client = Client::new(registry, roots).map_err(|e| failed("registry")(e.to_string()))?;
+        Ok(Self {
+            store: Arc::new(store),
+            layers: Arc::new(layers),
+            client: Arc::new(client),
+        })
+    }
+}
+
 /// The node: everything a debug container needs.
 #[derive(Debug)]
 pub struct Node {
     runtime: Runtime,
     store: Arc<Store>,
-    layers: Layers,
+    layers: Arc<Layers>,
     overlay: Overlay,
     client: Arc<Client>,
     records: Records,
@@ -73,26 +105,19 @@ fn run_error(e: RunError) -> ContainerError {
 }
 
 impl Node {
-    /// Opens the image store and takes the containers recovery found
-    /// (WBS 2.11). Root filesystems and records no container has are
-    /// removed: after a reboot, `/var/lib/nok/containers` still has them.
-    /// Blocks.
+    /// Takes the containers recovery found (WBS 2.11). Root filesystems and
+    /// records no container has are removed: after a reboot,
+    /// `/var/lib/nok/containers` still has them. Blocks.
     pub fn start(
         runtime: Runtime,
         found: Vec<Container>,
-        registry: RegistryConfig,
+        images: ImageParts,
     ) -> Result<Arc<Self>, ContainerError> {
-        let store = Store::open(store::ROOT).map_err(|e| failed("image store")(e.to_string()))?;
-        let layers = Layers::open(&store, Options::for_this_process())
-            .map_err(|e| failed("layers")(e.to_string()))?;
-        let roots = match load_roots(std::path::Path::new(CA_BUNDLE), &registry.extra_ca) {
-            Ok(roots) => roots,
-            Err(e) => {
-                tracing::warn!("registries: {e}; only plain HTTP mirrors can be used");
-                roots_from(registry.extra_ca.clone())
-            }
-        };
-        let client = Client::new(registry, roots).map_err(|e| failed("registry")(e.to_string()))?;
+        let ImageParts {
+            store,
+            layers,
+            client,
+        } = images;
         let table: Table = Arc::default();
         let watched = Arc::clone(&table);
         let watching = runtime.clone();
@@ -100,10 +125,10 @@ impl Node {
             .map_err(|e| failed("watch thread")(e.to_string()))?;
         let node = Arc::new(Self {
             runtime,
-            store: Arc::new(store),
+            store,
             layers,
             overlay: Overlay::new(snapshot::ROOT),
-            client: Arc::new(client),
+            client,
             records: Records::new(super::record::DIR),
             table,
             watcher,
@@ -187,12 +212,17 @@ impl Node {
                 )));
             }
         }
-        let (image, lowers) = self.image(&spec.image)?;
         let id = spec.id.as_str();
-        let rootfs = self
-            .overlay
-            .prepare(id, &lowers)
-            .map_err(|e| failed("root filesystem")(e.to_string()))?;
+        let (image, rootfs) = {
+            // Until the root filesystem records its layers.
+            let _preparing = self.store.gc_lock().blocking_read();
+            let (image, lowers) = self.image(&spec.image)?;
+            let rootfs = self
+                .overlay
+                .prepare(id, &lowers)
+                .map_err(|e| failed("root filesystem")(e.to_string()))?;
+            (image, rootfs)
+        };
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         let undo = |error: ContainerError| {
             let _ = self.records.remove(id);
@@ -360,6 +390,8 @@ impl Containers for Shared {
             .acquire()
             .await
             .map_err(|e| ContainerError::Failed(e.to_string()))?;
+        // Until the layers are unpacked: nothing pulled may be collected.
+        let _pulling = node.store.gc_lock().read().await;
         let wanted = Wanted::host();
         let record = node
             .client
