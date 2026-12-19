@@ -343,7 +343,7 @@ mod linux {
                     NamespaceType::Cgroup,
                 ]
                 .into_iter()
-                .map(|typ| Namespace { typ })
+                .map(Namespace::new)
                 .collect(),
                 cgroups_path: None,
                 resources: None,

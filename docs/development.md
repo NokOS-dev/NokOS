@@ -331,7 +331,7 @@ pause 프로세스 없이 namespace 파일을 bind mount해 고정합니다(ADR-
 - **기록:** `<dir>/sandbox.json`(원자적 쓰기). nokd가 다시 시작하면 다시 읽고, 기록이 없는 디렉터리는 지웁니다. 재부팅하면 `/run`과 함께 사라집니다.
 - **CRI:** `RunPodSandbox`·`StopPodSandbox`·`RemovePodSandbox`·`PodSandboxStatus`·`ListPodSandbox`. 중지·삭제는 여러 번 불러도 됩니다. ID는 64자리 16진수이고, 겹치지 않는 앞부분으로도 찾습니다.
 - **거부:** shareProcessNamespace(PID `POD`, 아직 지원 안 함), user namespace, TARGET 모드, 평범한 절대 경로가 아닌 `cgroup_parent`, namespace에 속하지 않거나 그 namespace가 호스트 것인 sysctl.
-- **아직 없는 것:** 컨테이너 합류(3.8), CNI 네트워크와 Pod IP(3.6). `cgroup_parent`는 기록만 하고 3.8에서 씁니다.
+- **아직 없는 것:** CNI 네트워크와 Pod IP(3.6 실행기의 CRI 연결). 컨테이너 합류는 아래 "CRI 컨테이너 RPC (WBS 3.8)".
 - **시험:** `cargo xtask test vm`의 `runtime` 사례(`sandbox`, `sandbox host and failure`). 단위 시험은 가짜 백엔드로 RPC 동작을 확인합니다.
 
 ### kubelet (WBS 3.9)
@@ -359,6 +359,22 @@ nok-image(2.4~2.6)의 저장소 위에서 답합니다(#105).
 - **GC:** 남은 이름이 쓰지 않는 블롭과 풀린 레이어를 지웁니다. 컨테이너는 루트 파일시스템을 마운트하기 전에 `/var/lib/nok/containers/<id>/lowers`에 레이어 목록을 적고, 그 레이어는 남깁니다. 목록이 없는 컨테이너가 있으면 그 회차에는 레이어를 지우지 않습니다. 받기·풀기·루트 준비는 `Store::gc_lock`을 공유로, GC는 독점으로 잡습니다.
 - **`ImageFsInfo`:** 이미지 파일시스템 하나(마운트 지점 `/var/lib/nok/images`). 사용량은 이미지 저장소와 컨테이너 쓰기 계층의 du(마운트를 넘지 않음)이고 30초 동안 재사용합니다.
 - **시험:** 단위 시험(저장소에 직접 넣은 이미지로 RPC), 서버에서 `cargo xtask test cri`가 xtask 레지스트리로 `crictl pull`·`images`·`inspecti`·`imagefsinfo`·`rmi`를 확인합니다.
+
+### CRI 컨테이너 RPC (WBS 3.8)
+
+`CreateContainer`·`StartContainer`·`StopContainer`·`RemoveContainer`·`ListContainers`·`ContainerStatus`(#108).
+
+- **구조:** nok-cri `containers`가 기록·변환·RPC를 맡고, 실행은 `Backend` trait로 nokd의 노드(`containers::cri`)가 합니다. 디버그 컨테이너와 런타임·감시 스레드·overlay·로그 복사를 함께 씁니다. 관리 API(`nokctl ps` 등)는 CRI 컨테이너를 보이지도 건드리지도 않습니다.
+- **기록:** `/run/nok/cri/containers/<id>/container.json`을 런타임 생성 전에 씁니다. 같은 디렉터리에 `resolv.conf`(샌드박스 설정의 DNS)와 `hostname`이 있고 컨테이너에 bind됩니다. 재시작 때 기록이 있는 컨테이너는 CRI 것이고, 컨테이너가 없는 기록은 지웁니다.
+- **변환(순수 함수, 퍼징 대상):** 명령은 kubelet 규칙(`command`가 이미지 Entrypoint를, `args`가 Cmd를 대신함), env는 이미지 위에 요청, 사용자는 `run_as_*` 또는 이미지 `User`(이름은 이미지의 `/etc/passwd`·`/etc/group`을 루트 밖으로 나가지 않고 읽어 찾음, 속한 그룹을 보조 그룹에 더함).
+- **namespace:** net·ipc·uts는 샌드박스 고정 파일에 `setns`로 합류(`Namespace.path`), host 모드면 없음. pid는 컨테이너마다(hostPID면 없음), mnt·cgroup은 새로. cgroup은 `<cgroup_parent>/<id>`.
+- **마운트:** containerd 기본값, kubelet 마운트(`rbind`, `ro`, `rprivate`·`rslave`; 같은 자리의 기본값을 대신함, 없는 호스트 디렉터리는 만듦), 장치는 bind. `rslave`가 있으면 루트도 rslave(runc와 같음).
+- **보안:** privileged면 capability 전부, seccomp·가린 경로 없음, 호스트 `/dev`, 쓰기 가능한 `/sys`. 아니면 기본 14개에 추가·삭제(`ALL` 포함), seccomp `RuntimeDefault`·`Unconfined`, kubelet이 준 가린·읽기 전용 경로.
+- **거부:** 양방향(`rshared`) 전파, 이미지 볼륨, ID 매핑 마운트, `recursive_read_only`, seccomp·AppArmor `Localhost`, ambient capability, 0이 아닌 hugepage 제한, PID `TARGET`, CDI 장치.
+- **Stop:** CRI `stop_signal` → 이미지 `StopSignal` → SIGTERM, 시간 제한 뒤 SIGKILL, 끝날 때까지 기다립니다. `StopPodSandbox`는 남은 컨테이너를 죽이고, `RemovePodSandbox`는 컨테이너도 지웁니다.
+- **로그:** `<log_directory>/<log_path>`에 2.12 방식으로 씁니다. stdin·tty는 받아들이되 3.11까지 쓰지 않습니다.
+- **알려진 한계:** `oom_score_adj`(3.12), Pod 안 `/dev/shm` 공유 없음, 장치 cgroup 제한 없음.
+- **시험:** 단위 시험(변환, 가짜 백엔드로 만들기~삭제·재시작), VM `runtime` 사례 `sandbox join`, crictl `ps -a`.
 
 ### 보안 기본값 (WBS 2.10)
 

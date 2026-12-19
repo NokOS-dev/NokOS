@@ -3,6 +3,7 @@
 //! The protocol code is generated from `proto/` by `cargo xtask proto` and
 //! committed, so that building does not need protoc.
 
+pub mod containers;
 pub mod images;
 pub mod runtime;
 pub mod sandbox;

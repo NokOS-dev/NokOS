@@ -19,6 +19,10 @@ const MAX_SYSCTL: usize = 4096;
 /// Most sysctls in one sandbox.
 const MAX_SYSCTLS: usize = 64;
 
+/// The directory in a sandbox's directory that holds its pinned namespaces,
+/// one file per [`NsKind::name`].
+pub const NS_DIR: &str = "ns";
+
 /// A namespace a sandbox may own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

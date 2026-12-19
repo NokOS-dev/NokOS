@@ -210,7 +210,7 @@ mod linux {
                     NamespaceType::Uts,
                 ]
                 .into_iter()
-                .map(|typ| Namespace { typ })
+                .map(Namespace::new)
                 .collect(),
                 cgroups_path: None,
                 resources: None,

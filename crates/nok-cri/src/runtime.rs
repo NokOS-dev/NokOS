@@ -1,22 +1,27 @@
-//! The runtime service: version, status, runtime configuration and pod
-//! sandboxes.
+//! The runtime service: version, status, runtime configuration, pod
+//! sandboxes and containers.
 //!
 //! Every other RPC answers `Unimplemented` until its WBS item adds it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tonic::{Request, Response, Status};
 
+use crate::containers::Containers;
 use crate::sandbox::Pods;
 use crate::v1::runtime_service_server::RuntimeService;
 use crate::v1::{
-    CgroupDriver, LinuxRuntimeConfiguration, ListPodSandboxRequest, ListPodSandboxResponse,
-    PodSandboxStatusRequest, PodSandboxStatusResponse, RemovePodSandboxRequest,
-    RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition,
-    RuntimeConfigRequest, RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler,
-    RuntimeHandlerFeatures, RuntimeStatus, StatusRequest, StatusResponse, StopPodSandboxRequest,
-    StopPodSandboxResponse, VersionRequest, VersionResponse,
+    CgroupDriver, ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
+    CreateContainerResponse, LinuxRuntimeConfiguration, ListContainersRequest,
+    ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse, PodSandboxStatusRequest,
+    PodSandboxStatusResponse, RemoveContainerRequest, RemoveContainerResponse,
+    RemovePodSandboxRequest, RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse,
+    RuntimeCondition, RuntimeConfigRequest, RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler,
+    RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest, StartContainerResponse,
+    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
+    StopPodSandboxRequest, StopPodSandboxResponse, VersionRequest, VersionResponse,
 };
 
 /// Version of the kubelet runtime API that kubelet itself sends; every CRI
@@ -37,11 +42,17 @@ const NETWORK_NOT_READY: &str = "NetworkPluginNotReady";
 #[derive(Debug)]
 pub struct Runtime {
     pods: Arc<Pods>,
+    containers: Arc<Containers>,
 }
 
 impl Runtime {
-    pub fn new(pods: Arc<Pods>) -> Self {
-        Self { pods }
+    pub fn new(pods: Arc<Pods>, containers: Arc<Containers>) -> Self {
+        Self { pods, containers }
+    }
+
+    /// The full ID of a sandbox; `None` if there is none.
+    fn sandbox_id(&self, id: &str) -> Option<String> {
+        self.pods.status(id).ok().map(|record| record.id)
     }
 }
 
@@ -81,21 +92,29 @@ impl RuntimeService for Runtime {
         Ok(Response::new(RunPodSandboxResponse { pod_sandbox_id }))
     }
 
+    /// Kills what still runs in the sandbox, then marks it not ready.
     async fn stop_pod_sandbox(
         &self,
         request: Request<StopPodSandboxRequest>,
     ) -> Result<Response<StopPodSandboxResponse>, Status> {
-        self.pods.stop(&request.into_inner().pod_sandbox_id)?;
+        let id = request.into_inner().pod_sandbox_id;
+        if let Some(full) = self.sandbox_id(&id) {
+            self.containers.stop_sandbox(&full).await?;
+        }
+        self.pods.stop(&id)?;
         Ok(Response::new(StopPodSandboxResponse {}))
     }
 
+    /// Removes the sandbox's containers, then the sandbox.
     async fn remove_pod_sandbox(
         &self,
         request: Request<RemovePodSandboxRequest>,
     ) -> Result<Response<RemovePodSandboxResponse>, Status> {
-        self.pods
-            .remove(&request.into_inner().pod_sandbox_id)
-            .await?;
+        let id = request.into_inner().pod_sandbox_id;
+        if let Some(full) = self.sandbox_id(&id) {
+            self.containers.remove_sandbox(&full).await?;
+        }
+        self.pods.remove(&id).await?;
         Ok(Response::new(RemovePodSandboxResponse {}))
     }
 
@@ -114,7 +133,7 @@ impl RuntimeService for Runtime {
         Ok(Response::new(PodSandboxStatusResponse {
             status: Some(record.status()),
             info,
-            containers_statuses: Vec::new(),
+            containers_statuses: self.containers.statuses_of(&record.id),
             timestamp: 0,
         }))
     }
@@ -125,6 +144,81 @@ impl RuntimeService for Runtime {
     ) -> Result<Response<ListPodSandboxResponse>, Status> {
         let items = self.pods.list(request.into_inner().filter.as_ref());
         Ok(Response::new(ListPodSandboxResponse { items }))
+    }
+
+    async fn create_container(
+        &self,
+        request: Request<CreateContainerRequest>,
+    ) -> Result<Response<CreateContainerResponse>, Status> {
+        let request = request.into_inner();
+        let config = request
+            .config
+            .ok_or_else(|| Status::invalid_argument("no container config"))?;
+        let container_id = self
+            .containers
+            .create(
+                &request.pod_sandbox_id,
+                &config,
+                request.sandbox_config.as_ref(),
+            )
+            .await?;
+        Ok(Response::new(CreateContainerResponse { container_id }))
+    }
+
+    async fn start_container(
+        &self,
+        request: Request<StartContainerRequest>,
+    ) -> Result<Response<StartContainerResponse>, Status> {
+        self.containers
+            .start(&request.into_inner().container_id)
+            .await?;
+        Ok(Response::new(StartContainerResponse {}))
+    }
+
+    async fn stop_container(
+        &self,
+        request: Request<StopContainerRequest>,
+    ) -> Result<Response<StopContainerResponse>, Status> {
+        let request = request.into_inner();
+        let timeout = Duration::from_secs(u64::try_from(request.timeout).unwrap_or(0));
+        self.containers.stop(&request.container_id, timeout).await?;
+        Ok(Response::new(StopContainerResponse {}))
+    }
+
+    async fn remove_container(
+        &self,
+        request: Request<RemoveContainerRequest>,
+    ) -> Result<Response<RemoveContainerResponse>, Status> {
+        self.containers
+            .remove(&request.into_inner().container_id)
+            .await?;
+        Ok(Response::new(RemoveContainerResponse {}))
+    }
+
+    async fn list_containers(
+        &self,
+        request: Request<ListContainersRequest>,
+    ) -> Result<Response<ListContainersResponse>, Status> {
+        let containers = self.containers.list(request.into_inner().filter.as_ref());
+        Ok(Response::new(ListContainersResponse { containers }))
+    }
+
+    async fn container_status(
+        &self,
+        request: Request<ContainerStatusRequest>,
+    ) -> Result<Response<ContainerStatusResponse>, Status> {
+        let request = request.into_inner();
+        let (status, record) = self.containers.status(&request.container_id)?;
+        let mut info = HashMap::new();
+        if request.verbose
+            && let Ok(json) = serde_json::to_string(&record)
+        {
+            info.insert("info".to_owned(), json);
+        }
+        Ok(Response::new(ContainerStatusResponse {
+            status: Some(status),
+            info,
+        }))
     }
 }
 
@@ -201,9 +295,17 @@ pub(crate) mod tests {
 
     /// A runtime with no sandboxes, which cannot create any.
     pub(crate) fn test_runtime() -> Runtime {
-        let pods = Pods::open("/nonexistent/nok-cri-sandboxes", Arc::new(NoSandboxes))
-            .expect("open with a missing root");
-        Runtime::new(Arc::new(pods))
+        let pods = Arc::new(
+            Pods::open("/nonexistent/nok-cri-sandboxes", Arc::new(NoSandboxes))
+                .expect("open with a missing root"),
+        );
+        let containers = Containers::open(
+            "/nonexistent/nok-cri-containers",
+            Arc::new(crate::containers::NoContainers),
+            Arc::clone(&pods),
+        )
+        .expect("open with a missing root");
+        Runtime::new(pods, Arc::new(containers))
     }
 
     #[tokio::test]
@@ -274,9 +376,44 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn other_rpcs_are_unimplemented() {
         let error = test_runtime()
-            .list_containers(Request::new(Default::default()))
+            .exec_sync(Request::new(Default::default()))
             .await
             .expect_err("not implemented yet");
         assert_eq!(error.code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn containers_need_a_sandbox() {
+        let runtime = test_runtime();
+        let list = runtime
+            .list_containers(Request::new(ListContainersRequest::default()))
+            .await
+            .expect("list")
+            .into_inner();
+        assert!(list.containers.is_empty());
+        let error = runtime
+            .create_container(Request::new(CreateContainerRequest {
+                pod_sandbox_id: "missing".into(),
+                config: Some(Default::default()),
+                sandbox_config: None,
+            }))
+            .await
+            .expect_err("no sandbox");
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        let error = runtime
+            .container_status(Request::new(ContainerStatusRequest {
+                container_id: "missing".into(),
+                verbose: false,
+            }))
+            .await
+            .expect_err("no container");
+        assert_eq!(error.code(), tonic::Code::NotFound);
+        // Removing what is not there is fine.
+        runtime
+            .remove_container(Request::new(RemoveContainerRequest {
+                container_id: "missing".into(),
+            }))
+            .await
+            .expect("remove");
     }
 }

@@ -169,10 +169,7 @@ pub fn config(
         hostname: Some(spec.id.replace('_', "-")),
         mounts: mounts(),
         linux: Linux {
-            namespaces: namespaces
-                .into_iter()
-                .map(|typ| Namespace { typ })
-                .collect(),
+            namespaces: namespaces.into_iter().map(Namespace::new).collect(),
             cgroups_path: None,
             resources: resources(spec),
             seccomp: Some(seccomp::runtime_default(&caps, arch)),

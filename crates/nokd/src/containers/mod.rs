@@ -7,6 +7,8 @@
 //! (`node`), elsewhere [`Unsupported`], and a fake in tests.
 
 #[cfg(target_os = "linux")]
+pub mod cri;
+#[cfg(target_os = "linux")]
 mod logs;
 #[cfg(target_os = "linux")]
 pub mod node;
