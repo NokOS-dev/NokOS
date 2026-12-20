@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use nok_runtime::log::{Follow, Line, Stream};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use super::remotecommand::Streams;
 use super::spdy::{Incoming, Sender};
@@ -20,6 +20,8 @@ use super::spdy::{Incoming, Sender};
 const POLL: Duration = Duration::from_millis(100);
 /// How often the container is checked.
 const CHECK: Duration = Duration::from_millis(500);
+/// How long the log copy may take with a container's last output.
+const LAST_OUTPUT: Duration = Duration::from_millis(300);
 
 /// What attach connects to.
 pub struct Target {
@@ -44,8 +46,16 @@ impl std::fmt::Debug for Target {
 
 /// Follows `log` in a blocking task until `stop`, then reads it once more
 /// and sends the unfinished lines too.
-fn follow(log: PathBuf, stop: Arc<AtomicBool>, lines: mpsc::Sender<Line>) -> Result<(), String> {
-    let (_, mut follow) = Follow::new(&log, Some(0)).map_err(|e| format!("read the log: {e}"))?;
+fn follow(
+    log: PathBuf,
+    stop: Arc<AtomicBool>,
+    lines: mpsc::Sender<Line>,
+    started: oneshot::Sender<()>,
+) -> Result<(), String> {
+    let followed = Follow::new(&log, Some(0)).map_err(|e| format!("read the log: {e}"));
+    // Input may flow now: what it causes is past the starting point.
+    let _ = started.send(());
+    let (_, mut follow) = followed?;
     loop {
         let stopping = stop.load(Ordering::Acquire);
         let mut new = follow.poll().map_err(|e| format!("read the log: {e}"))?;
@@ -78,10 +88,12 @@ pub async fn run(
         input_ended,
     } = target;
     let stop = Arc::new(AtomicBool::new(false));
+    let (started_tx, started) = oneshot::channel();
     let output = log.map(|log| {
         let (lines_tx, mut lines) = mpsc::channel::<Line>(64);
         let stopping = Arc::clone(&stop);
-        let reader = tokio::task::spawn_blocking(move || follow(log, stopping, lines_tx));
+        let reader =
+            tokio::task::spawn_blocking(move || follow(log, stopping, lines_tx, started_tx));
         let (tx, stdout, stderr) = (tx.clone(), streams.stdout, streams.stderr);
         let writer = tokio::spawn(async move {
             while let Some(line) = lines.recv().await {
@@ -103,6 +115,8 @@ pub async fn run(
         (reader, writer)
     });
 
+    // Without a log there is nothing to wait for (the sender is dropped).
+    let _ = started.await;
     let input = match (streams.stdin.as_mut(), stdin) {
         (Some(stream), Some(fd)) => {
             let mut data = stream.take_data();
@@ -124,7 +138,11 @@ pub async fn run(
     let mut check = tokio::time::interval(CHECK);
     loop {
         tokio::select! {
-            _ = check.tick() => if !alive() { break },
+            _ = check.tick() => if !alive() {
+                // Its last output may still be on the way into the log.
+                tokio::time::sleep(LAST_OUTPUT).await;
+                break;
+            },
             stream = new.recv() => if stream.is_none() { break },
         }
     }

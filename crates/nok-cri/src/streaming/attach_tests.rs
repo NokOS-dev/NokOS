@@ -85,8 +85,8 @@ async fn output_after_attaching_and_input() {
     .unwrap();
     assert_eq!(&typed, b"typed");
 
-    // Give the follower time to start at the end of the file.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Input flows only once the follower has its starting point, so what
+    // comes right after the input is seen (as a container's answer).
     append(&log, Stream::Stdout, false, b"out");
     append(&log, Stream::Stderr, true, b"err part ");
     append(&log, Stream::Stderr, false, b"end");
