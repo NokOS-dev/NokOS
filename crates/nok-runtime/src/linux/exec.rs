@@ -9,22 +9,27 @@
 //! after taking the container's user, capabilities and seccomp filter, and
 //! waits for it. Its exit code is the command's, 128 + n for signal n;
 //! 126 when the command could not start, 127 when it was not found, with
-//! the reason on standard error. SIGTERM or SIGHUP to the helper kills the
-//! command: the streaming server sends one when the client goes away.
+//! the reason on standard error.
+//!
+//! The helper leads a process group that the command joins: the caller puts
+//! it in a new one (`process_group(0)`), or with a tty it starts a session.
+//! SIGKILL to that group ends both, which the streaming server does when the
+//! client goes away or a time limit passes.
 //!
 //! With `tty`, standard input is a pty's slave: the helper starts a session
 //! and makes it the controlling terminal, which the command inherits (the
-//! host has no setsid(1); ADR-018).
+//! host has no setsid(1); ADR-018). A terminal's ^C and ^\ reach the whole
+//! foreground group, so the helper blocks SIGINT and SIGQUIT, except while
+//! it starts the command: std passes the signal mask on to children.
 
 use std::fs;
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Command, ExitStatus};
 
 use nix::sched::CloneFlags;
 use nix::sys::signal::{SigSet, Signal as NixSignal};
-use nix::sys::signalfd::{SfdFlags, SignalFd};
 use rustix::process::{Pid, PidfdFlags};
 
 use super::{CONFIG, init};
@@ -144,22 +149,16 @@ fn run(args: &Args<'_>) -> Result<i32, Failure> {
     let executable = resolve_executable(name, config.path_var(), is_executable)
         .ok_or_else(|| (NOT_FOUND, format!("executable not found: {name}")))?;
 
-    // Signals come through a descriptor; the command starts with none
-    // blocked (std resets the mask in the child).
-    let mut mask = SigSet::empty();
-    for signal in [
-        NixSignal::SIGCHLD,
-        NixSignal::SIGTERM,
-        NixSignal::SIGHUP,
-        NixSignal::SIGINT,
-        NixSignal::SIGQUIT,
-    ] {
-        mask.add(signal);
+    // A terminal's ^C and ^\ are for the command; the helper outlives them
+    // to report its exit. Unblocked only while the command starts.
+    let mut terminal = SigSet::empty();
+    if args.tty {
+        terminal.add(NixSignal::SIGINT);
+        terminal.add(NixSignal::SIGQUIT);
     }
-    mask.thread_block()
+    terminal
+        .thread_block()
         .map_err(|e| cannot(format!("block signals: {e}")))?;
-    let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC)
-        .map_err(|e| cannot(format!("signalfd: {e}")))?;
     init::close_others_on_exec().map_err(cannot)?;
     init::lock_down(&config).map_err(cannot)?;
 
@@ -170,10 +169,14 @@ fn run(args: &Args<'_>) -> Result<i32, Failure> {
             command.env(key, value);
         }
     }
-    let child = command
-        .spawn()
-        .map_err(|e| cannot(format!("start {executable}: {e}")))?;
-    wait(child, &signals)
+    terminal
+        .thread_unblock()
+        .map_err(|e| cannot(format!("unblock signals: {e}")))?;
+    let spawned = command.spawn();
+    let _ = terminal.thread_block();
+    let mut child = spawned.map_err(|e| cannot(format!("start {executable}: {e}")))?;
+    let status = child.wait().map_err(|e| cannot(format!("wait: {e}")))?;
+    Ok(code(status))
 }
 
 /// The container's namespaces: every kind its configuration lists, new or
@@ -195,26 +198,6 @@ fn namespaces(config: &Config) -> CloneFlags {
 
 fn is_executable(path: &str) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-}
-
-/// Waits for the command; SIGTERM and SIGHUP kill it. The others are only
-/// taken off the queue: a terminal's ^C reaches the command itself.
-fn wait(mut child: Child, signals: &SignalFd) -> Result<i32, Failure> {
-    loop {
-        if let Some(status) = child.try_wait().map_err(|e| cannot(format!("wait: {e}")))? {
-            return Ok(code(status));
-        }
-        match signals.read_signal() {
-            Ok(Some(info)) => {
-                let signal = i32::try_from(info.ssi_signo).unwrap_or_default();
-                if signal == NixSignal::SIGTERM as i32 || signal == NixSignal::SIGHUP as i32 {
-                    let _ = child.kill();
-                }
-            }
-            Ok(None) | Err(nix::errno::Errno::EINTR) => {}
-            Err(e) => return Err(cannot(format!("read signals: {e}"))),
-        }
-    }
 }
 
 fn code(status: ExitStatus) -> i32 {

@@ -474,8 +474,9 @@ impl Runtime {
 
     /// The helper that runs `args` in a running container ([`exec`]): give
     /// it standard input, output and error (with `tty`, a pty's slave as
-    /// all three), spawn it and wait. Its exit code is the command's;
-    /// SIGTERM to it kills the command.
+    /// all three), spawn it and wait. Its exit code is the command's. It
+    /// leads a process group with the command (here, or by its own session
+    /// with a tty): SIGKILL to the group, numbered as the helper, ends both.
     pub fn exec_command(
         &self,
         container: &Container,
@@ -508,6 +509,11 @@ impl Runtime {
                 args,
             ))
             .env_clear();
+        // With a tty the helper starts a session, which a group leader
+        // cannot.
+        if !tty {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
         Ok(command)
     }
 
