@@ -391,6 +391,10 @@ mod tests {
             find("etc/machine-id"),
             Some(Entry::Link("../run/nok/machine-id"))
         ));
+        assert!(matches!(
+            find("etc/hosts"),
+            Some(Entry::Link("../run/nok/hosts"))
+        ));
         for path in ["etc/passwd", "etc/group"] {
             assert!(matches!(find(path), Some(Entry::File { .. })), "{path}");
         }

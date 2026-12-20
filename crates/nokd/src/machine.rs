@@ -332,6 +332,20 @@ mod tests {
     }
 
     #[test]
+    fn hosts_file_has_loopback_and_the_host_name() {
+        let config = config("version: 1\nhostname: nok-w1\n");
+        assert_eq!(
+            hosts_file(config.hostname.as_ref()),
+            "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n\
+             127.0.1.1\tnok-w1\n"
+        );
+        assert_eq!(
+            hosts_file(None),
+            "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n"
+        );
+    }
+
+    #[test]
     fn description_names_the_parts() {
         let config = config("version: 1\nnetwork: {ipv4: {address: 10.0.2.88/24}}\n");
         assert_eq!(
