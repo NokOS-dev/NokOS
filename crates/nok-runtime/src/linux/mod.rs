@@ -19,6 +19,7 @@
 pub mod exec;
 mod helper;
 mod init;
+mod input;
 mod logs;
 mod loopback;
 mod recovery;
@@ -156,6 +157,8 @@ pub struct Container {
     vault_keys: Vec<String>,
     /// The log its output goes to (WBS 2.12).
     log_path: Option<String>,
+    /// The writing end of its input pipe (WBS 3.11, [`input`]).
+    stdin: Option<OwnedFd>,
 }
 
 impl Container {
@@ -398,6 +401,7 @@ impl Runtime {
             adopted: false,
             vault_keys: Vec::new(),
             log_path: None,
+            stdin: None,
         };
         let persisted = match start_time {
             Some(_) => self.persist(&container),
