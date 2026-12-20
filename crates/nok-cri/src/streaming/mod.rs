@@ -7,5 +7,8 @@ pub mod attach;
 pub mod exec;
 pub mod portforward;
 pub mod remotecommand;
+pub mod server;
 pub mod spdy;
 pub mod tokens;
+
+pub use server::{Streaming, serve};
