@@ -11,6 +11,16 @@ publish.workspace = true
 [dependencies]
 # Image RPCs (WBS 3.7): the `auth` field of kubelet's credentials.
 base64.workspace = true
+# Streaming (WBS 3.11, ADR-018): SPDY/3.1 over an HTTP/1.1 upgrade on
+# 127.0.0.1. All of these were already built for tonic and nok-image.
+bytes.workspace = true
+# Streaming: our SPDY header blocks (no dictionary needed when writing).
+flate2.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util.workspace = true
+# Streaming: the peer's SPDY header blocks, with the SPDY/3 dictionary.
+miniz_oxide.workspace = true
 # Atomic writes of sandbox records.
 nok-common.workspace = true
 # Image RPCs (WBS 3.7): registry passwords stay `Secret`.
@@ -20,6 +30,8 @@ nok-image.workspace = true
 # Sandboxes (WBS 3.5): the spec on every platform, creation on Linux.
 nok-runtime.workspace = true
 prost.workspace = true
+# Streaming: the pty of `exec -t`, its window size, signals to the helper.
+rustix = { workspace = true, features = ["process", "pty", "termios"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -27,7 +39,8 @@ thiserror.workspace = true
 # services share one socket through a small router of our own.
 tonic = { workspace = true, features = ["codegen", "server"] }
 tonic-prost.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+# io-util, process: streaming copies and the exec helper.
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tracing.workspace = true
 

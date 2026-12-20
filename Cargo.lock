@@ -748,11 +748,18 @@ name = "nok-cri"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "bytes",
+ "flate2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "miniz_oxide",
  "nok-common",
  "nok-config",
  "nok-image",
  "nok-runtime",
  "prost",
+ "rustix",
  "serde",
  "serde_json",
  "thiserror",
