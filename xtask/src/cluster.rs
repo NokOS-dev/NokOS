@@ -559,6 +559,7 @@ fn user_data(
             ("K8S_MINOR", K8S_MINOR),
             ("K8S_PKG", K8S_PKG),
             ("SUBNET", SUBNET),
+            ("NODE_IP", &node.ip()),
         ],
     )?;
     let kubeadm_template = match node.role {
@@ -1123,10 +1124,17 @@ mod tests {
                 ("K8S_MINOR", K8S_MINOR),
                 ("K8S_PKG", K8S_PKG),
                 ("SUBNET", SUBNET),
+                ("NODE_IP", "10.77.0.10"),
             ],
         )
         .unwrap();
-        assert!(setup.contains("ip saddr 10.77.0.0/24 oifname \"nat0\" masquerade"));
+        // Not by the NAT card's name: cloud-init may fail to rename it.
+        assert!(setup.contains(
+            "ip saddr 10.77.0.0/24 oifname != \"cluster0\" \
+             ip daddr != { 10.77.0.0/24, 10.244.0.0/16, 10.96.0.0/12 } masquerade"
+        ));
+        assert!(setup.contains("grep -qF \" 10.77.0.10/\""));
+        assert!(!NETWORK_CONFIG.contains("set-name: nat0"));
     }
 
     #[test]

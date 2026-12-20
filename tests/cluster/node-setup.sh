@@ -11,6 +11,20 @@ mkdir -p "${STATE}"
 trap 'touch "${STATE}/failed"' ERR
 exec > >(tee -a /var/log/nok-node-setup.log) 2>&1
 
+# kubeadm and flannel need the node's address on the cluster card. netplan may
+# not have applied it yet (or a rename failed); try once more, then give up.
+ip -br addr
+for attempt in $(seq 1 30); do
+    if ip -4 -o addr show dev cluster0 | grep -qF " @@NODE_IP@@/"; then
+        break
+    fi
+    if [ "${attempt}" = 10 ]; then
+        netplan apply
+    fi
+    sleep 2
+done
+ip -4 -o addr show dev cluster0 | grep -F " @@NODE_IP@@/"
+
 # Kernel prerequisites for kubelet and CNI.
 printf 'overlay\nbr_netfilter\n' >/etc/modules-load.d/k8s.conf
 modprobe overlay
@@ -50,12 +64,13 @@ systemctl enable kubelet
 case "${ROLE}" in
 control-plane)
     # NokOS workers have only the cluster card: the control plane is their
-    # gateway to the internet (image pulls, time), through its NAT card.
+    # gateway to the internet (image pulls, time), through its NAT card,
+    # whatever that card is called.
     nft -f - <<'NFT'
 table ip nok-gateway {
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
-        ip saddr @@SUBNET@@.0/24 oifname "nat0" masquerade
+        ip saddr @@SUBNET@@.0/24 oifname != "cluster0" ip daddr != { @@SUBNET@@.0/24, 10.244.0.0/16, 10.96.0.0/12 } masquerade
     }
 }
 NFT

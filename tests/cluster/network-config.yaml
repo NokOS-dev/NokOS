@@ -1,9 +1,10 @@
 version: 2
 ethernets:
+  # Not renamed: the card is already up from the early DHCP, and renaming it
+  # fails ("busy"), which left the cluster card without its address.
   nat0:
     match:
       macaddress: "@@NAT_MAC@@"
-    set-name: nat0
     dhcp4: true
   cluster0:
     match:
