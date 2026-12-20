@@ -39,8 +39,8 @@ thiserror.workspace = true
 # services share one socket through a small router of our own.
 tonic = { workspace = true, features = ["codegen", "server"] }
 tonic-prost.workspace = true
-# io-util, process: streaming copies and the exec helper.
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+# io-util, process, fs: streaming copies, the exec helper and its pty.
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["net"] }
 tracing.workspace = true
 
