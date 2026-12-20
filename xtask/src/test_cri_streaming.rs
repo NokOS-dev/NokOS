@@ -236,7 +236,10 @@ fn forwarder(c: &Crictl, pod: &str, local: u16, remote: u16) -> Result<Child> {
 
 /// Ends a forwarder: SIGTERM to timeout(1), which passes it on to crictl.
 fn stop(child: Child) -> String {
-    let _ = Command::new("kill").arg(child.id().to_string()).status();
+    // The shell's kill: the builder has no kill(1).
+    let _ = Command::new("sh")
+        .args(["-c", &format!("kill {}", child.id())])
+        .status();
     child
         .wait_with_output()
         .map(|out| {

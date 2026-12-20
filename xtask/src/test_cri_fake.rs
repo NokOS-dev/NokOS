@@ -182,8 +182,9 @@ impl Backend for HostContainers {
         let all = self.all();
         let fake = all.get(id).ok_or_else(|| not_found(id))?;
         if fake.state.status == Status::Running {
-            let _ = Command::new("kill")
-                .args([format!("-{signal}"), fake.state.pid.to_string()])
+            // The shell's kill: the builder has no kill(1).
+            let _ = Command::new("sh")
+                .args(["-c", &format!("kill -{signal} {}", fake.state.pid)])
                 .status();
         }
         Ok(())

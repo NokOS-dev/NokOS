@@ -216,7 +216,7 @@ enum TestCmd {
         keep_vars: bool,
     },
     /// Serve the CRI socket of nok-cri and check it with the pinned crictl
-    /// (Linux x86_64, no VM).
+    /// (Linux x86_64 or aarch64, no VM).
     Cri,
 }
 

@@ -3,7 +3,8 @@
 //! Serves nok-cri on a socket under target/ in this process and runs the
 //! pinned crictl against it: the same code nokd serves at /run/nok/cri.sock,
 //! without a VM. Images come from the xtask registry on 127.0.0.1
-//! ([`crate::test_registry`]). Linux x86_64 only (the server, kvm.yml).
+//! ([`crate::test_registry`]). Linux x86_64 (the server, kvm.yml) or
+//! aarch64 (`cargo xtask builder run cargo xtask test cri` on a Mac).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,12 @@ const CRICTL: Pinned = Pinned {
     url: "https://github.com/kubernetes-sigs/cri-tools/releases/download/v1.37.0/crictl-v1.37.0-linux-amd64.tar.gz",
     sha256: "67c983ee8a6bbce73d39a186e633c5fe4f8a70e62171ac3bd92a9c1b2c601670",
     file: "crictl-v1.37.0-linux-amd64.tar.gz",
+};
+/// The same for an arm64 builder (Apple Silicon), to run this before kvm.yml.
+const CRICTL_ARM64: Pinned = Pinned {
+    url: "https://github.com/kubernetes-sigs/cri-tools/releases/download/v1.37.0/crictl-v1.37.0-linux-arm64.tar.gz",
+    sha256: "c9dfdf9ebc353a0027c88622206a5e90ee6f0e78cfabf1a9ef4dc575298fd555",
+    file: "crictl-v1.37.0-linux-arm64.tar.gz",
 };
 
 /// Hard limit for one crictl call, past crictl's own `--timeout`.
@@ -123,14 +130,19 @@ const CHECKS: &[Check] = &[
 ];
 
 pub fn run() -> Result<()> {
-    if std::env::consts::OS != "linux" || std::env::consts::ARCH != "x86_64" {
-        bail!("cargo xtask test cri runs on Linux x86_64 only (the server, kvm.yml)");
+    let arch = std::env::consts::ARCH;
+    if std::env::consts::OS != "linux" || !matches!(arch, "x86_64" | "aarch64") {
+        bail!("cargo xtask test cri runs on Linux x86_64 or aarch64 (kvm.yml, the builder)");
     }
     let work = util::target_dir().join("xtask").join("test-cri");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
     let crictl = unpack_crictl(&work)?;
-    let socket = work.join("cri.sock");
+    // In the temporary directory: a builder's bind mount of a Mac folder
+    // cannot hold a socket, and the path stays short.
+    let socket_dir = std::env::temp_dir().join(format!("nok-test-cri-{}", std::process::id()));
+    fs::create_dir_all(&socket_dir)?;
+    let socket = socket_dir.join("cri.sock");
     let config = work.join("crictl.yaml");
     let endpoint = format!("unix://{}", socket.display());
     fs::write(
@@ -202,11 +214,13 @@ pub fn run() -> Result<()> {
     let served = server
         .join()
         .map_err(|_| anyhow::anyhow!("the CRI server thread panicked"))?;
-    checked?;
+    // A server that failed explains a failed check, so it comes first.
     served.context("CRI server")?;
+    checked?;
     if socket.exists() {
         bail!("{} is left after the server stopped", socket.display());
     }
+    let _ = fs::remove_dir(&socket_dir);
     println!("CRI socket: {count} crictl checks passed");
     Ok(())
 }
@@ -283,7 +297,12 @@ fn images(_work: &Path, _registry: &str) -> Result<nok_cri::NoImages> {
 }
 
 fn unpack_crictl(work: &Path) -> Result<PathBuf> {
-    let archive = util::fetch(&CRICTL)?;
+    let pinned = if std::env::consts::ARCH == "aarch64" {
+        &CRICTL_ARM64
+    } else {
+        &CRICTL
+    };
+    let archive = util::fetch(pinned)?;
     let mut tar = Command::new("tar");
     tar.arg("-xzf")
         .arg(&archive)
