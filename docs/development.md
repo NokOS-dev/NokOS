@@ -390,6 +390,7 @@ nok-image(2.4~2.6)의 저장소 위에서 답합니다(#105).
 - **Attach:** 출력은 컨테이너의 CRI 로그를 붙은 순간부터 따라 읽습니다(nokd 재시작 뒤에도 같음, `P` 조각은 줄이 끝날 때 나감). 입력은 `stdin` 컨테이너의 입력 파이프에 씁니다. 파이프의 쓰기 쪽은 금고(`ctr/<id>/stdin`)에 맡겨 nokd가 죽어도 컨테이너 입력이 닫히지 않고, 재시작한 nokd가 되찾습니다. `stdin_once`면 첫 attach의 입력이 끝날 때 닫습니다. 컨테이너가 끝나거나 클라이언트가 끊으면 끝납니다.
 - **PortForward:** 샌드박스 net namespace 고정 파일에 `setns`한 전용 스레드에서 `127.0.0.1:<port>`로 연결하고 소켓만 받습니다(host network면 호스트에서). 실패는 error 스트림의 글로.
 - **알려진 한계:** `tty: true` 컨테이너 자체에 pty가 없음(입력은 파이프).
+- **로컬에서 crictl 시험:** `cargo xtask builder run cargo xtask test cri`(Mac의 arm64 빌더에서도 돔, VM 불필요). kvm.yml을 돌리기 전에 먼저 확인합니다.
 - **퍼징:** `spdy_frame`(아래 퍼징 표).
 - **시험:** 단위 시험(프레임·zlib·세션·토큰·Status·resize·exec·attach·portforward·HTTP), VM `runtime` 사례 `exec`·`sandbox connect`(같은 pid namespace, tty, SIGTERM, Pod 네트워크 안 연결), `cargo xtask test cri`의 crictl `exec`·`exec -i`·`exec -it`(창 크기)·`exec --sync`(시간 제한)·`attach -i`·`port-forward`(호스트 프로세스로 흉내 낸 컨테이너, root 불필요), 클러스터 smoke의 `kubectl exec`·`kubectl port-forward`.
 
