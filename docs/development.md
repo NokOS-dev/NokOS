@@ -331,7 +331,9 @@ pause 프로세스 없이 namespace 파일을 bind mount해 고정합니다(ADR-
 - **기록:** `<dir>/sandbox.json`(원자적 쓰기). nokd가 다시 시작하면 다시 읽고, 기록이 없는 디렉터리는 지웁니다. 재부팅하면 `/run`과 함께 사라집니다.
 - **CRI:** `RunPodSandbox`·`StopPodSandbox`·`RemovePodSandbox`·`PodSandboxStatus`·`ListPodSandbox`. 중지·삭제는 여러 번 불러도 됩니다. ID는 64자리 16진수이고, 겹치지 않는 앞부분으로도 찾습니다.
 - **거부:** shareProcessNamespace(PID `POD`, 아직 지원 안 함), user namespace, TARGET 모드, 평범한 절대 경로가 아닌 `cgroup_parent`, namespace에 속하지 않거나 그 namespace가 호스트 것인 sysctl.
-- **아직 없는 것:** CNI 네트워크와 Pod IP(3.6 실행기의 CRI 연결). 컨테이너 합류는 아래 "CRI 컨테이너 RPC (WBS 3.8)".
+- **Pod 네트워크 (3.10):** Pod 네트워크 샌드박스를 만들면 nokd가 3.6 CNI 실행기로 `/etc/cni/net.d`의 설정을 ADD하고(`eth0`, `CNI_ARGS`에 Pod 이름·네임스페이스·UID, 호스트 포트는 `portMappings`), 받은 주소를 `PodSandboxStatus`에 돌려줍니다. 실패하면 DEL 뒤 namespace까지 지웁니다. 중지 때 DEL하고, DEL이 실패하면 중지도 실패라 kubelet이 다시 시도합니다. `NetworkReady`는 CNI 설정이 있을 때(1.1 플러그인이면 STATUS까지 통과할 때) 참입니다. hostNetwork 샌드박스는 CNI를 부르지 않습니다.
+- **기타 (3.10):** `UpdateRuntimeConfig`의 Pod CIDR은 기록만 합니다(주소는 CNI 플러그인이 정함). rootfs의 `/etc/hosts`는 nokd가 부팅 때 쓰는 `/run/nok/hosts`(localhost, 호스트 이름은 127.0.1.1)로 가는 링크입니다. kubelet이 hostNetwork Pod에 이 파일을 복사합니다.
+- 컨테이너 합류는 아래 "CRI 컨테이너 RPC (WBS 3.8)".
 - **시험:** `cargo xtask test vm`의 `runtime` 사례(`sandbox`, `sandbox host and failure`). 단위 시험은 가짜 백엔드로 RPC 동작을 확인합니다.
 
 ### kubelet (WBS 3.9)
