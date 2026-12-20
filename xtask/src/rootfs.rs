@@ -254,6 +254,9 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
         "etc/resolv.conf".to_owned(),
         Entry::Link("../run/nok/resolv.conf"),
     ));
+    // nokd writes the loopback and host names there; kubelet copies it into
+    // host-network Pods.
+    entries.push(("etc/hosts".to_owned(), Entry::Link("../run/nok/hosts")));
     // nokd keeps it on STATE and copies it there (#97).
     entries.push((
         "etc/machine-id".to_owned(),
