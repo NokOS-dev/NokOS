@@ -4,6 +4,7 @@
 //! WebSocket into this, so nothing else is spoken.
 
 pub mod exec;
+pub mod portforward;
 pub mod remotecommand;
 pub mod spdy;
 pub mod tokens;
