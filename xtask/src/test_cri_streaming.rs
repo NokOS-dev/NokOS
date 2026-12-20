@@ -87,7 +87,7 @@ pub fn run(crictl: &Path, config: &Path, work: &Path) -> Result<usize> {
         &pod_json,
         format!(
             r#"{{"metadata":{{"name":"stream","namespace":"default","uid":"stream-uid","attempt":0}},
-"log_directory":"{}","linux":{{"security_context":{{"namespace_options":{{"network":2}}}}}}}}"#,
+"log_directory":"{}","linux":{{"security_context":{{"namespace_options":{{"network":2,"pid":1}}}}}}}}"#,
             work.join("pods").display()
         ),
     )?;
