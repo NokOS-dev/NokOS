@@ -42,6 +42,66 @@ pub fn attachment(pod: &PodAttachment, netns_exists: bool) -> Attachment {
 #[cfg(target_os = "linux")]
 pub use linux::CniNetwork;
 
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use nok_cri::network::PortMapping;
+    use serde_json::json;
+
+    use super::*;
+
+    fn pod(port_mappings: Vec<PortMapping>) -> PodAttachment {
+        PodAttachment {
+            sandbox_id: "abc123".into(),
+            netns: PathBuf::from("/run/nok/sandboxes/abc123/ns/net"),
+            namespace: "default".into(),
+            name: "web".into(),
+            uid: "u1".into(),
+            port_mappings,
+        }
+    }
+
+    #[test]
+    fn plugins_get_the_pod_names_and_namespace() {
+        let a = attachment(&pod(Vec::new()), true);
+        assert_eq!(a.container_id, "abc123");
+        assert_eq!(a.netns, "/run/nok/sandboxes/abc123/ns/net");
+        assert_eq!(a.ifname, "eth0");
+        let args: Vec<(&str, &str)> = a
+            .args
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                ("K8S_POD_NAMESPACE", "default"),
+                ("K8S_POD_NAME", "web"),
+                ("K8S_POD_INFRA_CONTAINER_ID", "abc123"),
+                ("K8S_POD_UID", "u1"),
+            ]
+        );
+        assert!(a.capability_args.is_empty());
+        assert_eq!(attachment(&pod(Vec::new()), false).netns, "");
+    }
+
+    #[test]
+    fn host_ports_become_the_port_mappings_capability() {
+        let ports = vec![PortMapping {
+            host_port: 8080,
+            container_port: 80,
+            protocol: "tcp".into(),
+            host_ip: String::new(),
+        }];
+        let a = attachment(&pod(ports), true);
+        assert_eq!(
+            a.capability_args.get("portMappings"),
+            Some(&json!([{"hostPort": 8080, "containerPort": 80, "protocol": "tcp"}]))
+        );
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::net::IpAddr;
