@@ -1,19 +1,28 @@
-//! `cargo xtask cluster`: local Kubernetes test cluster on QEMU/KVM (WBS 0.7).
+//! `cargo xtask cluster`: local Kubernetes test cluster on QEMU/KVM (WBS 0.7,
+//! 3.10).
 //!
 //! Layout (sized for the 10 GB `nokos-ci` host):
 //!
-//! | node     | role          | memory  | cluster IP  | SSH (host)       |
-//! |----------|---------------|---------|-------------|------------------|
-//! | nok-cp   | control plane | 3072 MB | 10.77.0.10  | 127.0.0.1:2220   |
-//! | nok-w1   | worker        | 2048 MB | 10.77.0.11  | 127.0.0.1:2221   |
+//! | node     | role          | OS     | memory  | cluster IP  | SSH (host)     |
+//! |----------|---------------|--------|---------|-------------|----------------|
+//! | nok-cp   | control plane | Ubuntu | 3072 MB | 10.77.0.10  | 127.0.0.1:2220 |
+//! | nok-w1   | worker        | NokOS  | 2048 MB | 10.77.0.11  | none           |
 //!
-//! Each VM has two NICs: QEMU user networking (NAT, internet, SSH/API port
-//! forwards) and a QEMU multicast socket network that links the VMs on
-//! 10.77.0.0/24. Neither needs root or host bridge setup.
+//! A QEMU multicast socket network links the VMs on 10.77.0.0/24 without root
+//! or host bridge setup. Ubuntu nodes also have QEMU user networking (NAT,
+//! internet, SSH/API port forwards) and are bootstrapped by cloud-init with
+//! kubeadm. flannel is the CNI on every node, and kube-proxy runs in nftables
+//! mode.
 //!
-//! Nodes are Ubuntu cloud images bootstrapped by cloud-init with kubeadm and
-//! flannel, with kube-proxy in nftables mode. The workers are Ubuntu for now (the docs/plan.md §3 baseline);
-//! NokOS workers replace them from Phase 3.
+//! NokOS workers (the default, #94 decision 6) boot the disk image of
+//! `cargo xtask disk` with UEFI firmware and join through the `cluster:`
+//! section of their machine configuration (ADR-021): the CA that xtask makes
+//! for kubeadm, the bootstrap token and the API address. nok-net sets up one
+//! network card, so a NokOS worker has only the cluster card and reaches the
+//! internet through the control plane, which masquerades for it; it starts
+//! once the control plane is set up. It has no SSH: its serial console holds
+//! the logs of nok-init, nokd and kubelet. `--worker-os ubuntu` gives Ubuntu
+//! workers instead, for comparison.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -22,9 +31,11 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 
 use crate::util::{self, Pinned};
+use crate::vm::Arch;
+use crate::{disk, ovmf, rootfs, test_vm};
 
 /// The version of kubelet in the NokOS root filesystem (ADR-019).
 const K8S_VERSION: &str = "1.37.4";
@@ -44,9 +55,22 @@ const MCAST: &str = "230.0.0.1:12077";
 const SSH_BASE_PORT: u16 = 2220;
 const API_HOST_PORT: u16 = 16443;
 const DISK_SIZE: &str = "20G";
+/// The overlay on the NokOS image; the STATE partition grows into it on the
+/// first boot (ADR-014) and holds the images kubelet pulls.
+const NOKOS_DISK_SIZE: &str = "10G";
+/// The DNS server of QEMU user networking, which a NokOS worker reaches
+/// through the control plane.
+const NAT_DNS: &str = "10.0.2.3";
+/// The tenth address of the service subnet in kubeadm-init.yaml.
+const CLUSTER_DNS: &str = "10.96.0.10";
 /// Memory left for the host OS, runner and Docker builds.
 const HOST_RESERVE_MB: u64 = 2048;
 const MAX_WORKERS: u8 = 4;
+/// Where Ubuntu nodes leave the result of node-setup.sh.
+const SETUP_STATE: &str = "/var/lib/nok-cluster";
+/// The serial console of a NokOS worker repeats kubelet's log, so `logs`
+/// prints this many times more of it.
+const NOKOS_LOG_FACTOR: usize = 4;
 
 const NODE_SETUP: &str = include_str!("../../tests/cluster/node-setup.sh");
 const KUBEADM_INIT: &str = include_str!("../../tests/cluster/kubeadm-init.yaml");
@@ -63,6 +87,9 @@ pub enum ClusterCmd {
         /// Number of worker VMs.
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=MAX_WORKERS as i64))]
         workers: u8,
+        /// What the workers run.
+        #[arg(long, value_enum, default_value_t = Os::Nokos)]
+        worker_os: Os,
         #[arg(long, default_value_t = 3072)]
         cp_memory_mb: u32,
         #[arg(long, default_value_t = 2048)]
@@ -72,7 +99,7 @@ pub enum ClusterCmd {
         /// Give up waiting for Ready nodes after this many minutes.
         #[arg(long, default_value_t = 30)]
         timeout_min: u64,
-        /// Only write VM disks and cloud-init files; do not start VMs.
+        /// Only write VM disks and configuration files; do not start VMs.
         #[arg(long)]
         render_only: bool,
     },
@@ -88,7 +115,7 @@ pub enum ClusterCmd {
         #[arg(long, default_value_t = 60)]
         lines: usize,
     },
-    /// Open SSH to a node, or run a command on it.
+    /// Open SSH to an Ubuntu node, or run a command on it.
     Ssh {
         /// Node name (nok-cp, nok-w1, ...).
         node: String,
@@ -114,10 +141,29 @@ impl Role {
     }
 }
 
+/// What a node runs. The control plane is always Ubuntu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Os {
+    /// The NokOS disk image of `cargo xtask disk` (WBS 3.10).
+    Nokos,
+    /// Ubuntu with kubeadm and containerd, for comparison.
+    Ubuntu,
+}
+
+impl Os {
+    fn as_str(self) -> &'static str {
+        match self {
+            Os::Nokos => "nokos",
+            Os::Ubuntu => "ubuntu",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Node {
     name: String,
     role: Role,
+    os: Os,
     index: u8,
     memory_mb: u32,
 }
@@ -137,16 +183,18 @@ impl Node {
     }
 }
 
-fn layout(workers: u8, cp_memory_mb: u32, worker_memory_mb: u32) -> Vec<Node> {
+fn layout(workers: u8, worker_os: Os, cp_memory_mb: u32, worker_memory_mb: u32) -> Vec<Node> {
     let mut nodes = vec![Node {
         name: "nok-cp".into(),
         role: Role::ControlPlane,
+        os: Os::Ubuntu,
         index: 0,
         memory_mb: cp_memory_mb,
     }];
     nodes.extend((1..=workers).map(|i| Node {
         name: format!("nok-w{i}"),
         role: Role::Worker,
+        os: worker_os,
         index: i,
         memory_mb: worker_memory_mb,
     }));
@@ -161,13 +209,14 @@ pub fn run(cmd: ClusterCmd) -> Result<()> {
     match cmd {
         ClusterCmd::Up {
             workers,
+            worker_os,
             cp_memory_mb,
             worker_memory_mb,
             cpus,
             timeout_min,
             render_only,
         } => up(
-            &layout(workers, cp_memory_mb, worker_memory_mb),
+            &layout(workers, worker_os, cp_memory_mb, worker_memory_mb),
             cpus,
             Duration::from_secs(timeout_min * 60),
             render_only,
@@ -180,6 +229,13 @@ pub fn run(cmd: ClusterCmd) -> Result<()> {
                 .into_iter()
                 .find(|n| n.name == node)
                 .with_context(|| format!("no node named {node}"))?;
+            if node.os == Os::Nokos {
+                bail!(
+                    "{} runs NokOS, which has no SSH; its logs are in {}",
+                    node.name,
+                    state_dir().join(&node.name).join("console.log").display()
+                );
+            }
             let mut ssh = ssh_command(&node);
             if !cmd.is_empty() {
                 ssh.arg("--").args(cmd);
@@ -190,18 +246,51 @@ pub fn run(cmd: ClusterCmd) -> Result<()> {
     }
 }
 
+/// What NokOS workers boot from, built by `cargo xtask disk` and
+/// `cargo xtask ovmf`.
+struct NokosFiles {
+    image: PathBuf,
+    firmware_code: PathBuf,
+    firmware_vars: PathBuf,
+}
+
+impl NokosFiles {
+    fn find() -> Result<Self> {
+        let image = std::path::absolute(rootfs::dir(Arch::X86_64).join(disk::IMAGE))?;
+        if !image.is_file() {
+            bail!(
+                "{} not found; build it with `cargo xtask builder run cargo xtask disk`",
+                image.display()
+            );
+        }
+        let (firmware_code, firmware_vars) = ovmf::files()?;
+        Ok(Self {
+            image,
+            firmware_code,
+            firmware_vars,
+        })
+    }
+}
+
 fn up(nodes: &[Node], cpus: u8, timeout: Duration, render_only: bool) -> Result<()> {
+    let start = Instant::now();
     let state = state_dir();
+    let has_nokos = nodes.iter().any(|n| n.os == Os::Nokos);
+    let mut nokos_files = None;
     if !render_only {
         util::require_kvm("cargo xtask cluster up")?;
-        for bin in [
+        let mut bins = vec![
             "qemu-system-x86_64",
             "qemu-img",
             "cloud-localds",
             "ssh",
             "ssh-keygen",
             "openssl",
-        ] {
+        ];
+        if has_nokos {
+            bins.extend(["mkfs.fat", "mcopy"]);
+        }
+        for bin in bins {
             if !util::which(bin) {
                 bail!("{bin} not found (run scripts/provision-ci-host.sh on the host)");
             }
@@ -210,6 +299,9 @@ fn up(nodes: &[Node], cpus: u8, timeout: Duration, render_only: bool) -> Result<
             bail!("cluster is already running; run `cargo xtask cluster down` first");
         }
         check_memory(nodes)?;
+        if has_nokos {
+            nokos_files = Some(NokosFiles::find()?);
+        }
     }
     if state.exists() {
         fs::remove_dir_all(&state)?;
@@ -238,49 +330,47 @@ fn up(nodes: &[Node], cpus: u8, timeout: Duration, render_only: bool) -> Result<
     for node in nodes {
         let dir = state.join(&node.name);
         fs::create_dir_all(&dir)?;
-        let user_data = user_data(
-            node,
-            pubkey.trim(),
-            &cp_ip,
-            &token,
-            &ca_hash,
-            &ca_crt,
-            &ca_key,
-        )?;
-        fs::write(dir.join("user-data"), user_data)?;
-        let network = util::render_template(
-            NETWORK_CONFIG,
-            &[
-                ("NAT_MAC", &node.nat_mac()),
-                ("CLUSTER_MAC", &node.cluster_mac()),
-                ("NODE_IP", &node.ip()),
-            ],
-        )?;
-        fs::write(dir.join("network-config"), network)?;
-
-        if !render_only {
-            let mut seed = Command::new("cloud-localds");
-            seed.arg(format!(
-                "--network-config={}",
-                dir.join("network-config").display()
-            ))
-            .arg(dir.join("seed.img"))
-            .arg(dir.join("user-data"));
-            util::run(seed)?;
-            let mut img = Command::new("qemu-img");
-            img.args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
-                .arg(&base)
-                .arg(dir.join("disk.qcow2"))
-                .arg(DISK_SIZE);
-            util::run(img)?;
+        match node.os {
+            Os::Ubuntu => {
+                let user_data = user_data(
+                    node,
+                    pubkey.trim(),
+                    &cp_ip,
+                    &token,
+                    &ca_hash,
+                    &ca_crt,
+                    &ca_key,
+                )?;
+                fs::write(dir.join("user-data"), user_data)?;
+                let network = util::render_template(
+                    NETWORK_CONFIG,
+                    &[
+                        ("NAT_MAC", &node.nat_mac()),
+                        ("CLUSTER_MAC", &node.cluster_mac()),
+                        ("NODE_IP", &node.ip()),
+                    ],
+                )?;
+                fs::write(dir.join("network-config"), network)?;
+                if !render_only {
+                    ubuntu_disks(&dir, &base)?;
+                }
+            }
+            Os::Nokos => {
+                let config = machine_config(node, &cp_ip, &token, &ca_crt);
+                fs::write(dir.join("config.yaml"), &config)?;
+                if let Some(files) = &nokos_files {
+                    nokos_disks(&dir, &config, files)?;
+                }
+            }
         }
         writeln!(
             index,
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             node.name,
             node.role.as_str(),
             node.index,
-            node.memory_mb
+            node.memory_mb,
+            node.os.as_str()
         )?;
     }
     fs::write(state.join("nodes.tsv"), index)?;
@@ -289,11 +379,30 @@ fn up(nodes: &[Node], cpus: u8, timeout: Duration, render_only: bool) -> Result<
         println!("rendered cluster files in {}", state.display());
         return Ok(());
     }
+    let firmware_code = nokos_files.as_ref().map(|f| f.firmware_code.as_path());
+    start_and_wait(nodes, cpus, start + timeout, firmware_code)
+}
 
-    for node in nodes {
+/// Starts the Ubuntu VMs, then the NokOS workers once the control plane is
+/// set up, and waits until every node is Ready.
+fn start_and_wait(
+    nodes: &[Node],
+    cpus: u8,
+    deadline: Instant,
+    firmware_code: Option<&Path>,
+) -> Result<()> {
+    let state = state_dir();
+    for node in nodes.iter().filter(|n| n.os == Os::Ubuntu) {
         util::run(qemu_command(node, cpus, &state))?;
     }
-    wait_ready(nodes, timeout)?;
+    let nokos: Vec<&Node> = nodes.iter().filter(|n| n.os == Os::Nokos).collect();
+    if let (false, Some(code)) = (nokos.is_empty(), firmware_code) {
+        wait_set_up(&nodes[0], deadline)?;
+        for node in nokos {
+            util::run(nokos_qemu_command(node, cpus, &state, code))?;
+        }
+    }
+    wait_ready(nodes, deadline)?;
 
     // Kubeconfig for the host, through the forwarded API port.
     let admin = ssh_output(&nodes[0], "sudo cat /etc/kubernetes/admin.conf")?;
@@ -314,6 +423,54 @@ fn up(nodes: &[Node], cpus: u8, timeout: Duration, render_only: bool) -> Result<
     println!("  kubeconfig: {}", kubeconfig_path.display());
     println!("  ssh:        cargo xtask cluster ssh nok-cp");
     Ok(())
+}
+
+/// The cloud-init seed and the disk of an Ubuntu node.
+fn ubuntu_disks(dir: &Path, base: &Path) -> Result<()> {
+    let mut seed = Command::new("cloud-localds");
+    seed.arg(format!(
+        "--network-config={}",
+        dir.join("network-config").display()
+    ))
+    .arg(dir.join("seed.img"))
+    .arg(dir.join("user-data"));
+    util::run(seed)?;
+    let mut img = Command::new("qemu-img");
+    img.args(["create", "-q", "-f", "qcow2", "-F", "qcow2", "-b"])
+        .arg(base)
+        .arg(dir.join("disk.qcow2"))
+        .arg(DISK_SIZE);
+    util::run(img)
+}
+
+/// The configuration drive, the disk and the firmware variables of a NokOS
+/// worker. The image itself is never written.
+fn nokos_disks(dir: &Path, config: &str, files: &NokosFiles) -> Result<()> {
+    test_vm::config_drive(dir, "config", config, None)?;
+    let mut img = Command::new("qemu-img");
+    img.args(["create", "-q", "-f", "qcow2", "-F", "raw", "-b"])
+        .arg(&files.image)
+        .arg(dir.join("disk.qcow2"))
+        .arg(NOKOS_DISK_SIZE);
+    util::run(img)?;
+    fs::copy(&files.firmware_vars, dir.join("vars.fd"))?;
+    Ok(())
+}
+
+/// The machine configuration of a NokOS worker (ADR-021). The token stays in
+/// the cluster's state directory, which `down` deletes.
+fn machine_config(node: &Node, cp_ip: &str, token: &str, ca_crt: &str) -> String {
+    let ca: String = ca_crt.lines().map(|l| format!("    {l}\n")).collect();
+    format!(
+        "version: 1\n\
+         hostname: {name}\n\
+         network:\n  interface: eth0\n  ipv4:\n    address: {ip}/24\n    gateway: {cp_ip}\n    dns: [{NAT_DNS}]\n\
+         cluster:\n  server: https://{cp_ip}:6443\n  ca: |\n{ca}\
+         \x20 bootstrap_token: {token}\n\
+         \x20 dns: [{CLUSTER_DNS}]\n",
+        name = node.name,
+        ip = node.ip(),
+    )
 }
 
 fn check_memory(nodes: &[Node]) -> Result<()> {
@@ -455,17 +612,42 @@ fn user_data(
     Ok(out)
 }
 
+/// The QEMU flags every node shares: CPU, memory, console and process files.
+fn qemu_base(node: &Node, cpus: u8, dir: &Path) -> Command {
+    let mut cmd = Command::new("qemu-system-x86_64");
+    cmd.args(["-name", &node.name])
+        .args(["-machine", "q35", "-accel", "kvm", "-cpu", "host"])
+        .args(["-smp", &cpus.to_string(), "-m", &node.memory_mb.to_string()])
+        .args(["-device", "virtio-rng-pci"])
+        .args(["-display", "none", "-monitor", "none"])
+        .arg("-serial")
+        .arg(format!("file:{}", dir.join("console.log").display()))
+        .arg("-pidfile")
+        .arg(dir.join("qemu.pid"))
+        .arg("-daemonize");
+    cmd
+}
+
+/// The card on the multicast network that links the VMs.
+fn cluster_card(cmd: &mut Command, node: &Node) {
+    cmd.args([
+        "-netdev",
+        &format!("socket,id=cluster,mcast={MCAST},localaddr=127.0.0.1"),
+    ])
+    .args([
+        "-device",
+        &format!("virtio-net-pci,netdev=cluster,mac={}", node.cluster_mac()),
+    ]);
+}
+
 fn qemu_command(node: &Node, cpus: u8, state: &Path) -> Command {
     let dir = state.join(&node.name);
     let mut nat = format!("user,id=nat,hostfwd=tcp:127.0.0.1:{}-:22", node.ssh_port());
     if node.role == Role::ControlPlane {
         write!(nat, ",hostfwd=tcp:127.0.0.1:{API_HOST_PORT}-:6443").ok();
     }
-    let mut cmd = Command::new("qemu-system-x86_64");
-    cmd.args(["-name", &node.name])
-        .args(["-machine", "q35", "-accel", "kvm", "-cpu", "host"])
-        .args(["-smp", &cpus.to_string(), "-m", &node.memory_mb.to_string()])
-        .arg("-drive")
+    let mut cmd = qemu_base(node, cpus, &dir);
+    cmd.arg("-drive")
         .arg(format!(
             "if=virtio,file={}",
             dir.join("disk.qcow2").display()
@@ -479,42 +661,97 @@ fn qemu_command(node: &Node, cpus: u8, state: &Path) -> Command {
         .args([
             "-device",
             &format!("virtio-net-pci,netdev=nat,mac={}", node.nat_mac()),
-        ])
-        .args([
-            "-netdev",
-            &format!("socket,id=cluster,mcast={MCAST},localaddr=127.0.0.1"),
-        ])
-        .args([
-            "-device",
-            &format!("virtio-net-pci,netdev=cluster,mac={}", node.cluster_mac()),
-        ])
-        .args(["-device", "virtio-rng-pci"])
-        .args(["-display", "none", "-monitor", "none"])
-        .arg("-serial")
-        .arg(format!("file:{}", dir.join("console.log").display()))
-        .arg("-pidfile")
-        .arg(dir.join("qemu.pid"))
-        .arg("-daemonize");
+        ]);
+    cluster_card(&mut cmd, node);
     cmd
 }
 
-fn wait_ready(nodes: &[Node], timeout: Duration) -> Result<()> {
+/// A NokOS worker: UEFI firmware boots the disk; the configuration drive is
+/// the second disk, and the cluster card the only one. QEMU restarts the VM
+/// when it reboots, as nok-init does once to grow STATE.
+fn nokos_qemu_command(node: &Node, cpus: u8, state: &Path, firmware_code: &Path) -> Command {
+    let dir = state.join(&node.name);
+    let mut cmd = qemu_base(node, cpus, &dir);
+    cmd.arg("-drive")
+        .arg(format!(
+            "if=pflash,format=raw,unit=0,readonly=on,file={}",
+            firmware_code.display()
+        ))
+        .arg("-drive")
+        .arg(format!(
+            "if=pflash,format=raw,unit=1,file={}",
+            dir.join("vars.fd").display()
+        ))
+        .arg("-drive")
+        .arg(format!(
+            "if=none,id=disk0,format=qcow2,file={}",
+            dir.join("disk.qcow2").display()
+        ))
+        .args(["-device", "virtio-blk-pci,drive=disk0,bootindex=0"])
+        .arg("-drive")
+        .arg(format!(
+            "if=virtio,format=raw,file={}",
+            dir.join("drive-config.img").display()
+        ));
+    cluster_card(&mut cmd, node);
+    cmd
+}
+
+/// Stops if a VM exited or node-setup.sh failed on an Ubuntu node.
+fn check_nodes(nodes: &[Node]) -> Result<()> {
+    for node in nodes {
+        let dir = state_dir().join(&node.name);
+        if !dir.join("qemu.pid").exists() {
+            continue; // Not started yet.
+        }
+        if !pid_alive(&dir)? {
+            logs(40)?;
+            bail!("VM {} exited during setup", node.name);
+        }
+        if node.os == Os::Ubuntu
+            && ssh_output(
+                node,
+                &format!("test -f {SETUP_STATE}/failed && echo failed"),
+            )
+            .is_ok_and(|s| s.trim() == "failed")
+        {
+            logs(80)?;
+            bail!("node setup failed on {}", node.name);
+        }
+    }
+    Ok(())
+}
+
+/// Waits until node-setup.sh is done on the control plane: kubeadm init,
+/// flannel and the gateway for NokOS workers.
+fn wait_set_up(cp: &Node, deadline: Instant) -> Result<()> {
+    let start = Instant::now();
+    println!("waiting for the control plane before starting NokOS workers");
+    loop {
+        check_nodes(std::slice::from_ref(cp))?;
+        if ssh_output(cp, &format!("test -f {SETUP_STATE}/done && echo done"))
+            .is_ok_and(|s| s.trim() == "done")
+        {
+            println!(
+                "[{:>4}s] control plane is set up",
+                start.elapsed().as_secs()
+            );
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            logs(80)?;
+            bail!("timed out waiting for the control plane to be set up");
+        }
+        std::thread::sleep(Duration::from_secs(10));
+    }
+}
+
+fn wait_ready(nodes: &[Node], deadline: Instant) -> Result<()> {
     let start = Instant::now();
     let total = nodes.len();
     let mut last = String::new();
     loop {
-        for node in nodes {
-            if !pid_alive(&state_dir().join(&node.name))? {
-                logs(40)?;
-                bail!("VM {} exited during setup", node.name);
-            }
-            if ssh_output(node, "test -f /var/lib/nok-cluster/failed && echo failed")
-                .is_ok_and(|s| s.trim() == "failed")
-            {
-                logs(80)?;
-                bail!("node setup failed on {}", node.name);
-            }
-        }
+        check_nodes(nodes)?;
         let ready = ssh_output(
             &nodes[0],
             "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes --no-headers 2>/dev/null",
@@ -532,9 +769,13 @@ fn wait_ready(nodes: &[Node], timeout: Duration) -> Result<()> {
         if ready_count == total {
             return Ok(());
         }
-        if start.elapsed() > timeout {
+        if Instant::now() > deadline {
+            let _ = ssh_run(
+                &nodes[0],
+                "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes,pods -A -o wide",
+            );
             logs(80)?;
-            bail!("timed out after {timeout:?}: {last}");
+            bail!("timed out: {last}");
         }
         std::thread::sleep(Duration::from_secs(15));
     }
@@ -586,12 +827,17 @@ fn status() -> Result<()> {
     }
     for node in &nodes {
         let alive = pid_alive(&state_dir().join(&node.name))?;
+        let ssh = match node.os {
+            Os::Ubuntu => format!("ssh :{}", node.ssh_port()),
+            Os::Nokos => "no ssh".to_owned(),
+        };
         println!(
-            "{:<8} {:<14} {:<11} ssh :{}  {}",
+            "{:<8} {:<14} {:<7} {:<11} {:<10} {}",
             node.name,
             node.role.as_str(),
+            node.os.as_str(),
             node.ip(),
-            node.ssh_port(),
+            ssh,
             if alive { "running" } else { "stopped" }
         );
     }
@@ -607,14 +853,21 @@ fn status() -> Result<()> {
 fn logs(lines: usize) -> Result<()> {
     for node in saved_nodes()? {
         let console = state_dir().join(&node.name).join("console.log");
+        let count = match node.os {
+            Os::Ubuntu => lines,
+            Os::Nokos => lines * NOKOS_LOG_FACTOR,
+        };
         println!(
-            "==== {} serial console (last {lines} lines) ====",
+            "==== {} serial console (last {count} lines) ====",
             node.name
         );
         let text = fs::read_to_string(&console).unwrap_or_default();
         let all: Vec<&str> = text.lines().collect();
-        for l in &all[all.len().saturating_sub(lines)..] {
+        for l in &all[all.len().saturating_sub(count)..] {
             println!("{l}");
+        }
+        if node.os == Os::Nokos {
+            continue;
         }
         println!(
             "==== {} /var/log/nok-node-setup.log (last {lines} lines) ====",
@@ -654,24 +907,25 @@ fn saved_nodes() -> Result<Vec<Node>> {
     let Ok(text) = fs::read_to_string(state_dir().join("nodes.tsv")) else {
         return Ok(Vec::new());
     };
-    text.lines()
-        .map(|line| {
-            let f: Vec<&str> = line.split('\t').collect();
-            let [name, role, index, memory] = f[..] else {
-                bail!("bad nodes.tsv line: {line}");
-            };
-            Ok(Node {
-                name: name.to_owned(),
-                role: if role == "control-plane" {
-                    Role::ControlPlane
-                } else {
-                    Role::Worker
-                },
-                index: index.parse()?,
-                memory_mb: memory.parse()?,
-            })
-        })
-        .collect()
+    text.lines().map(parse_node).collect()
+}
+
+fn parse_node(line: &str) -> Result<Node> {
+    let f: Vec<&str> = line.split('\t').collect();
+    let [name, role, index, memory, os] = f[..] else {
+        bail!("bad nodes.tsv line: {line}");
+    };
+    Ok(Node {
+        name: name.to_owned(),
+        role: if role == "control-plane" {
+            Role::ControlPlane
+        } else {
+            Role::Worker
+        },
+        os: if os == "nokos" { Os::Nokos } else { Os::Ubuntu },
+        index: index.parse()?,
+        memory_mb: memory.parse()?,
+    })
 }
 
 fn control_plane() -> Result<Node> {
@@ -755,7 +1009,7 @@ mod tests {
 
     #[test]
     fn default_layout_fits_ci_host() {
-        let nodes = layout(1, 3072, 2048);
+        let nodes = layout(1, Os::Nokos, 3072, 2048);
         let total: u32 = nodes.iter().map(|n| n.memory_mb).sum();
         // nokos-ci has 10 GB; keep VMs well under that.
         assert!(
@@ -765,11 +1019,12 @@ mod tests {
         assert_eq!(nodes[0].ip(), "10.77.0.10");
         assert_eq!(nodes[1].ip(), "10.77.0.11");
         assert_eq!(nodes[1].ssh_port(), 2221);
+        assert_eq!((nodes[0].os, nodes[1].os), (Os::Ubuntu, Os::Nokos));
     }
 
     #[test]
     fn templates_render_without_leftovers() {
-        let nodes = layout(1, 3072, 2048);
+        let nodes = layout(1, Os::Ubuntu, 3072, 2048);
         for node in &nodes {
             let ud = user_data(
                 node,
@@ -809,12 +1064,54 @@ mod tests {
         assert!(FLANNEL.contains("- --iface=cluster0\n        - --iface=eth0\n"));
         assert!(FLANNEL.contains("\"Network\": \"10.244.0.0/16\""));
         assert!(KUBEADM_INIT.contains("podSubnet: 10.244.0.0/16"));
+        assert!(KUBEADM_INIT.contains("serviceSubnet: 10.96.0.0/12"));
         assert!(KUBEADM_INIT.contains("mode: nftables"));
     }
 
     #[test]
+    fn node_setup_masquerades_the_cluster_network() {
+        let setup = util::render_template(
+            NODE_SETUP,
+            &[
+                ("ROLE", "control-plane"),
+                ("K8S_MINOR", K8S_MINOR),
+                ("K8S_PKG", K8S_PKG),
+                ("SUBNET", SUBNET),
+            ],
+        )
+        .unwrap();
+        assert!(setup.contains("ip saddr 10.77.0.0/24 oifname \"nat0\" masquerade"));
+    }
+
+    #[test]
+    fn nokos_worker_configuration_joins_the_control_plane() {
+        let nodes = layout(1, Os::Nokos, 3072, 2048);
+        let ca = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let text = machine_config(&nodes[1], "10.77.0.10", "abcdef.0123456789abcdef", ca);
+        assert!(text.contains("  ca: |\n    -----BEGIN CERTIFICATE-----\n    MIIB\n"));
+        let config = nok_config::parse(text.as_bytes()).expect("parses as nokd does");
+        assert_eq!(config.hostname.unwrap().as_str(), "nok-w1");
+        let network = config.network.unwrap();
+        assert_eq!(network.interface.as_deref(), Some("eth0"));
+        // Static: the address and the control plane as the gateway.
+        let mode = format!("{:?}", network.mode);
+        assert!(
+            mode.starts_with("Static") && mode.contains("10.77.0.11"),
+            "{mode}"
+        );
+        assert!(mode.contains("10.77.0.10"), "{mode}");
+        let cluster = config.cluster.unwrap();
+        assert_eq!(cluster.server, "https://10.77.0.10:6443");
+        assert_eq!(cluster.bootstrap_token.expose(), "abcdef.0123456789abcdef");
+        assert_eq!(
+            cluster.dns,
+            [CLUSTER_DNS.parse::<std::net::Ipv4Addr>().unwrap()]
+        );
+    }
+
+    #[test]
     fn qemu_command_links_nodes_on_multicast_network() {
-        let nodes = layout(1, 3072, 2048);
+        let nodes = layout(1, Os::Ubuntu, 3072, 2048);
         let cp = util::render(&qemu_command(&nodes[0], 2, Path::new("/s")));
         let w = util::render(&qemu_command(&nodes[1], 2, Path::new("/s")));
         assert!(cp.contains("hostfwd=tcp:127.0.0.1:16443-:6443"));
@@ -824,5 +1121,34 @@ mod tests {
             assert!(line.contains("-accel kvm"));
         }
         assert!(cp.contains("-m 3072") && w.contains("-m 2048"));
+    }
+
+    #[test]
+    fn nokos_worker_boots_the_disk_with_only_the_cluster_card() {
+        let nodes = layout(1, Os::Nokos, 3072, 2048);
+        let w = util::render(&nokos_qemu_command(
+            &nodes[1],
+            2,
+            Path::new("/s"),
+            Path::new("/ovmf/code.fd"),
+        ));
+        assert!(w.contains("file=/ovmf/code.fd") && w.contains("file=/s/nok-w1/vars.fd"));
+        assert!(w.contains("virtio-blk-pci,drive=disk0,bootindex=0"));
+        assert!(w.contains("file=/s/nok-w1/drive-config.img"));
+        assert!(w.contains(&format!("mcast={MCAST}")));
+        assert!(!w.contains("user,") && !w.contains("hostfwd"));
+        // nok-init reboots once to grow STATE.
+        assert!(!w.contains("-no-reboot"));
+        assert!(w.contains("-m 2048"));
+    }
+
+    #[test]
+    fn nodes_file_keeps_the_os() {
+        let node = parse_node("nok-w1\tworker\t1\t2048\tnokos").unwrap();
+        assert_eq!(
+            (node.role, node.os, node.index),
+            (Role::Worker, Os::Nokos, 1)
+        );
+        assert!(parse_node("nok-w1\tworker\t1\t2048").is_err());
     }
 }
