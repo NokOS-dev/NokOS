@@ -15,6 +15,8 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 nok-common = { path = "../crates/nok-common" }
 nok-config = { path = "../crates/nok-config" }
+# SPDY frames of the streaming server (WBS 3.11).
+nok-cri = { path = "../crates/nok-cri" }
 nok-image = { path = "../crates/nok-image" }
 nok-net = { path = "../crates/nok-net" }
 nok-runtime = { path = "../crates/nok-runtime" }
@@ -114,6 +116,13 @@ bench = false
 [[bin]]
 name = "cni_result"
 path = "fuzz_targets/cni_result.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "spdy_frame"
+path = "fuzz_targets/spdy_frame.rs"
 test = false
 doc = false
 bench = false

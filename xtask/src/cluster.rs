@@ -828,7 +828,8 @@ fn smoke(timeout: Duration) -> Result<()> {
             &cp,
             &format!("{kubectl} get pods -l app=server -o jsonpath='{{.items[*].spec.nodeName}}'"),
         )?;
-        server_on_worker(&placed, &saved_nodes()?)
+        server_on_worker(&placed, &saved_nodes()?)?;
+        streaming(&cp, kubectl)
     });
     let _ = ssh_run(&cp, &format!("{kubectl} get pods -o wide"));
     if result.is_err() {
@@ -844,6 +845,31 @@ fn smoke(timeout: Duration) -> Result<()> {
     result.context("smoke test failed")?;
     println!("PASS: flannel and kube-proxy run on every node");
     println!("PASS: Pod reached Service server.nok-smoke via cluster DNS");
+    println!("PASS: kubectl exec and port-forward reached the server Pod");
+    Ok(())
+}
+
+/// `kubectl exec` and `kubectl port-forward` into the server Pod on the
+/// worker go through kubelet to nokd's streaming server (WBS 3.11).
+fn streaming(cp: &Node, kubectl: &str) -> Result<()> {
+    // Errors go to the output too, so a failure shows why.
+    let exec = ssh_output(
+        cp,
+        &format!("{kubectl} exec deploy/server -- /agnhost --help 2>&1; true"),
+    )?;
+    if !exec.contains("netexec") {
+        bail!("kubectl exec: unexpected output:\n{exec}");
+    }
+    // netexec answers /hostname with the Pod's name.
+    let forward = format!(
+        "{kubectl} port-forward deploy/server 18080:8080 >/tmp/nok-pf.log 2>&1 & pf=$!; \
+         for i in $(seq 30); do curl -sf http://127.0.0.1:18080/hostname && break; sleep 1; done; \
+         kill $pf; echo; cat /tmp/nok-pf.log"
+    );
+    let answer = ssh_output(cp, &forward)?;
+    if !answer.contains("server-") {
+        bail!("kubectl port-forward: no answer from the Pod:\n{answer}");
+    }
     Ok(())
 }
 

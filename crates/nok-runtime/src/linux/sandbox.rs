@@ -9,11 +9,15 @@
 
 use std::fs;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use nix::sched::CloneFlags;
 use rustix::mount::{MountPropagationFlags, UnmountFlags};
+use rustix::thread::LinkNameSpaceType;
 
 use super::{ERROR, Error, Helper, io_error, loopback};
 use crate::config::check_id;
@@ -22,6 +26,8 @@ use crate::sandbox::{NS_DIR, NsKind, SandboxSpec};
 /// Where nokd keeps sandbox directories (a private mount).
 pub const SANDBOX_DIR: &str = "/run/nok/sandboxes";
 const SPEC: &str = "spec.json";
+/// How long [`Sandboxes::connect`] waits for the Pod's port.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Creates and removes sandboxes under one directory.
 #[derive(Debug, Clone)]
@@ -110,6 +116,39 @@ impl Sandboxes {
             "" => format!("sandbox helper ended with {status}"),
             text => text.to_owned(),
         }))
+    }
+
+    /// Connects to `port` on 127.0.0.1 in the network namespace of sandbox
+    /// `id` (CRI `PortForward`, WBS 3.11); on the host's if the sandbox has
+    /// none pinned (host network). A thread of its own joins the namespace,
+    /// connects and ends: `setns` changes only the calling thread, and the
+    /// socket stays in the namespace it was made in.
+    pub fn connect(&self, id: &str, port: u16) -> Result<TcpStream, Error> {
+        check_id(id)?;
+        let path = self.ns_path(id, NsKind::Net);
+        let netns = match fs::File::open(&path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io_error(format!("open {}", path.display()))(e)),
+        };
+        let connecting = std::thread::Builder::new()
+            .name("portforward".to_owned())
+            .spawn(move || {
+                if let Some(netns) = netns {
+                    rustix::thread::move_into_link_name_space(
+                        netns.as_fd(),
+                        Some(LinkNameSpaceType::Network),
+                    )
+                    .map_err(|e| io_error("join the Pod's network")(e.into()))?;
+                }
+                let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+                    .map_err(io_error(format!("connect to port {port}")))
+            })
+            .map_err(io_error("start a thread"))?;
+        connecting
+            .join()
+            .map_err(|_| Error::Setup("the connecting thread panicked".to_owned()))?
     }
 
     /// Unpins the namespaces of sandbox `id` and removes its directory. A

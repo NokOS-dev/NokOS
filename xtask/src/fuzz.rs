@@ -40,6 +40,7 @@ pub const LANES: &[&[&str]] = &[
         "cri_log",
         "cni_config",
         "cni_result",
+        "spdy_frame",
     ],
 ];
 

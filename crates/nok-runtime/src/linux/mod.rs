@@ -16,8 +16,10 @@
 //! Until WBS 2.10 the container keeps root's capabilities and has no seccomp
 //! filter.
 
+pub mod exec;
 mod helper;
 mod init;
+mod input;
 mod logs;
 mod loopback;
 mod recovery;
@@ -155,6 +157,8 @@ pub struct Container {
     vault_keys: Vec<String>,
     /// The log its output goes to (WBS 2.12).
     log_path: Option<String>,
+    /// The writing end of its input pipe (WBS 3.11, [`input`]).
+    stdin: Option<OwnedFd>,
 }
 
 impl Container {
@@ -397,6 +401,7 @@ impl Runtime {
             adopted: false,
             vault_keys: Vec::new(),
             log_path: None,
+            stdin: None,
         };
         let persisted = match start_time {
             Some(_) => self.persist(&container),
@@ -465,6 +470,51 @@ impl Runtime {
         } else {
             Status::Created
         }
+    }
+
+    /// The helper that runs `args` in a running container ([`exec`]): give
+    /// it standard input, output and error (with `tty`, a pty's slave as
+    /// all three), spawn it and wait. Its exit code is the command's. It
+    /// leads a process group with the command (here, or by its own session
+    /// with a tty): SIGKILL to the group, numbered as the helper, ends both.
+    pub fn exec_command(
+        &self,
+        container: &Container,
+        args: &[String],
+        tty: bool,
+    ) -> Result<Command, Error> {
+        if args.is_empty() {
+            return Err(Error::Setup("exec: no command".to_owned()));
+        }
+        match self.status(container) {
+            Status::Running => {}
+            Status::Created => return Err(Error::Setup("not started".to_owned())),
+            Status::Stopped => return Err(Error::Ended(container.id.clone())),
+        }
+        let text = |path: &Path| {
+            path.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| Error::Setup(format!("{} is not UTF-8", path.display())))
+        };
+        let mut command = Command::new(&self.helper.program);
+        command
+            .args(&self.helper.args)
+            .arg("exec")
+            .args(exec::helper_args(
+                &text(&container.dir)?,
+                &text(&container.cgroup)?,
+                container.pid.as_raw_nonzero().get(),
+                container.start_time,
+                tty,
+                args,
+            ))
+            .env_clear();
+        // With a tty the helper starts a session, which a group leader
+        // cannot.
+        if !tty {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
+        Ok(command)
     }
 
     pub fn kill(&self, container: &Container, signal: Signal) -> Result<(), Error> {

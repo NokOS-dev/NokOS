@@ -60,7 +60,13 @@ impl Backend for Fake {
         })
     }
 
-    fn create(&self, id: &str, config: &Config, _log: Option<&Path>) -> Result<(), BackendError> {
+    fn create(
+        &self,
+        id: &str,
+        config: &Config,
+        _log: Option<&Path>,
+        _stdin: bool,
+    ) -> Result<(), BackendError> {
         self.configs
             .lock()
             .unwrap()

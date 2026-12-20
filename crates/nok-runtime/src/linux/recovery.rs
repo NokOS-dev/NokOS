@@ -64,7 +64,8 @@ impl Runtime {
             let id = state.id.clone();
             match self.recover_one(state, &mut records) {
                 Ok((mut container, decision)) => {
-                    let kept = take_kept(&mut kept, &mut container);
+                    let mut kept = take_kept(&mut kept, &mut container);
+                    super::input::take_recovered(&mut container, &mut kept);
                     // Keys found only now are written down.
                     if let Err(e) = self.persist(&container) {
                         recovery.failed.push((id, e));
@@ -161,6 +162,7 @@ impl Runtime {
             adopted: true,
             vault_keys: state.vault_keys,
             log_path: state.log_path,
+            stdin: None,
         };
         if let Decision::Ended(exit) = decision {
             self.record_exit(&mut container, exit)?;

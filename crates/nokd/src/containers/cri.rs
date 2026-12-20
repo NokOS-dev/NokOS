@@ -4,7 +4,9 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -127,12 +129,18 @@ impl Backend for Cri {
         })
     }
 
-    fn create(&self, id: &str, config: &Config, log: Option<&Path>) -> Result<(), BackendError> {
+    fn create(
+        &self,
+        id: &str,
+        config: &Config,
+        log: Option<&Path>,
+        stdin: bool,
+    ) -> Result<(), BackendError> {
         let node = &self.0;
         if lock(&node.table).contains_key(id) {
             return Err(BackendError::Failed(format!("container {id} exists")));
         }
-        let (stdio, pipes) = match log {
+        let (mut stdio, pipes) = match log {
             Some(_) => {
                 let (stdio, pipes) =
                     logs::pipes().map_err(|e| BackendError::Failed(e.to_string()))?;
@@ -140,18 +148,37 @@ impl Backend for Cri {
             }
             None => (Stdio::default(), None),
         };
+        // WBS 3.11: the container reads a pipe that Attach writes.
+        let input = if stdin {
+            let (reader, writer) =
+                std::io::pipe().map_err(|e| BackendError::Failed(format!("input pipe: {e}")))?;
+            stdio.stdin = Some(OwnedFd::from(reader));
+            Some(OwnedFd::from(writer))
+        } else {
+            None
+        };
         let mut container = node
             .runtime
             .create(id, config, stdio)
             .map_err(|e| run_error(id, e))?;
-        if let (Some(path), Some(pipes)) = (log, pipes)
-            && let Err(e) =
+        let mut kept = match (log, pipes) {
+            (Some(path), Some(pipes)) => {
                 logs::start_at(&node.runtime, &mut container, pipes, PathBuf::from(path))
-        {
+                    .map_err(|e| e.to_string())
+            }
+            _ => Ok(()),
+        };
+        if let (Ok(()), Some(writer)) = (&kept, input) {
+            kept = node
+                .runtime
+                .keep_stdin(&mut container, writer)
+                .map_err(|e| format!("input pipe: {e}"));
+        }
+        if let Err(e) = kept {
             let _ = node.runtime.kill(&container, Signal::KILL);
             let _ = node.runtime.wait(&mut container);
             let _ = node.runtime.delete(container);
-            return Err(BackendError::Failed(e.to_string()));
+            return Err(BackendError::Failed(e));
         }
         let mut table = lock(&node.table);
         if let Some(pidfd) = container.pidfd()
@@ -215,6 +242,34 @@ impl Backend for Cri {
             oom_killed: c.oom_killed(),
             pid: state.pid,
         })
+    }
+
+    fn exec(&self, id: &str, cmd: &[String], tty: bool) -> Result<Command, BackendError> {
+        let node = &self.0;
+        let table = lock(&node.table);
+        let entry = table
+            .get(id)
+            .filter(|e| e.cri)
+            .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
+        node.runtime
+            .exec_command(&entry.container, cmd, tty)
+            .map_err(|e| run_error(id, e))
+    }
+
+    fn stdin(&self, id: &str) -> Option<OwnedFd> {
+        let table = lock(&self.0.table);
+        let entry = table.get(id).filter(|e| e.cri)?;
+        entry.container.stdin()?.try_clone_to_owned().ok()
+    }
+
+    fn close_stdin(&self, id: &str) {
+        let node = &self.0;
+        let mut table = lock(&node.table);
+        if let Some(entry) = table.get_mut(id).filter(|e| e.cri)
+            && let Err(e) = node.runtime.close_stdin(&mut entry.container)
+        {
+            tracing::warn!("container {id}: closing its input: {e}");
+        }
     }
 
     fn remove(&self, id: &str) -> Result<(), BackendError> {

@@ -9,6 +9,7 @@ pub mod network;
 pub mod runtime;
 pub mod sandbox;
 pub mod server;
+pub mod streaming;
 
 pub use runtime::Runtime;
 pub use server::{NoImages, SOCKET, ServeError, serve};

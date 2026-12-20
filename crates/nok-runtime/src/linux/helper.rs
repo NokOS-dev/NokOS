@@ -22,6 +22,11 @@ pub fn helper_main(args: &[String]) -> i32 {
     {
         return super::sandbox::helper_main(dir);
     }
+    if let [mode, rest @ ..] = args
+        && mode == "exec"
+    {
+        return super::exec::helper_main(rest);
+    }
     let [dir, cgroup] = args else {
         eprintln!("usage: runtime-init <container dir> <cgroup dir> | sandbox <sandbox dir>");
         return 2;

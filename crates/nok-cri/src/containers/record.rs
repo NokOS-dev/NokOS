@@ -46,8 +46,12 @@ pub struct Record {
     pub gid: u32,
     pub groups: Vec<u32>,
     pub stop_signal: i32,
-    /// Asked for, not served until WBS 3.11.
+    /// A standard input pipe that `Attach` writes (WBS 3.11).
     pub stdin: bool,
+    /// Closed when the first attach that wrote it ends.
+    #[serde(default)]
+    pub stdin_once: bool,
+    /// Asked for; the container still gets pipes, not a pty (#113).
     pub tty: bool,
 }
 
@@ -155,6 +159,7 @@ pub(crate) mod tests {
             groups: vec![33],
             stop_signal: 15,
             stdin: false,
+            stdin_once: false,
             tty: false,
         }
     }

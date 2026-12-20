@@ -14,6 +14,7 @@ use tonic::Status;
 use super::convert::convert;
 use super::record::{self, Mode, Record, SandboxState};
 use crate::network::{NoNetwork, PodAttachment, PodNetwork};
+use crate::streaming::portforward::Connect;
 use crate::v1::{PodSandbox, PodSandboxConfig, PodSandboxFilter};
 
 /// Creates and removes the namespaces of sandboxes. Blocking.
@@ -22,6 +23,12 @@ pub trait Backend: Send + Sync + 'static {
     fn create(&self, id: &str, spec: &SandboxSpec) -> Result<(), String>;
     /// Removes the namespaces and the directory; a missing one is fine.
     fn remove(&self, id: &str) -> Result<(), String>;
+    /// Connects to `port` on 127.0.0.1 in the sandbox's network
+    /// (`PortForward`, WBS 3.11). Blocks.
+    fn connect(&self, id: &str, port: u16) -> Result<std::net::TcpStream, String> {
+        let _ = (id, port);
+        Err("this host cannot reach Pod ports".to_owned())
+    }
 }
 
 /// The Linux backend: the helper's sandbox mode.
@@ -33,6 +40,10 @@ impl Backend for nok_runtime::Sandboxes {
 
     fn remove(&self, id: &str) -> Result<(), String> {
         nok_runtime::Sandboxes::remove(self, id).map_err(|e| e.to_string())
+    }
+
+    fn connect(&self, id: &str, port: u16) -> Result<std::net::TcpStream, String> {
+        nok_runtime::Sandboxes::connect(self, id, port).map_err(|e| e.to_string())
     }
 }
 
@@ -246,6 +257,22 @@ impl Pods {
     /// The sandbox directory root.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The full ID of ready sandbox `id` and a way to connect to its ports
+    /// (`PortForward`). The connection blocks.
+    pub fn connector(&self, id: &str) -> Result<(String, Connect), Status> {
+        let record = self.status(id)?;
+        if record.state != SandboxState::Ready {
+            return Err(Status::failed_precondition(format!(
+                "sandbox {} is not ready",
+                record.id
+            )));
+        }
+        let backend = Arc::clone(&self.backend);
+        let target = record.id.clone();
+        let connect: Connect = Arc::new(move |port| backend.connect(&target, port));
+        Ok((record.id, connect))
     }
 }
 

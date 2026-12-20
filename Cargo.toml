@@ -23,6 +23,9 @@ http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "http2", "tokio"] }
+# SPDY/3 header blocks (ADR-018): inflating with the preset dictionary,
+# which flate2 does not offer. Already built for flate2.
+miniz_oxide = { version = "0.9", default-features = false }
 netlink-packet-route = "0.34"
 percent-encoding = "2"
 nix = { version = "0.32", default-features = false, features = ["process", "signal"] }
