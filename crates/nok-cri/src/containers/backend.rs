@@ -2,7 +2,9 @@
 //! containers, so that one watch thread, one overlay root and one log copy
 //! serve both. Blocking calls.
 
+use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::process::Command;
 
 use nok_runtime::config::Config;
 use nok_runtime::{Exit, Status};
@@ -38,8 +40,15 @@ pub trait Backend: Send + Sync + 'static {
     /// `/etc/passwd` and `/etc/group`, without leaving the root.
     fn prepare(&self, id: &str, image: &str) -> Result<Prepared, BackendError>;
     /// Creates the container, not started; its output goes to the CRI log
-    /// at `log`, or nowhere.
-    fn create(&self, id: &str, config: &Config, log: Option<&Path>) -> Result<(), BackendError>;
+    /// at `log`, or nowhere. With `stdin`, its standard input is a pipe
+    /// that [`Backend::stdin`] writes (WBS 3.11).
+    fn create(
+        &self,
+        id: &str,
+        config: &Config,
+        log: Option<&Path>,
+        stdin: bool,
+    ) -> Result<(), BackendError>;
     fn start(&self, id: &str) -> Result<(), BackendError>;
     /// Sends `signal`; a container that has ended is not an error.
     fn signal(&self, id: &str, signal: i32) -> Result<(), BackendError>;
@@ -48,6 +57,27 @@ pub trait Backend: Send + Sync + 'static {
     /// Kills and deletes the container and its root filesystem. A missing
     /// one is fine.
     fn remove(&self, id: &str) -> Result<(), BackendError>;
+
+    /// The helper that runs `cmd` in running container `id` (`Exec`,
+    /// `ExecSync`; WBS 3.11), to be given standard input, output and error
+    /// (with `tty`, a pty's slave) and spawned. Its exit code is the
+    /// command's; SIGTERM to it kills the command.
+    fn exec(&self, id: &str, cmd: &[String], tty: bool) -> Result<Command, BackendError> {
+        let _ = (cmd, tty);
+        Err(BackendError::NotFound(id.to_owned()))
+    }
+
+    /// A writer of container `id`'s standard input (`Attach`); `None` if it
+    /// has none or it was closed.
+    fn stdin(&self, id: &str) -> Option<OwnedFd> {
+        let _ = id;
+        None
+    }
+
+    /// Closes container `id`'s standard input for good (`stdin_once`).
+    fn close_stdin(&self, id: &str) {
+        let _ = id;
+    }
 }
 
 /// For hosts that cannot run containers (tests outside Linux, crictl tests
@@ -62,7 +92,13 @@ impl Backend for NoContainers {
         ))
     }
 
-    fn create(&self, id: &str, _config: &Config, _log: Option<&Path>) -> Result<(), BackendError> {
+    fn create(
+        &self,
+        id: &str,
+        _config: &Config,
+        _log: Option<&Path>,
+        _stdin: bool,
+    ) -> Result<(), BackendError> {
         Err(BackendError::NotFound(id.to_owned()))
     }
 

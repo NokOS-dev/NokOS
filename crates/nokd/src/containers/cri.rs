@@ -127,7 +127,13 @@ impl Backend for Cri {
         })
     }
 
-    fn create(&self, id: &str, config: &Config, log: Option<&Path>) -> Result<(), BackendError> {
+    fn create(
+        &self,
+        id: &str,
+        config: &Config,
+        log: Option<&Path>,
+        _stdin: bool,
+    ) -> Result<(), BackendError> {
         let node = &self.0;
         if lock(&node.table).contains_key(id) {
             return Err(BackendError::Failed(format!("container {id} exists")));

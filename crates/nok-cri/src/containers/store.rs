@@ -155,6 +155,57 @@ impl Containers {
         }
     }
 
+    /// The helper command that runs `cmd` in running container `id`
+    /// (`Exec`, `ExecSync`).
+    pub fn exec_command(
+        &self,
+        id: &str,
+        cmd: &[String],
+        tty: bool,
+    ) -> Result<std::process::Command, Status> {
+        let id = self.resolve(id)?;
+        if cmd.is_empty() {
+            return Err(Status::invalid_argument("no command"));
+        }
+        self.require_started(&id)?;
+        self.backend.exec(&id, cmd, tty).map_err(backend_status)
+    }
+
+    /// Fails unless container `id` (a full ID) was started and runs.
+    fn require_started(&self, id: &str) -> Result<(), Status> {
+        if self.is_started(id) {
+            Ok(())
+        } else {
+            Err(Status::failed_precondition(format!(
+                "container {id} is not running"
+            )))
+        }
+    }
+
+    /// Whether container `id` (a full ID) was started and still runs.
+    pub fn is_started(&self, id: &str) -> bool {
+        self.backend
+            .state(id)
+            .is_some_and(|s| s.status == nok_runtime::Status::Running)
+    }
+
+    /// The record of running container `id`, for `Attach`.
+    pub fn attach_target(&self, id: &str) -> Result<Record, Status> {
+        let id = self.resolve(id)?;
+        self.require_started(&id)?;
+        self.record(&id)
+    }
+
+    /// A writer of container `id`'s standard input, if it has one open.
+    pub fn stdin(&self, id: &str) -> Option<std::os::fd::OwnedFd> {
+        self.backend.stdin(id)
+    }
+
+    /// Closes container `id`'s standard input for good (`stdin_once`).
+    pub fn close_stdin(&self, id: &str) {
+        self.backend.close_stdin(id);
+    }
+
     fn record(&self, id: &str) -> Result<Record, Status> {
         self.records()
             .get(id)
@@ -229,10 +280,11 @@ impl Containers {
             groups: Vec::new(),
             stop_signal: super::convert::SIGTERM,
             stdin: config.stdin,
+            stdin_once: config.stdin_once,
             tty: config.tty,
         };
-        if config.tty || config.stdin {
-            tracing::info!(%id, "stdin and tty are not served until WBS 3.11");
+        if config.tty {
+            tracing::info!(%id, "tty containers get pipes, not a pty, for now (#113)");
         }
 
         let backend = Arc::clone(&self.backend);
@@ -519,7 +571,7 @@ fn make(
     // Before the container: a restarted nokd knows it is kubelet's.
     record.save(root).map_err(io("container record"))?;
     backend
-        .create(&record.id, &converted.config, log)
+        .create(&record.id, &converted.config, log, record.stdin)
         .map_err(backend_status)
 }
 
