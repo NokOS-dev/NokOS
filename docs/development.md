@@ -384,8 +384,8 @@ nok-image(2.4~2.6)의 저장소 위에서 답합니다(#105).
 
 - **서버:** nokd가 CRI 서버와 함께 `127.0.0.1`의 임의 포트에 엽니다(nok-cri `streaming`). `Exec`·`Attach`·`PortForward`는 `http://127.0.0.1:<port>/<exec|attach|portforward>/<토큰>`을 돌려줍니다. 토큰은 16바이트 난수, 60초, 한 번만, 대기 중 최대 256개이고 로그에 남기지 않습니다. 세션은 동시에 128개까지.
 - **프로토콜:** HTTP/1.1 upgrade 위 SPDY/3.1(필요한 프레임만, 헤더 블록은 SPDY/3 사전 zlib: 읽기 miniz_oxide, 쓰기 flate2). 하위 프로토콜은 `v4.channel.k8s.io`(exec·attach: stdin·stdout·stderr·error·resize, 종료 코드는 error 스트림의 `metav1.Status`)와 `portforward.k8s.io`(연결마다 error·data 스트림 쌍). 다른 것을 제안하면 403. WebSocket·v5는 kubelet이 바꿔 주므로 없습니다.
-- **exec 도우미:** `nokd runtime-init exec <dir> <cgroup> <pid> <시작 시각> <tty|pipes> <명령>...`. 컨테이너 init의 pidfd로 namespace 전부에 한 번에 `setns`, cgroup 합류, 컨테이너와 같은 사용자·capability·`no_new_privs`·seccomp·env·cwd로 명령을 띄우고 기다립니다. 종료 코드는 명령의 것(신호면 128+n), 시작 못 하면 126, 없으면 127(이유는 stderr). SIGTERM·SIGHUP을 받으면 명령을 SIGKILL합니다. tty면 `setsid` + `TIOCSCTTY`로 pty를 제어 터미널로 삼습니다.
-- **Exec:** 요청한 스트림만 파이프로, tty면 pty(크기는 resize 스트림). 클라이언트가 끊으면 도우미에 SIGTERM. 명령이 끝난 뒤 출력은 2초까지 더 읽습니다.
+- **exec 도우미:** `nokd runtime-init exec <dir> <cgroup> <pid> <시작 시각> <tty|pipes> <명령>...`. 컨테이너 init의 pidfd로 namespace 전부에 한 번에 `setns`, cgroup 합류, 컨테이너와 같은 사용자·capability·`no_new_privs`·seccomp·env·cwd로 명령을 띄우고 기다립니다. 종료 코드는 명령의 것(신호면 128+n), 시작 못 하면 126, 없으면 127(이유는 stderr). 도우미와 명령은 한 프로세스 그룹(tty 없으면 새 그룹, tty면 도우미의 세션)이고, 끝낼 때는 그룹에 SIGKILL을 보냅니다. std는 신호 마스크를 자식에 물려주므로, 도우미는 tty일 때만 SIGINT·SIGQUIT을 막고 명령을 띄우는 동안은 풉니다. tty면 `setsid` + `TIOCSCTTY`로 pty를 제어 터미널로 삼습니다.
+- **Exec:** 요청한 스트림만 파이프로, tty면 pty(크기는 resize 스트림). 클라이언트가 끊으면 도우미의 그룹에 SIGKILL. 명령이 끝난 뒤 출력은 2초까지 더 읽습니다.
 - **ExecSync:** 같은 도우미, `timeout`(0이면 없음)이 지나면 `DeadlineExceeded`. stdout·stderr는 각각 4 MiB까지(나머지는 읽어서 버림).
 - **Attach:** 출력은 컨테이너의 CRI 로그를 붙은 순간부터 따라 읽습니다(nokd 재시작 뒤에도 같음, `P` 조각은 줄이 끝날 때 나감). 입력은 `stdin` 컨테이너의 입력 파이프에 씁니다. 파이프의 쓰기 쪽은 금고(`ctr/<id>/stdin`)에 맡겨 nokd가 죽어도 컨테이너 입력이 닫히지 않고, 재시작한 nokd가 되찾습니다. `stdin_once`면 첫 attach의 입력이 끝날 때 닫습니다. 컨테이너가 끝나거나 클라이언트가 끊으면 끝납니다.
 - **PortForward:** 샌드박스 net namespace 고정 파일에 `setns`한 전용 스레드에서 `127.0.0.1:<port>`로 연결하고 소켓만 받습니다(host network면 호스트에서). 실패는 error 스트림의 글로.
