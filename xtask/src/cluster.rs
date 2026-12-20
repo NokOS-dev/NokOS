@@ -783,6 +783,24 @@ fn wait_ready(nodes: &[Node], deadline: Instant) -> Result<()> {
 
 fn smoke(timeout: Duration) -> Result<()> {
     let cp = control_plane()?;
+    // flannel and kube-proxy run on every node, the workers included (WBS 3.10).
+    let admin = "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf";
+    for (namespace, daemonset) in [
+        ("kube-flannel", "kube-flannel-ds"),
+        ("kube-system", "kube-proxy"),
+    ] {
+        let rollout = format!(
+            "{admin} -n {namespace} rollout status ds/{daemonset} --timeout={}s",
+            timeout.as_secs()
+        );
+        if let Err(e) = ssh_run(&cp, &rollout) {
+            let _ = ssh_run(
+                &cp,
+                &format!("{admin} -n {namespace} get pods,events -o wide"),
+            );
+            return Err(e.context(format!("{daemonset} is not running on every node")));
+        }
+    }
     let manifest = util::render_template(SMOKE, &[("AGNHOST_VERSION", AGNHOST_VERSION)])?;
     let mut apply = ssh_command(&cp);
     apply
@@ -803,7 +821,15 @@ fn smoke(timeout: Duration) -> Result<()> {
         "{kubectl} wait --for=condition=complete job/client --timeout={}s",
         timeout.as_secs()
     );
-    let result = ssh_run(&cp, &wait);
+    let result = ssh_run(&cp, &wait).and_then(|()| {
+        // The control plane is tainted, so the server runs on a worker.
+        let placed = ssh_output(
+            &cp,
+            &format!("{kubectl} get pods -l app=server -o jsonpath='{{.items[*].spec.nodeName}}'"),
+        )?;
+        server_on_worker(&placed, &saved_nodes()?)
+    });
+    let _ = ssh_run(&cp, &format!("{kubectl} get pods -o wide"));
     if result.is_err() {
         let _ = ssh_run(
             &cp,
@@ -815,7 +841,27 @@ fn smoke(timeout: Duration) -> Result<()> {
         "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf delete namespace nok-smoke --wait=false",
     );
     result.context("smoke test failed")?;
+    println!("PASS: flannel and kube-proxy run on every node");
     println!("PASS: Pod reached Service server.nok-smoke via cluster DNS");
+    Ok(())
+}
+
+/// Checks that the server Pods (`nodes`: their node names, as kubectl prints
+/// them) are on workers, and says which OS those run.
+fn server_on_worker(placed: &str, nodes: &[Node]) -> Result<()> {
+    let mut names = placed.split_whitespace().peekable();
+    if names.peek().is_none() {
+        bail!("the server Pod has no node");
+    }
+    for name in names {
+        let Some(node) = nodes
+            .iter()
+            .find(|n| n.name == name && n.role == Role::Worker)
+        else {
+            bail!("the server Pod runs on {name}, not on a worker");
+        };
+        println!("server Pod runs on {name} ({})", node.os.as_str());
+    }
     Ok(())
 }
 
@@ -1140,6 +1186,15 @@ mod tests {
         // nok-init reboots once to grow STATE.
         assert!(!w.contains("-no-reboot"));
         assert!(w.contains("-m 2048"));
+    }
+
+    #[test]
+    fn server_must_run_on_a_worker() {
+        let nodes = layout(1, Os::Nokos, 3072, 2048);
+        assert!(server_on_worker("nok-w1", &nodes).is_ok());
+        assert!(server_on_worker("nok-cp", &nodes).is_err());
+        assert!(server_on_worker("", &nodes).is_err());
+        assert!(server_on_worker("nok-w1 nok-w9", &nodes).is_err());
     }
 
     #[test]
