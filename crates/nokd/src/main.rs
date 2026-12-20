@@ -517,7 +517,8 @@ async fn cri(parts: CriParts, stopping: watch::Receiver<bool>) {
 fn open_pods() -> anyhow::Result<Arc<nok_cri::sandbox::Pods>> {
     let sandboxes = nok_runtime::Sandboxes::system();
     sandboxes.prepare()?;
-    let pods = nok_cri::sandbox::Pods::open(nok_runtime::SANDBOX_DIR, Arc::new(sandboxes))?;
+    let pods = nok_cri::sandbox::Pods::open(nok_runtime::SANDBOX_DIR, Arc::new(sandboxes))?
+        .with_network(Arc::new(nokd::pod_network::CniNetwork::default()));
     Ok(Arc::new(pods))
 }
 
