@@ -116,7 +116,10 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     // so that its certificates are used from the start.
     let (config, pki_paths) = prepare(given).await;
     #[cfg(target_os = "linux")]
-    kubelet_files(config.as_ref());
+    {
+        machine::write_hosts(config.as_ref().and_then(|c| c.hostname.as_ref()));
+        kubelet_files(config.as_ref());
+    }
     let registries = config.as_ref().and_then(|c| c.registries.clone());
     let (containers, cri_parts) = node.open(registries).await;
 
