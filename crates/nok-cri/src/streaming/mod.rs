@@ -3,6 +3,7 @@
 //! `v4.channel.k8s.io` and `portforward.k8s.io`. Kubelet turns kubectl's
 //! WebSocket into this, so nothing else is spoken.
 
+pub mod attach;
 pub mod exec;
 pub mod portforward;
 pub mod remotecommand;
