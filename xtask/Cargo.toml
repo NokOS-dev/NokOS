@@ -19,5 +19,10 @@ nok-state.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
 tonic-prost-build.workspace = true
 
+[dev-dependencies]
+# The machine configuration of a NokOS cluster worker must parse as nokd
+# parses it (WBS 3.10).
+nok-config.workspace = true
+
 [lints]
 workspace = true
