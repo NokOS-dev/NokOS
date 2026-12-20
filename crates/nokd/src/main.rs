@@ -499,7 +499,19 @@ async fn cri(parts: CriParts, stopping: watch::Receiver<bool>) {
         }
     };
     let path = std::path::Path::new(nok_cri::SOCKET);
-    let runtime = nok_cri::Runtime::new(pods, containers);
+    let mut runtime = nok_cri::Runtime::new(Arc::clone(&pods), Arc::clone(&containers));
+    // Exec, Attach and PortForward (WBS 3.11, ADR-018): 127.0.0.1 only.
+    match nok_cri::streaming::Streaming::bind(containers, pods).await {
+        Ok((streaming, listener)) => {
+            tokio::spawn(nok_cri::streaming::serve(
+                listener,
+                Arc::clone(&streaming),
+                stopping.clone(),
+            ));
+            runtime = runtime.with_streaming(streaming);
+        }
+        Err(e) => tracing::error!("streaming server failed: {e}"),
+    }
     #[cfg(target_os = "linux")]
     let served = match images {
         Some(images) => nok_cri::serve(path, runtime, images, stopping).await,
