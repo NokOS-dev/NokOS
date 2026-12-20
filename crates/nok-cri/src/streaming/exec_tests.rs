@@ -82,7 +82,7 @@ async fn a_client_that_goes_away_ends_the_command() {
         .await
         .expect("the command was not ended")
         .unwrap();
-    assert_eq!(code, Ok(128 + 15));
+    assert_eq!(code, Ok(128 + 9));
 }
 
 #[cfg(target_os = "linux")]

@@ -1,7 +1,7 @@
 //! Running the exec helper for `Exec` (over remotecommand) and `ExecSync`.
 //! The command comes from the backend, ready to spawn; here it gets pipes
-//! or a pty and is waited for. SIGTERM to the helper kills what it runs,
-//! so a client that goes away or a time limit ends it.
+//! or a pty and is waited for. A client that goes away or a time limit
+//! ends it with SIGKILL to the process group the helper leads.
 
 use std::io;
 use std::os::fd::OwnedFd;
@@ -34,14 +34,21 @@ fn code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
-/// Asks the helper to kill its command and end.
+/// Kills the helper and its command: SIGKILL to the process group the
+/// helper leads (in a new group with pipes, its own session with a tty).
+/// Only the helper if it leads none, so a stray group is never hit.
 fn terminate(child: &Child) {
+    use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
     let pid = child
         .id()
         .and_then(|id| i32::try_from(id).ok())
-        .and_then(rustix::process::Pid::from_raw);
+        .and_then(Pid::from_raw);
     if let Some(pid) = pid {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+        if getpgid(Some(pid)) == Ok(pid) {
+            let _ = kill_process_group(pid, Signal::KILL);
+        } else {
+            let _ = kill_process(pid, Signal::KILL);
+        }
     }
 }
 
@@ -121,6 +128,7 @@ async fn run_pipes(
 ) -> Result<i32, String> {
     let mut command = tokio::process::Command::from(command);
     command
+        .process_group(0)
         .stdin(piped(streams.stdin.is_some()))
         .stdout(piped(streams.stdout.is_some()))
         .stderr(piped(streams.stderr.is_some()));
@@ -291,6 +299,7 @@ pub async fn run_sync(
 ) -> Result<SyncOutput, SyncError> {
     let mut command = tokio::process::Command::from(command);
     command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -61,7 +61,9 @@ pub trait Backend: Send + Sync + 'static {
     /// The helper that runs `cmd` in running container `id` (`Exec`,
     /// `ExecSync`; WBS 3.11), to be given standard input, output and error
     /// (with `tty`, a pty's slave) and spawned. Its exit code is the
-    /// command's; SIGTERM to it kills the command.
+    /// command's. Without a tty it is spawned as the leader of a new process
+    /// group, with a tty it starts a session; SIGKILL to that group ends the
+    /// command too.
     fn exec(&self, id: &str, cmd: &[String], tty: bool) -> Result<Command, BackendError> {
         let _ = (cmd, tty);
         Err(BackendError::NotFound(id.to_owned()))
