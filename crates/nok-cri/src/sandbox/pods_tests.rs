@@ -67,8 +67,8 @@ async fn run_status_stop_remove() {
     assert_eq!(status.state, SandboxState::Ready);
     assert_eq!(pods.list(None).len(), 1);
 
-    pods.stop(&id).expect("stop");
-    pods.stop(&id).expect("stop again");
+    pods.stop(&id).await.expect("stop");
+    pods.stop(&id).await.expect("stop again");
     assert_eq!(
         pods.status(&id).expect("status").state,
         SandboxState::NotReady
@@ -76,7 +76,7 @@ async fn run_status_stop_remove() {
 
     pods.remove(&id).await.expect("remove");
     pods.remove(&id).await.expect("remove again");
-    pods.stop(&id).expect("stop after remove");
+    pods.stop(&id).await.expect("stop after remove");
     assert_eq!(
         pods.status(&id).expect_err("gone").code(),
         tonic::Code::NotFound
@@ -100,7 +100,7 @@ async fn a_restart_finds_sandboxes_and_drops_orphans() {
     let (root, fake) = setup("restart");
     let pods = Pods::open(&root, fake.clone()).expect("open");
     let id = pods.run(&config("web"), "").await.expect("run");
-    pods.stop(&id).expect("stop");
+    pods.stop(&id).await.expect("stop");
     fs::create_dir(root.join("orphan")).expect("orphan");
     drop(pods);
 
@@ -117,7 +117,7 @@ async fn list_filters() {
     let pods = Pods::open(&root, fake).expect("open");
     let web = pods.run(&config("web"), "").await.expect("web");
     let db = pods.run(&config("db"), "").await.expect("db");
-    pods.stop(&db).expect("stop db");
+    pods.stop(&db).await.expect("stop db");
 
     let by_label = PodSandboxFilter {
         label_selector: [("app".to_owned(), "web".to_owned())].into(),

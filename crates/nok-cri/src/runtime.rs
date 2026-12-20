@@ -81,8 +81,7 @@ impl RuntimeService for Runtime {
         if !self.status_asked.swap(true, Ordering::Relaxed) {
             tracing::info!("CRI: first runtime status request");
         }
-        // The CNI executor (WBS 3.6) reports the network; until then, none.
-        Ok(Response::new(status(false)))
+        Ok(Response::new(status(self.pods.network_ready().await)))
     }
 
     async fn runtime_config(
@@ -126,7 +125,7 @@ impl RuntimeService for Runtime {
         if let Some(full) = self.sandbox_id(&id) {
             self.containers.stop_sandbox(&full).await?;
         }
-        self.pods.stop(&id)?;
+        self.pods.stop(&id).await?;
         Ok(Response::new(StopPodSandboxResponse {}))
     }
 

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -11,7 +12,8 @@ use nok_runtime::sandbox::SandboxSpec;
 use tonic::Status;
 
 use super::convert::convert;
-use super::record::{self, Record, SandboxState};
+use super::record::{self, Mode, Record, SandboxState};
+use crate::network::{NoNetwork, PodAttachment, PodNetwork};
 use crate::v1::{PodSandbox, PodSandboxConfig, PodSandboxFilter};
 
 /// Creates and removes the namespaces of sandboxes. Blocking.
@@ -52,6 +54,9 @@ impl Backend for NoSandboxes {
 pub struct Pods {
     root: PathBuf,
     backend: Arc<dyn Backend>,
+    network: Arc<dyn PodNetwork>,
+    /// What the last readiness check found, to log only changes.
+    network_ready: AtomicBool,
     records: Mutex<BTreeMap<String, Record>>,
 }
 
@@ -84,8 +89,29 @@ impl Pods {
         Ok(Self {
             root,
             backend,
+            network: Arc::new(NoNetwork),
+            network_ready: AtomicBool::new(false),
             records: Mutex::new(records),
         })
+    }
+
+    /// Gives Pod-network sandboxes their network from `network`.
+    pub fn with_network(mut self, network: Arc<dyn PodNetwork>) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// Whether Pods can get a network now. Changes are logged.
+    pub async fn network_ready(&self) -> bool {
+        let found = self.network.ready().await;
+        let ready = found.is_ok();
+        if self.network_ready.swap(ready, Ordering::Relaxed) != ready {
+            match found {
+                Ok(()) => tracing::info!("Pod network ready"),
+                Err(e) => tracing::warn!("Pod network not ready: {e}"),
+            }
+        }
+        ready
     }
 
     fn records(&self) -> MutexGuard<'_, BTreeMap<String, Record>> {
@@ -106,47 +132,92 @@ impl Pods {
         let backend = Arc::clone(&self.backend);
         let id = record.id.clone();
         blocking(move || backend.create(&id, &spec)).await?;
+        let attachment = record.attachment(&self.root);
+        if record.network == Mode::Pod {
+            match self.network.set_up(&attachment).await {
+                Ok(ips) => record.ips = ips.iter().map(ToString::to_string).collect(),
+                Err(e) => {
+                    // A failed ADD may leave parts behind; DEL removes them.
+                    self.undo_run(&attachment, true).await;
+                    return Err(Status::internal(format!(
+                        "network of sandbox {}: {e}",
+                        record.id
+                    )));
+                }
+            }
+        }
         if let Err(e) = record.save(&self.root) {
-            let backend = Arc::clone(&self.backend);
-            let id = record.id.clone();
-            let _ = blocking(move || backend.remove(&id)).await;
+            self.undo_run(&attachment, record.network == Mode::Pod)
+                .await;
             return Err(Status::internal(format!("save sandbox {}: {e}", record.id)));
         }
-        tracing::info!(id = %record.id, pod = %format!("{}/{}", record.namespace, record.name), "sandbox created");
+        tracing::info!(
+            id = %record.id,
+            pod = %format!("{}/{}", record.namespace, record.name),
+            ips = ?record.ips,
+            "sandbox created"
+        );
         let id = record.id.clone();
         self.records().insert(id.clone(), record);
         Ok(id)
     }
 
-    /// Marks the sandbox not ready. Its containers (WBS 3.8) and network
-    /// (WBS 3.6) stop here too. A missing sandbox is not an error.
-    pub fn stop(&self, id: &str) -> Result<(), Status> {
-        let mut records = self.records();
-        let Ok(id) = resolve(&records, id) else {
-            return Ok(());
-        };
-        let Some(record) = records.get_mut(&id) else {
+    /// Takes back what a failed `run` made: the network, then the
+    /// namespaces. Errors are only logged.
+    async fn undo_run(&self, attachment: &PodAttachment, network: bool) {
+        if network && let Err(e) = self.network.tear_down(attachment).await {
+            tracing::warn!(id = %attachment.sandbox_id, "network not torn down: {e}");
+        }
+        let backend = Arc::clone(&self.backend);
+        let id = attachment.sandbox_id.clone();
+        if let Err(e) = blocking(move || backend.remove(&id)).await {
+            tracing::warn!(id = %attachment.sandbox_id, "sandbox not removed: {}", e.message());
+        }
+    }
+
+    /// Tears the network down and marks the sandbox not ready. Its
+    /// containers (WBS 3.8) are stopped before. A missing sandbox is not an
+    /// error; a failed teardown is, so that kubelet tries again.
+    pub async fn stop(&self, id: &str) -> Result<(), Status> {
+        let Some(record) = self.find(id) else {
             return Ok(());
         };
         if record.state == SandboxState::NotReady {
             return Ok(());
         }
-        let mut stopped = record.clone();
+        let id = record.id.clone();
+        if record.network == Mode::Pod {
+            self.network
+                .tear_down(&record.attachment(&self.root))
+                .await
+                .map_err(|e| Status::internal(format!("network of sandbox {id}: {e}")))?;
+        }
+        let mut stopped = record;
         stopped.state = SandboxState::NotReady;
         stopped
             .save(&self.root)
             .map_err(|e| Status::internal(format!("save sandbox {id}: {e}")))?;
-        *record = stopped;
+        if let Some(current) = self.records().get_mut(&id) {
+            *current = stopped;
+        }
         tracing::info!(%id, "sandbox stopped");
         Ok(())
     }
 
-    /// Unpins the namespaces and forgets the sandbox. A missing sandbox is
-    /// not an error.
+    /// The record of `id` (or a unique prefix), if there is one.
+    fn find(&self, id: &str) -> Option<Record> {
+        let records = self.records();
+        let id = resolve(&records, id).ok()?;
+        records.get(&id).cloned()
+    }
+
+    /// Stops the sandbox if it still runs, unpins the namespaces and forgets
+    /// the sandbox. A missing sandbox is not an error.
     pub async fn remove(&self, id: &str) -> Result<(), Status> {
         let Ok(id) = resolve(&self.records(), id) else {
             return Ok(());
         };
+        self.stop(&id).await?;
         let backend = Arc::clone(&self.backend);
         let target = id.clone();
         blocking(move || backend.remove(&target)).await?;
