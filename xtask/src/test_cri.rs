@@ -222,8 +222,9 @@ type Backends = (
 fn backends(work: &Path) -> Backends {
     use crate::test_cri_fake::{HostContainers, HostSandboxes};
     (
+        // Pods keeps its records in the directory the backend makes.
         Arc::new(HostSandboxes {
-            root: work.join("sandbox-dirs"),
+            root: work.join("sandboxes"),
         }),
         Arc::new(HostContainers::new(&work.join("rootfs"))),
     )
