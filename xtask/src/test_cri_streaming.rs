@@ -58,13 +58,23 @@ impl Crictl<'_> {
         Ok((out.status.success(), text))
     }
 
-    /// Runs crictl, which must succeed; its output, trimmed.
+    /// Runs crictl, which must succeed; its standard output, trimmed
+    /// (warnings go to standard error).
     fn ok(&self, args: &[&str]) -> Result<String> {
-        let (ok, text) = self.run(args, None)?;
-        if !ok {
-            bail!("crictl {}: failed\n{text}", args.join(" "));
+        let out = self
+            .command(args)
+            .stdin(Stdio::null())
+            .output()
+            .context("run crictl")?;
+        if !out.status.success() {
+            bail!(
+                "crictl {}: failed\n{}{}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
         }
-        Ok(text.trim().to_owned())
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
     }
 }
 
