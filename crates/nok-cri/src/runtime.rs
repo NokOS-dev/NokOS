@@ -410,6 +410,24 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn update_runtime_config_accepts_the_pod_cidr() {
+        let request = |cidr: &str| UpdateRuntimeConfigRequest {
+            runtime_config: Some(crate::v1::RuntimeConfig {
+                network_config: Some(crate::v1::NetworkConfig {
+                    pod_cidr: cidr.to_owned(),
+                }),
+            }),
+        };
+        assert_eq!(pod_cidr(&request("10.244.1.0/24")), Some("10.244.1.0/24"));
+        assert_eq!(pod_cidr(&request("")), None);
+        assert_eq!(pod_cidr(&UpdateRuntimeConfigRequest::default()), None);
+        test_runtime()
+            .update_runtime_config(Request::new(request("10.244.1.0/24")))
+            .await
+            .expect("accepted");
+    }
+
+    #[tokio::test]
     async fn other_rpcs_are_unimplemented() {
         let error = test_runtime()
             .exec_sync(Request::new(Default::default()))
