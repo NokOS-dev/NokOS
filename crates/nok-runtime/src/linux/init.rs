@@ -71,7 +71,7 @@ pub fn run(dir: &Path, config: &Config, ready: OwnedFd) -> ! {
 /// Marks every descriptor above 2 close-on-exec, so the container gets only
 /// its standard input, output and error, whatever its caller leaked: above
 /// all never the vault socket to PID 1 (ADR-016, #59 decision 3).
-fn close_others_on_exec() -> Result<(), String> {
+pub(super) fn close_others_on_exec() -> Result<(), String> {
     use nix::libc::{CLOSE_RANGE_CLOEXEC, SYS_close_range, syscall};
     // SAFETY: with CLOSE_RANGE_CLOEXEC, close_range closes nothing; it only
     // sets the close-on-exec flag on descriptors of this process, which has
@@ -376,7 +376,7 @@ fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
 
 /// The last steps before exec, in the order of ADR-004 and runc (#74):
 /// bounding set, user, capability sets, ambient set, no_new_privs, seccomp.
-fn lock_down(config: &Config) -> Result<(), String> {
+pub(super) fn lock_down(config: &Config) -> Result<(), String> {
     use rustix::thread::{CapabilitySet, CapabilitySets};
     // Built first: allocation and errors before anything is dropped.
     let filters = match &config.linux.seccomp {
