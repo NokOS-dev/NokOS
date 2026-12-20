@@ -27,3 +27,8 @@ networking:
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 cgroupDriver: systemd
+---
+# docs/plan.md §9 Phase 3: kube-proxy in nftables mode (WBS 3.10).
+apiVersion: kubeproxy.config.k8s.io/v1alpha1
+kind: KubeProxyConfiguration
+mode: nftables

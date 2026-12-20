@@ -12,7 +12,7 @@
 //! 10.77.0.0/24. Neither needs root or host bridge setup.
 //!
 //! Nodes are Ubuntu cloud images bootstrapped by cloud-init with kubeadm and
-//! Cilium. The workers are Ubuntu for now (the docs/plan.md §3 baseline);
+//! flannel, with kube-proxy in nftables mode. The workers are Ubuntu for now (the docs/plan.md §3 baseline);
 //! NokOS workers replace them from Phase 3.
 
 use std::fmt::Write as _;
@@ -26,12 +26,10 @@ use clap::Subcommand;
 
 use crate::util::{self, Pinned};
 
-const K8S_VERSION: &str = "1.37.3";
+/// The version of kubelet in the NokOS root filesystem (ADR-019).
+const K8S_VERSION: &str = "1.37.4";
 const K8S_MINOR: &str = "v1.37";
-const K8S_PKG: &str = "1.37.3-1.1";
-const CILIUM_VERSION: &str = "1.20.5";
-const CILIUM_CLI_VERSION: &str = "v0.20.3";
-const CILIUM_CLI_SHA256: &str = "b987ad0d195310d3fc96553aa7bcd41d1e97b64713ecdfee3eb48dd27e1ec7d7";
+const K8S_PKG: &str = "1.37.4-1.1";
 const AGNHOST_VERSION: &str = "2.67.0";
 
 const UBUNTU_IMAGE: Pinned = Pinned {
@@ -54,6 +52,8 @@ const NODE_SETUP: &str = include_str!("../../tests/cluster/node-setup.sh");
 const KUBEADM_INIT: &str = include_str!("../../tests/cluster/kubeadm-init.yaml");
 const KUBEADM_JOIN: &str = include_str!("../../tests/cluster/kubeadm-join.yaml");
 const NETWORK_CONFIG: &str = include_str!("../../tests/cluster/network-config.yaml");
+/// flannel v0.28.11, changed for the cluster (see the file's header).
+const FLANNEL: &str = include_str!("../../tests/cluster/flannel.yaml");
 const SMOKE: &str = include_str!("../../tests/cluster/smoke.yaml");
 
 #[derive(Debug, Subcommand)]
@@ -401,9 +401,7 @@ fn user_data(
             ("ROLE", node.role.as_str()),
             ("K8S_MINOR", K8S_MINOR),
             ("K8S_PKG", K8S_PKG),
-            ("CILIUM_VERSION", CILIUM_VERSION),
-            ("CILIUM_CLI_VERSION", CILIUM_CLI_VERSION),
-            ("CILIUM_CLI_SHA256", CILIUM_CLI_SHA256),
+            ("SUBNET", SUBNET),
         ],
     )?;
     let kubeadm_template = match node.role {
@@ -429,6 +427,7 @@ fn user_data(
     if node.role == Role::ControlPlane {
         files.push(("/etc/kubernetes/pki/ca.crt", "0644", ca_crt.to_owned()));
         files.push(("/etc/kubernetes/pki/ca.key", "0600", ca_key.to_owned()));
+        files.push(("/etc/nok-cluster/flannel.yaml", "0644", FLANNEL.to_owned()));
     }
 
     let mut out = String::from("#cloud-config\n");
@@ -793,15 +792,24 @@ mod tests {
     }
 
     #[test]
-    fn node_setup_defines_home_before_cilium() {
-        // cloud-init runcmd has no HOME; `cilium install` needs it for its cache.
+    fn node_setup_defines_home_before_kubectl() {
+        // cloud-init runcmd has no HOME; kubectl wants it for its cache.
         let home = NODE_SETUP
             .find("export HOME=/root")
             .expect("node-setup.sh must export HOME");
-        let cilium = NODE_SETUP
-            .find("KUBECONFIG=/etc/kubernetes/admin.conf cilium install")
+        let flannel = NODE_SETUP
+            .find("apply -f /etc/nok-cluster/flannel.yaml")
             .unwrap();
-        assert!(home < cilium);
+        assert!(home < flannel);
+    }
+
+    #[test]
+    fn flannel_uses_nftables_and_the_cluster_cards() {
+        assert!(FLANNEL.contains("\"EnableNFTables\": true"));
+        assert!(FLANNEL.contains("- --iface=cluster0\n        - --iface=eth0\n"));
+        assert!(FLANNEL.contains("\"Network\": \"10.244.0.0/16\""));
+        assert!(KUBEADM_INIT.contains("podSubnet: 10.244.0.0/16"));
+        assert!(KUBEADM_INIT.contains("mode: nftables"));
     }
 
     #[test]
