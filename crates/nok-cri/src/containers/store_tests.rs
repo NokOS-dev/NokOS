@@ -324,7 +324,7 @@ async fn bad_requests_leave_nothing() {
     // A stopped sandbox takes no new containers; its own are killed.
     s.containers.start(&id).await.unwrap();
     s.containers.stop_sandbox(&s.sandbox).await.unwrap();
-    s.pods.stop(&s.sandbox).unwrap();
+    s.pods.stop(&s.sandbox).await.unwrap();
     let late = s
         .containers
         .create(&s.sandbox, &config("late", "nginx"), None)

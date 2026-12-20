@@ -30,6 +30,10 @@ const HOST_MOUNT_POINTS: &[&str] = &[
     "opt/cni",
     "opt/cni/bin",
 ];
+/// Empty, read-only folders that DaemonSets mount as hostPath without a type,
+/// which the runtime cannot make on a read-only root. kube-proxy mounts
+/// `/lib/modules`; the kernel has no modules (WBS 3.10).
+const HOST_PATH_DIRS: &[&str] = &["lib", "lib/modules"];
 /// UUID of the erofs filesystem, fixed for reproducible images.
 const UUID: &str = "a6a80b5a-4dcd-429b-9b19-9ad309de9bdb";
 /// Mount points: a read-only root cannot get them at boot.
@@ -186,7 +190,7 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
     ] {
         entries.push((dir.to_owned(), Entry::Dir));
     }
-    for dir in HOST_MOUNT_POINTS {
+    for dir in HOST_MOUNT_POINTS.iter().chain(HOST_PATH_DIRS) {
         entries.push(((*dir).to_owned(), Entry::Dir));
     }
     for name in BINARIES {
@@ -250,6 +254,9 @@ fn entries(arch: Arch, linux: &Path) -> Result<Vec<(String, Entry)>> {
         "etc/resolv.conf".to_owned(),
         Entry::Link("../run/nok/resolv.conf"),
     ));
+    // nokd writes the loopback and host names there; kubelet copies it into
+    // host-network Pods.
+    entries.push(("etc/hosts".to_owned(), Entry::Link("../run/nok/hosts")));
     // nokd keeps it on STATE and copies it there (#97).
     entries.push((
         "etc/machine-id".to_owned(),
@@ -366,7 +373,12 @@ mod tests {
     fn node_host_files_are_there() {
         let entries = entries(Arch::X86_64, Path::new("linux")).unwrap();
         let find = |path: &str| entries.iter().find(|(p, _)| p == path).map(|(_, e)| e);
-        for dir in ["etc/cni/net.d", "opt/cni/bin", "etc/kubernetes"] {
+        for dir in [
+            "etc/cni/net.d",
+            "opt/cni/bin",
+            "etc/kubernetes",
+            "lib/modules",
+        ] {
             assert!(matches!(find(dir), Some(Entry::Dir)), "{dir}");
         }
         for name in ["usr/bin/mount", "usr/bin/umount"] {
@@ -378,6 +390,10 @@ mod tests {
         assert!(matches!(
             find("etc/machine-id"),
             Some(Entry::Link("../run/nok/machine-id"))
+        ));
+        assert!(matches!(
+            find("etc/hosts"),
+            Some(Entry::Link("../run/nok/hosts"))
         ));
         for path in ["etc/passwd", "etc/group"] {
             assert!(matches!(find(path), Some(Entry::File { .. })), "{path}");

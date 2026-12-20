@@ -71,6 +71,20 @@ pub fn describe(config: &MachineConfig) -> String {
     format!("hostname {hostname}, network {network}, {servers} time servers")
 }
 
+/// The root file system is read-only; its `/etc/hosts` links here.
+pub const HOSTS: &str = "/run/nok/hosts";
+
+/// The hosts file: the loopback names, and the host name on 127.0.1.1 as
+/// Debian does (the node address may only come later, from DHCP). kubelet
+/// copies it into host-network Pods.
+pub fn hosts_file(hostname: Option<&Hostname>) -> String {
+    let mut text = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n".to_owned();
+    if let Some(name) = hostname {
+        text.push_str(&format!("127.0.1.1\t{}\n", name.as_str()));
+    }
+    text
+}
+
 /// The certificates for the management API. Those of the configuration drive,
 /// kept in [`pki::DIR`], win over the options of nokd; the second value says
 /// whether the options were overridden.
@@ -84,7 +98,7 @@ pub fn pki_paths(from_drive: bool, given: pki::Paths) -> (pki::Paths, bool) {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{apply_hostname, prepare};
+pub use linux::{apply_hostname, prepare, write_hosts};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -225,6 +239,23 @@ mod linux {
         schema::parse(&data).ok()
     }
 
+    /// Writes [`super::HOSTS`]. Without it host-network Pods do not start:
+    /// kubelet copies the node's `/etc/hosts` into them.
+    pub fn write_hosts(hostname: Option<&Hostname>) {
+        let path = Path::new(super::HOSTS);
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                let text = super::hosts_file(hostname);
+                nok_common::fs::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
+            });
+        if let Err(e) = written {
+            tracing::error!("cannot write {}: {e}", super::HOSTS);
+        }
+    }
+
     pub fn apply_hostname(name: &Hostname) {
         match rustix::system::sethostname(name.as_str().as_bytes()) {
             Ok(()) => tracing::info!(hostname = name.as_str(), "host name set"),
@@ -297,6 +328,20 @@ mod tests {
         assert_eq!(
             pki_paths(true, pki::Paths::system()),
             (pki::Paths::system(), false)
+        );
+    }
+
+    #[test]
+    fn hosts_file_has_loopback_and_the_host_name() {
+        let config = config("version: 1\nhostname: nok-w1\n");
+        assert_eq!(
+            hosts_file(config.hostname.as_ref()),
+            "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n\
+             127.0.1.1\tnok-w1\n"
+        );
+        assert_eq!(
+            hosts_file(None),
+            "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n"
         );
     }
 

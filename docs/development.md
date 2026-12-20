@@ -88,7 +88,7 @@ cargo xtask vm --disk target/image/x86_64/nokos.img   # 디스크 이미지를 U
 | `cargo xtask proto` | 동작: 관리 API와 CRI(`crates/nok-cri/proto/README.md`)의 Rust 코드를 proto 파일에서 생성. `--check`는 비교만 함. `protoc`가 있는 빌더에서 실행 | - |
 | `cargo xtask builder image / run` | 동작. `--fuzz`는 퍼징 이미지 | - |
 | `cargo xtask fuzz build / run / cmin` | 동작 (WBS 2.7): 퍼징 이미지 안에서 실행 | - |
-| `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7) | **필수** |
+| `cargo xtask cluster up / status / smoke / logs / ssh / down` | 동작 (WBS 0.7, 3.10): Ubuntu 컨트롤 플레인 + NokOS 워커(`--worker-os ubuntu`는 비교용) | **필수** |
 | `uki`, `bench` | Phase 4, 5 | |
 
 ### 노드 네트워크 (WBS 1.6)
@@ -331,7 +331,9 @@ pause 프로세스 없이 namespace 파일을 bind mount해 고정합니다(ADR-
 - **기록:** `<dir>/sandbox.json`(원자적 쓰기). nokd가 다시 시작하면 다시 읽고, 기록이 없는 디렉터리는 지웁니다. 재부팅하면 `/run`과 함께 사라집니다.
 - **CRI:** `RunPodSandbox`·`StopPodSandbox`·`RemovePodSandbox`·`PodSandboxStatus`·`ListPodSandbox`. 중지·삭제는 여러 번 불러도 됩니다. ID는 64자리 16진수이고, 겹치지 않는 앞부분으로도 찾습니다.
 - **거부:** shareProcessNamespace(PID `POD`, 아직 지원 안 함), user namespace, TARGET 모드, 평범한 절대 경로가 아닌 `cgroup_parent`, namespace에 속하지 않거나 그 namespace가 호스트 것인 sysctl.
-- **아직 없는 것:** CNI 네트워크와 Pod IP(3.6 실행기의 CRI 연결). 컨테이너 합류는 아래 "CRI 컨테이너 RPC (WBS 3.8)".
+- **Pod 네트워크 (3.10):** Pod 네트워크 샌드박스를 만들면 nokd가 3.6 CNI 실행기로 `/etc/cni/net.d`의 설정을 ADD하고(`eth0`, `CNI_ARGS`에 Pod 이름·네임스페이스·UID, 호스트 포트는 `portMappings`), 받은 주소를 `PodSandboxStatus`에 돌려줍니다. 실패하면 DEL 뒤 namespace까지 지웁니다. 중지 때 DEL하고, DEL이 실패하면 중지도 실패라 kubelet이 다시 시도합니다. `NetworkReady`는 CNI 설정이 있을 때(1.1 플러그인이면 STATUS까지 통과할 때) 참입니다. hostNetwork 샌드박스는 CNI를 부르지 않습니다.
+- **기타 (3.10):** `UpdateRuntimeConfig`의 Pod CIDR은 기록만 합니다(주소는 CNI 플러그인이 정함). rootfs의 `/etc/hosts`는 nokd가 부팅 때 쓰는 `/run/nok/hosts`(localhost, 호스트 이름은 127.0.1.1)로 가는 링크입니다. kubelet이 hostNetwork Pod에 이 파일을 복사합니다.
+- 컨테이너 합류는 아래 "CRI 컨테이너 RPC (WBS 3.8)".
 - **시험:** `cargo xtask test vm`의 `runtime` 사례(`sandbox`, `sandbox host and failure`). 단위 시험은 가짜 백엔드로 RPC 동작을 확인합니다.
 
 ### kubelet (WBS 3.9)
@@ -769,18 +771,28 @@ cargo xtask test vm                                         # 가장 최근에 �
 
 macOS에서는 빌더로도 작업 폴더 안에서 커널을 빌드할 수 없습니다. 커널 소스에는 대소문자만 다른 파일이 있는데 macOS 파일 시스템은 이를 구분하지 않기 때문입니다. CI(`kvm.yml`)로 빌드하거나, `CARGO_TARGET_DIR`을 Docker 볼륨으로 지정합니다. x86_64가 아닌 컴퓨터에서는 크로스 컴파일러를 설치하고 `CROSS_COMPILE`도 지정합니다.
 
-### 테스트 클러스터 (WBS 0.7)
+### 테스트 클러스터 (WBS 0.7, 3.10)
 
 ```sh
-cargo xtask cluster up            # 컨트롤 플레인 3GB + 워커 1대 2GB, 모두 Ready까지 대기 (약 15~25분)
-cargo xtask cluster smoke         # 서비스 DNS + Pod 간 통신 확인
-cargo xtask cluster ssh nok-cp    # 노드 접속
+cargo xtask cluster up            # Ubuntu 컨트롤 플레인 3GB + NokOS 워커 1대 2GB, 모두 Ready까지 대기
+cargo xtask cluster up --worker-os ubuntu   # 비교용: Ubuntu 워커
+cargo xtask cluster smoke         # flannel·kube-proxy가 모든 노드에서 도는지, 서비스 DNS + Pod 간 통신, 서버 Pod가 워커에 있는지
+cargo xtask cluster ssh nok-cp    # 컨트롤 플레인 접속 (NokOS 워커는 SSH 없음)
+cargo xtask cluster logs          # 시리얼 콘솔과 설치 로그 (NokOS 워커는 콘솔에 nok-init·nokd·kubelet 로그)
 cargo xtask cluster down          # VM 정지, 상태 삭제 (이미지 캐시는 유지)
 ```
 
-Ubuntu 26.04 클라우드 이미지에 kubeadm 1.37과 Cilium을 올립니다. VM끼리는 QEMU 멀티캐스트 소켓 네트워크(10.77.0.0/24)로 연결되므로 root 권한이나 브리지 설정이 필요 없습니다. 지금 워커는 비교 기준용 Ubuntu 노드이고, NokOS 워커는 Phase 3에서 추가합니다. 템플릿은 `tests/cluster/`에 있습니다.
+| 노드 | OS | 메모리 | 클러스터 IP | 네트워크 |
+|---|---|---|---|---|
+| `nok-cp` | Ubuntu 26.04 + kubeadm·containerd | 3GB | 10.77.0.10 | NAT NIC(SSH·API 포워딩) + 클러스터 NIC. 클러스터망을 NAT NIC로 masquerade |
+| `nok-w1` | NokOS 디스크 이미지(`cargo xtask disk`) | 2GB | 10.77.0.11 | 클러스터 NIC 하나(`eth0`), 게이트웨이 = `nok-cp`, DNS `10.0.2.3` |
 
-KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 cloud-init·kubeadm 설정 파일만 만들어 확인할 수 있습니다.
+- 쿠버네티스 1.37.4(rootfs kubelet과 같은 버전), CNI flannel v0.28.11(nftables), kube-proxy nftables 모드. VM끼리는 QEMU 멀티캐스트 소켓 네트워크(10.77.0.0/24)로 연결되므로 root 권한이나 브리지 설정이 필요 없습니다.
+- NokOS 워커는 UEFI(OVMF)로 디스크 이미지 위 qcow2 오버레이(10G)를 부팅하고, 설정 드라이브의 `cluster:`(ADR-021)로 합류합니다. CA는 xtask가 만들어 kubeadm에 준 것이고, 부트스트랩 토큰도 xtask가 만듭니다. 컨트롤 플레인 설치가 끝난 뒤에 띄웁니다.
+- 필요한 것: `cargo xtask builder run cargo xtask disk`와 `cargo xtask builder run cargo xtask ovmf`의 결과, 호스트의 `mkfs.fat`·`mcopy`.
+- 템플릿은 `tests/cluster/`에 있습니다.
+
+KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 cloud-init·kubeadm 설정과 NokOS 머신 설정 파일만 만들어 확인할 수 있습니다.
 
 ## 6. CI
 
@@ -791,7 +803,7 @@ KVM이 없는 로컬 머신에서는 `cargo xtask cluster up --render-only`로 c
 | `fuzz.yml` | 자체 호스팅 `nokos-ci` | 수동 실행(회차마다 기본 360분, `rounds` 1~4회 차례로), `kvm.yml`에서 호출(1회) | 퍼징(WBS 2.7). 말뭉치는 서버 `$NOK_CACHE_DIR/fuzz/corpus`에 이어 쌓음. 충돌 입력·로그는 artifact `fuzz-results-round-<N>`. `kvm.yml`과 같은 동시 실행 그룹 |
 | `boot-loop.yml` | 자체 호스팅 `nokos-ci` | 수동 실행만 | 디스크 이미지 부팅 반복 시험(WBS 1.13). `kvm.yml`과 같은 동시 실행 그룹이라 함께 돌지 않음 |
 
-클러스터 테스트(약 10분)는 수동으로만 돌립니다. 지금은 Ubuntu 노드만 쓰므로 NokOS를 시험하지 않기 때문입니다. `tests/cluster/`나 `xtask/src/cluster.rs`를 고치면 직접 돌려 확인합니다. Phase 3에서 NokOS 워커를 추가할 때 자동 실행을 다시 정합니다.
+클러스터 테스트(약 20~40분)는 수동으로만 돌립니다(`cluster=true`). `kernel` 작업 끝에서 방금 만든 디스크 이미지로 NokOS 워커를 띄웁니다. 다음 작업에서 checkout하면 `target/`이 지워지기 때문입니다. 시리얼 콘솔은 artifact `cluster-consoles`로 올라갑니다. `tests/cluster/`, `xtask/src/cluster.rs`나 노드에 닿는 코드(nokd, nok-cri, nok-net, rootfs)를 고치면 직접 돌려 확인합니다.
 
 KVM 작업은 서버에 접속하지 않고 워크플로로 실행합니다.
 

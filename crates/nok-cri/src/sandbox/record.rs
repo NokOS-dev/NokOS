@@ -11,6 +11,9 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use nok_runtime::sandbox::NsKind;
+
+use crate::network::{PodAttachment, PortMapping};
 use crate::v1::{self, NamespaceMode, PodSandboxState};
 
 /// The record's file name in the sandbox directory.
@@ -74,9 +77,31 @@ pub struct Record {
     pub runtime_handler: String,
     pub labels: BTreeMap<String, String>,
     pub annotations: BTreeMap<String, String>,
+    /// Host ports, kept for tearing the network down.
+    #[serde(default)]
+    pub port_mappings: Vec<PortMapping>,
+    /// The Pod's addresses from the network, first one first.
+    #[serde(default)]
+    pub ips: Vec<String>,
 }
 
 impl Record {
+    /// What the Pod network needs to know about this sandbox, whose
+    /// directory is under `root`.
+    pub fn attachment(&self, root: &Path) -> PodAttachment {
+        PodAttachment {
+            sandbox_id: self.id.clone(),
+            netns: root
+                .join(&self.id)
+                .join(nok_runtime::sandbox::NS_DIR)
+                .join(NsKind::Net.name()),
+            namespace: self.namespace.clone(),
+            name: self.name.clone(),
+            uid: self.uid.clone(),
+            port_mappings: self.port_mappings.clone(),
+        }
+    }
+
     /// Whether this is the same Pod attempt as `other`; kubelet must not run
     /// one twice.
     pub fn same_pod(&self, other: &Record) -> bool {
@@ -113,8 +138,15 @@ impl Record {
             metadata: Some(self.metadata()),
             state: self.state.to_cri(),
             created_at: self.created_at,
-            // The CNI executor fills in the Pod IP (WBS 3.6).
-            network: Some(v1::PodSandboxNetworkStatus::default()),
+            network: Some(v1::PodSandboxNetworkStatus {
+                ip: self.ips.first().cloned().unwrap_or_default(),
+                additional_ips: self
+                    .ips
+                    .iter()
+                    .skip(1)
+                    .map(|ip| v1::PodIp { ip: ip.clone() })
+                    .collect(),
+            }),
             linux: Some(v1::LinuxPodSandboxStatus {
                 namespaces: Some(v1::Namespace {
                     options: Some(v1::NamespaceOption {
@@ -200,6 +232,8 @@ pub(crate) mod tests {
             runtime_handler: String::new(),
             labels: [("app".to_owned(), "web".to_owned())].into(),
             annotations: BTreeMap::new(),
+            port_mappings: Vec::new(),
+            ips: Vec::new(),
         }
     }
 

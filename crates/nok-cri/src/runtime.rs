@@ -22,7 +22,8 @@ use crate::v1::{
     RuntimeCondition, RuntimeConfigRequest, RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler,
     RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest, StartContainerResponse,
     StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
-    StopPodSandboxRequest, StopPodSandboxResponse, VersionRequest, VersionResponse,
+    StopPodSandboxRequest, StopPodSandboxResponse, UpdateRuntimeConfigRequest,
+    UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
 };
 
 /// Version of the kubelet runtime API that kubelet itself sends; every CRI
@@ -80,8 +81,7 @@ impl RuntimeService for Runtime {
         if !self.status_asked.swap(true, Ordering::Relaxed) {
             tracing::info!("CRI: first runtime status request");
         }
-        // The CNI executor (WBS 3.6) reports the network; until then, none.
-        Ok(Response::new(status(false)))
+        Ok(Response::new(status(self.pods.network_ready().await)))
     }
 
     async fn runtime_config(
@@ -89,6 +89,19 @@ impl RuntimeService for Runtime {
         _request: Request<RuntimeConfigRequest>,
     ) -> Result<Response<RuntimeConfigResponse>, Status> {
         Ok(Response::new(runtime_config()))
+    }
+
+    /// kubelet sends the node's Pod CIDR once it has one. The CNI plugin
+    /// (flannel's host-local ranges) decides Pod addresses, so the CIDR is
+    /// only logged, as containerd does.
+    async fn update_runtime_config(
+        &self,
+        request: Request<UpdateRuntimeConfigRequest>,
+    ) -> Result<Response<UpdateRuntimeConfigResponse>, Status> {
+        if let Some(cidr) = pod_cidr(&request.into_inner()) {
+            tracing::info!(pod_cidr = cidr, "CRI: Pod CIDR from kubelet");
+        }
+        Ok(Response::new(UpdateRuntimeConfigResponse {}))
     }
 
     async fn run_pod_sandbox(
@@ -112,7 +125,7 @@ impl RuntimeService for Runtime {
         if let Some(full) = self.sandbox_id(&id) {
             self.containers.stop_sandbox(&full).await?;
         }
-        self.pods.stop(&id)?;
+        self.pods.stop(&id).await?;
         Ok(Response::new(StopPodSandboxResponse {}))
     }
 
@@ -289,6 +302,17 @@ fn status(network_ready: bool) -> StatusResponse {
     }
 }
 
+/// The Pod CIDR in an `UpdateRuntimeConfig` request, if it has one.
+fn pod_cidr(request: &UpdateRuntimeConfigRequest) -> Option<&str> {
+    let cidr = &request
+        .runtime_config
+        .as_ref()?
+        .network_config
+        .as_ref()?
+        .pod_cidr;
+    (!cidr.is_empty()).then_some(cidr.as_str())
+}
+
 /// cgroup v2 through cgroupfs, never systemd (ADR-003). `SYSTEMD` is the zero
 /// value of the enum, so the field is always set explicitly.
 fn runtime_config() -> RuntimeConfigResponse {
@@ -382,6 +406,24 @@ pub(crate) mod tests {
             .into_inner();
         let linux = config.linux.expect("linux configuration");
         assert_eq!(linux.cgroup_driver(), CgroupDriver::Cgroupfs);
+    }
+
+    #[tokio::test]
+    async fn update_runtime_config_accepts_the_pod_cidr() {
+        let request = |cidr: &str| UpdateRuntimeConfigRequest {
+            runtime_config: Some(crate::v1::RuntimeConfig {
+                network_config: Some(crate::v1::NetworkConfig {
+                    pod_cidr: cidr.to_owned(),
+                }),
+            }),
+        };
+        assert_eq!(pod_cidr(&request("10.244.1.0/24")), Some("10.244.1.0/24"));
+        assert_eq!(pod_cidr(&request("")), None);
+        assert_eq!(pod_cidr(&UpdateRuntimeConfigRequest::default()), None);
+        test_runtime()
+            .update_runtime_config(Request::new(request("10.244.1.0/24")))
+            .await
+            .expect("accepted");
     }
 
     #[tokio::test]

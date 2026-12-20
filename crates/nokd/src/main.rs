@@ -116,7 +116,10 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     // so that its certificates are used from the start.
     let (config, pki_paths) = prepare(given).await;
     #[cfg(target_os = "linux")]
-    kubelet_files(config.as_ref());
+    {
+        machine::write_hosts(config.as_ref().and_then(|c| c.hostname.as_ref()));
+        kubelet_files(config.as_ref());
+    }
     let registries = config.as_ref().and_then(|c| c.registries.clone());
     let (containers, cri_parts) = node.open(registries).await;
 
@@ -517,7 +520,8 @@ async fn cri(parts: CriParts, stopping: watch::Receiver<bool>) {
 fn open_pods() -> anyhow::Result<Arc<nok_cri::sandbox::Pods>> {
     let sandboxes = nok_runtime::Sandboxes::system();
     sandboxes.prepare()?;
-    let pods = nok_cri::sandbox::Pods::open(nok_runtime::SANDBOX_DIR, Arc::new(sandboxes))?;
+    let pods = nok_cri::sandbox::Pods::open(nok_runtime::SANDBOX_DIR, Arc::new(sandboxes))?
+        .with_network(Arc::new(nokd::pod_network::CniNetwork::default()));
     Ok(Arc::new(pods))
 }
 

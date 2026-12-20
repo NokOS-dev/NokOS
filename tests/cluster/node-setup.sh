@@ -2,8 +2,7 @@
 # Runs once inside each test-cluster VM (cloud-init runcmd). Rendered by `cargo xtask cluster up`.
 set -euxo pipefail
 
-# cloud-init runcmd runs without HOME. `cilium install` (Helm cache) fails with
-# "neither $XDG_CACHE_HOME nor $HOME are defined" when it is missing.
+# cloud-init runcmd runs without HOME; kubectl wants it for its cache.
 export HOME=/root
 
 ROLE="@@ROLE@@"
@@ -11,6 +10,20 @@ STATE=/var/lib/nok-cluster
 mkdir -p "${STATE}"
 trap 'touch "${STATE}/failed"' ERR
 exec > >(tee -a /var/log/nok-node-setup.log) 2>&1
+
+# kubeadm and flannel need the node's address on the cluster card. netplan may
+# not have applied it yet (or a rename failed); try once more, then give up.
+ip -br addr
+for attempt in $(seq 1 30); do
+    if ip -4 -o addr show dev cluster0 | grep -qF " @@NODE_IP@@/"; then
+        break
+    fi
+    if [ "${attempt}" = 10 ]; then
+        netplan apply
+    fi
+    sleep 2
+done
+ip -4 -o addr show dev cluster0 | grep -F " @@NODE_IP@@/"
 
 # Kernel prerequisites for kubelet and CNI.
 printf 'overlay\nbr_netfilter\n' >/etc/modules-load.d/k8s.conf
@@ -26,7 +39,7 @@ swapoff -a
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q containerd ca-certificates curl gpg conntrack
+apt-get install -y -q containerd ca-certificates curl gpg conntrack nftables
 
 # containerd with the systemd cgroup driver (the VM's init is systemd).
 mkdir -p /etc/containerd
@@ -50,17 +63,24 @@ systemctl enable kubelet
 
 case "${ROLE}" in
 control-plane)
+    # NokOS workers have only the cluster card: the control plane is their
+    # gateway to the internet (image pulls, time), through its NAT card,
+    # whatever that card is called.
+    nft -f - <<'NFT'
+table ip nok-gateway {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr @@SUBNET@@.0/24 oifname != "cluster0" ip daddr != { @@SUBNET@@.0/24, 10.244.0.0/16, 10.96.0.0/12 } masquerade
+    }
+}
+NFT
+
     kubeadm init --config /etc/nok-cluster/kubeadm.yaml
     install -d -o nok -g nok /home/nok/.kube
     install -o nok -g nok -m 0600 /etc/kubernetes/admin.conf /home/nok/.kube/config
 
-    # Cilium CLI, pinned by hash, then Cilium as the CNI (docs/plan.md §2: 1st-phase CNI).
-    curl -fsSL -o /tmp/cilium.tar.gz \
-        "https://github.com/cilium/cilium-cli/releases/download/@@CILIUM_CLI_VERSION@@/cilium-linux-amd64.tar.gz"
-    echo "@@CILIUM_CLI_SHA256@@  /tmp/cilium.tar.gz" | sha256sum -c -
-    tar -xzf /tmp/cilium.tar.gz -C /usr/local/bin cilium
-    KUBECONFIG=/etc/kubernetes/admin.conf cilium install \
-        --version "@@CILIUM_VERSION@@" --set ipam.mode=kubernetes
+    # flannel as the CNI (#94 decisions 4 and 6), from tests/cluster/flannel.yaml.
+    kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /etc/nok-cluster/flannel.yaml
     ;;
 worker)
     # The control plane may still be installing; retry for up to ~30 minutes.

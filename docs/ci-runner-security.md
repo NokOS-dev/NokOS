@@ -129,6 +129,19 @@ rootfs의 `/usr/bin/kubelet`은 `cargo xtask kubelet`이 러너(빌더 밖)에�
 | 노트북 | Linux x86_64가 아니면 실행을 거절함(x86_64 빌드는 서버에서만) |
 | 버전 바꾸기 | `kubelet.rs`의 버전·커밋과 해시 네 개(소스, Go, 공식 바이너리, 빌드 결과)를 PR로 바꿈. CRI proto도 같은 태그로(ADR-019) |
 
+### 4.4 시험 클러스터 (WBS 0.7, 3.10, #111)
+
+`cluster=true`일 때 `kernel` 작업 끝에서 Ubuntu 컨트롤 플레인과 NokOS 워커를 띄웁니다. 러너는 Ubuntu 클라우드 이미지만 받고, 나머지는 VM 안에서 받습니다.
+
+| 항목 | 내용 |
+|---|---|
+| 러너가 받는 것 | Ubuntu 클라우드 이미지 `cloud-images.ubuntu.com/resolute/20261108/`(sha256 고정, `$NOK_CACHE_DIR`에 캐시) |
+| 컨트롤 플레인 VM이 받는 것 | Ubuntu 패키지, `pkgs.k8s.io`의 kubeadm·kubelet·kubectl `1.37.4-1.1`(서명 키로 검증), 컨트롤 플레인·kube-proxy·CoreDNS 이미지(`registry.k8s.io`) |
+| NokOS 워커가 받는 것 | flannel(`ghcr.io/flannel-io/flannel:v0.28.11`, `flannel-cni-plugin:v1.10.0-flannel1`), kube-proxy, 시험 워크로드(agnhost) 이미지. 레지스트리 이름과 태그는 매니페스트 그대로. nokd가 받은 blob의 다이제스트를 검사 |
+| flannel 매니페스트 | 받지 않음. 릴리스 파일(sha256 `bc9e5462…8133`)을 `tests/cluster/flannel.yaml`로 저장소에 넣고 바꾼 곳을 머리에 적음 |
+| 네트워크 | NokOS 워커는 클러스터망(10.77.0.0/24)에만 있고, 컨트롤 플레인이 masquerade로 QEMU NAT에 넘겨 줌. VM은 HTTPS 말고 DNS(QEMU `10.0.2.3`)와 SNTP(UDP 123, 노드 기본값 `time.cloudflare.com`)도 씀. 들어오는 포트는 컨트롤 플레인 SSH·API 포워딩(`127.0.0.1`)뿐 |
+| 비밀값 | 부트스트랩 토큰과 클러스터 CA 키는 실행마다 새로 만들고 `target/cluster/`에만 둠. artifact에는 시리얼 콘솔만 올림(nokd는 토큰을 로그에 남기지 않음, ADR-021). 끝나면 `cluster down`이 지움 |
+
 ## 5. 나중에 검토할 것
 
 - **일회용(ephemeral) 러너**: `config.sh --ephemeral`로 작업 하나마다 러너를 새로 등록합니다. 작업 사이에 남는 상태를 없앨 수 있지만, 재등록 자동화(토큰 발급)가 필요합니다. 외부 기여자를 받기 시작하면 도입을 검토합니다.

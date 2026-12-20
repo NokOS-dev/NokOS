@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       cluster:
-        description: "Run the test cluster job (takes ~20 minutes)"
+        description: "Also run the test cluster with a NokOS worker after the boots (takes ~30 minutes)"
         type: boolean
         default: false
       fuzz_minutes:
@@ -83,12 +83,13 @@ jobs:
         run: bash -c "$RESTORE_OWNERSHIP"
 
   # Build and boot share one job: checkout in a later job would delete target/.
+  # The test cluster runs here too, on the disk image just built (WBS 3.10).
   kernel:
     name: kernel build and boot (WBS 1.1)
     needs: builder-image
     if: github.repository == 'NokOS-dev/NokOS'
     runs-on: [self-hosted, linux, x64, kvm]
-    timeout-minutes: 60
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.cluster) && 110 || 60 }}
     steps:
       - name: Restore workspace ownership (before checkout)
         run: bash -c "$RESTORE_OWNERSHIP"
@@ -129,6 +130,36 @@ jobs:
             target/image/x86_64/SHA256SUMS
             target/image/x86_64/rootfs.manifest
           if-no-files-found: ignore
+      # Test cluster (WBS 0.7, 3.10), manual only: an Ubuntu control plane
+      # (3 GB) and a NokOS worker (2 GB) booted from the disk image above.
+      - name: "Cluster: clean up leftovers from an interrupted run"
+        if: github.event_name == 'workflow_dispatch' && inputs.cluster
+        run: cargo xtask cluster down
+      - name: "Cluster: up (control plane 3 GB + NokOS worker 2 GB)"
+        if: github.event_name == 'workflow_dispatch' && inputs.cluster
+        timeout-minutes: 45
+        run: cargo xtask cluster up --workers 1 --worker-os nokos --timeout-min 40
+      - name: "Cluster: status"
+        if: github.event_name == 'workflow_dispatch' && inputs.cluster
+        run: cargo xtask cluster status
+      - name: "Cluster: smoke test"
+        if: github.event_name == 'workflow_dispatch' && inputs.cluster
+        timeout-minutes: 15
+        run: cargo xtask cluster smoke --timeout-min 10
+      - name: "Cluster: logs on failure"
+        if: failure() && github.event_name == 'workflow_dispatch' && inputs.cluster
+        run: cargo xtask cluster logs --lines 100
+      # Only the consoles: the state directory also holds the token and CA key.
+      - name: "Cluster: upload consoles"
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.cluster
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-consoles
+          path: target/cluster/*/console.log
+          if-no-files-found: ignore
+      - name: "Cluster: down"
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.cluster
+        run: cargo xtask cluster down
       - name: Restore workspace ownership
         if: always()
         run: bash -c "$RESTORE_OWNERSHIP"
@@ -145,40 +176,3 @@ jobs:
       # A dispatch from the CLI may hand the number over as text.
       minutes: ${{ fromJSON(inputs.fuzz_minutes) }}
       called: true
-
-  cluster:
-    name: test cluster (WBS 0.7)
-    # Manual only: it runs Ubuntu nodes and does not test NokOS until Phase 3.
-    needs: kernel
-    if: >-
-      github.repository == 'NokOS-dev/NokOS' &&
-      github.event_name == 'workflow_dispatch' && inputs.cluster
-    runs-on: [self-hosted, linux, x64, kvm]
-    timeout-minutes: 60
-    steps:
-      - name: Restore workspace ownership (before checkout)
-        run: bash -c "$RESTORE_OWNERSHIP"
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Toolchain
-        run: |
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          "$HOME/.cargo/bin/rustup" toolchain install
-      - name: Clean up leftovers from an interrupted run
-        run: cargo xtask cluster down
-      - name: Cluster up (control plane 3 GB + 1 worker 2 GB)
-        run: cargo xtask cluster up --workers 1 --timeout-min 40
-      - name: Status
-        run: cargo xtask cluster status
-      - name: Smoke test
-        run: cargo xtask cluster smoke
-      - name: Logs on failure
-        if: failure()
-        run: cargo xtask cluster logs --lines 100
-      - name: Cluster down
-        if: always()
-        run: cargo xtask cluster down
-      - name: Restore workspace ownership
-        if: always()
-        run: bash -c "$RESTORE_OWNERSHIP"

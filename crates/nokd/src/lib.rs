@@ -10,6 +10,7 @@ pub mod machine;
 pub mod machine_id;
 pub mod network;
 pub mod pki;
+pub mod pod_network;
 pub mod power;
 pub mod server;
 pub mod service;

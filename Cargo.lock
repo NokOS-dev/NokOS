@@ -1826,6 +1826,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "nok-config",
  "nok-cri",
  "nok-image",
  "nok-state",
