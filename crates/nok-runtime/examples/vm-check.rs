@@ -10,6 +10,8 @@
 //! It checks cgroup limits and statistics (WBS 2.9): an over-limit
 //! container is OOM-killed, a CPU quota throttles, a pids limit stops fork.
 //! And pod sandboxes (WBS 3.5): pinned namespaces, host name, sysctls, `lo`.
+//! And exec into a running container, with and without a tty, and a port in
+//! a sandbox's network (WBS 3.11).
 //!
 //! It also tests nok-init's vault (WBS 2.3): it puts a container's output pipe
 //! in the vault and kills itself; nok-init starts it again, and the second run
@@ -28,6 +30,10 @@ fn main() {
 #[cfg(target_os = "linux")]
 #[path = "vm-check/sandbox.rs"]
 mod sandbox;
+
+#[cfg(target_os = "linux")]
+#[path = "vm-check/exec.rs"]
+mod exec;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -171,6 +177,8 @@ mod linux {
                 super::sandbox::host_and_failure(helper()),
             )
             + report("sandbox join", sandbox_join(&runtime))
+            + report("exec", super::exec::exec(&runtime))
+            + report("sandbox connect", super::exec::connect())
     }
 
     /// A container joins a sandbox's network, IPC and UTS namespaces by path
@@ -231,7 +239,7 @@ mod linux {
     }
 
     /// This program as the helper, as in [`runtime`].
-    fn helper() -> Helper {
+    pub(crate) fn helper() -> Helper {
         Helper {
             program: std::env::current_exe().unwrap_or_else(|_| "/usr/bin/runtime-check".into()),
             args: vec!["runtime-init".to_owned()],
@@ -692,7 +700,7 @@ mod linux {
         fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())
     }
 
-    fn config(id: &str, mode: &str) -> Config {
+    pub(crate) fn config(id: &str, mode: &str) -> Config {
         Config {
             oci_version: OCI_VERSION.to_owned(),
             process: Process {
@@ -761,7 +769,7 @@ mod linux {
         Ok(())
     }
 
-    fn finish(runtime: &Runtime, container: Container) -> Result<(), String> {
+    pub(crate) fn finish(runtime: &Runtime, container: Container) -> Result<(), String> {
         let id = container.id().to_owned();
         runtime
             .delete(container)
@@ -977,6 +985,7 @@ mod linux {
                 println!("{}", describe());
                 0
             }
+            "exec-inspect" => super::exec::inspect(),
             "exit7" => 7,
             "echo" => {
                 let mut line = String::new();

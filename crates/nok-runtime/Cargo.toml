@@ -22,5 +22,9 @@ nix = { workspace = true, features = ["sched"] }
 rustix = { workspace = true, features = ["net", "pipe", "thread"] }
 seccompiler.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# vm-check (WBS 3.11): a pty for exec with a tty.
+rustix = { workspace = true, features = ["pty"] }
+
 [lints]
 workspace = true

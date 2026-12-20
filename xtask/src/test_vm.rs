@@ -412,6 +412,10 @@ const CASES: &[Case] = &[
             "runtime-check: sandbox host and failure ok",
             // A container in a sandbox's namespaces (WBS 3.8).
             "runtime-check: sandbox join ok",
+            // Exec into a running container, a port in a Pod's network
+            // (WBS 3.11).
+            "runtime-check: exec ok",
+            "runtime-check: sandbox connect ok",
             // The vault of nok-init (WBS 2.3): the checker kills itself and
             // gets the container's pipe and exit code back after the restart.
             "runtime-check: vault misuse ok",
