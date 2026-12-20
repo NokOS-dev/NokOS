@@ -297,6 +297,37 @@ fn cni_result() -> Vec<Vec<u8>> {
     .to_vec()
 }
 
+fn hex(s: &str) -> Vec<u8> {
+    (0..s.len())
+        .step_by(2)
+        .filter_map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// What spdystream sends: SYN_STREAMs whose header blocks Go compressed
+/// with the SPDY/3 dictionary, DATA with FIN, a PING and a GOAWAY.
+fn spdy_frame() -> Vec<Vec<u8>> {
+    // streamtype: error, then streamtype: stdout, one zlib stream.
+    let blocks = [
+        "78f9e3c6a7c202a62346703a2b294a4dcc851625aca9a08006000000ffff",
+        "c22a054ccc29f9a52500000000ffff",
+    ];
+    let mut connection = Vec::new();
+    for (id, block) in [1u32, 3].iter().zip(blocks) {
+        let block = hex(block);
+        connection.extend([0x80, 3, 0, 1, 0]);
+        connection.extend(&((10 + block.len()) as u32).to_be_bytes()[1..]);
+        connection.extend(id.to_be_bytes());
+        connection.extend([0; 6]);
+        connection.extend(block);
+    }
+    // DATA on stream 1 with FIN, PING 1, GOAWAY.
+    connection.extend([0, 0, 0, 1, 1, 0, 0, 2, b'h', b'i']);
+    connection.extend([0x80, 3, 0, 6, 0, 0, 0, 4, 0, 0, 0, 1]);
+    connection.extend([0x80, 3, 0, 7, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0, 0]);
+    vec![connection]
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -324,5 +355,6 @@ fn main() -> io::Result<()> {
     write(dir, "cri_log", cri_log())?;
     write(dir, "cni_config", cni_config())?;
     write(dir, "cni_result", cni_result())?;
+    write(dir, "spdy_frame", spdy_frame())?;
     Ok(())
 }
