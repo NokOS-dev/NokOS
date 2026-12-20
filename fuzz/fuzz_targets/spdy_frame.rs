@@ -13,7 +13,7 @@ fuzz_target!(|data: &[u8]| {
     let mut inflater = Inflater::new();
     let mut rest = data;
     while let Ok(Some((parsed, used))) = frame::parse(rest) {
-        assert!(used >= frame::HEADER_LEN && used <= frame::HEADER_LEN + MAX_PAYLOAD);
+        assert!((frame::HEADER_LEN..=frame::HEADER_LEN + MAX_PAYLOAD).contains(&used));
         rest = &rest[used..];
         let block = match parsed {
             Frame::SynStream { block, .. }
