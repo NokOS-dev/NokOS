@@ -22,7 +22,8 @@ use crate::v1::{
     RuntimeCondition, RuntimeConfigRequest, RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler,
     RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest, StartContainerResponse,
     StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
-    StopPodSandboxRequest, StopPodSandboxResponse, VersionRequest, VersionResponse,
+    StopPodSandboxRequest, StopPodSandboxResponse, UpdateRuntimeConfigRequest,
+    UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
 };
 
 /// Version of the kubelet runtime API that kubelet itself sends; every CRI
@@ -89,6 +90,19 @@ impl RuntimeService for Runtime {
         _request: Request<RuntimeConfigRequest>,
     ) -> Result<Response<RuntimeConfigResponse>, Status> {
         Ok(Response::new(runtime_config()))
+    }
+
+    /// kubelet sends the node's Pod CIDR once it has one. The CNI plugin
+    /// (flannel's host-local ranges) decides Pod addresses, so the CIDR is
+    /// only logged, as containerd does.
+    async fn update_runtime_config(
+        &self,
+        request: Request<UpdateRuntimeConfigRequest>,
+    ) -> Result<Response<UpdateRuntimeConfigResponse>, Status> {
+        if let Some(cidr) = pod_cidr(&request.into_inner()) {
+            tracing::info!(pod_cidr = cidr, "CRI: Pod CIDR from kubelet");
+        }
+        Ok(Response::new(UpdateRuntimeConfigResponse {}))
     }
 
     async fn run_pod_sandbox(
@@ -287,6 +301,17 @@ fn status(network_ready: bool) -> StatusResponse {
             mount_options: false,
         }),
     }
+}
+
+/// The Pod CIDR in an `UpdateRuntimeConfig` request, if it has one.
+fn pod_cidr(request: &UpdateRuntimeConfigRequest) -> Option<&str> {
+    let cidr = &request
+        .runtime_config
+        .as_ref()?
+        .network_config
+        .as_ref()?
+        .pod_cidr;
+    (!cidr.is_empty()).then_some(cidr.as_str())
 }
 
 /// cgroup v2 through cgroupfs, never systemd (ADR-003). `SYSTEMD` is the zero
