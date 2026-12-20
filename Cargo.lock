@@ -1836,6 +1836,7 @@ dependencies = [
  "nok-config",
  "nok-cri",
  "nok-image",
+ "nok-runtime",
  "nok-state",
  "tokio",
  "tonic-prost-build",

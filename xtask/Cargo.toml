@@ -15,6 +15,8 @@ clap.workspace = true
 nok-image.workspace = true
 # `cargo xtask test cri` serves the CRI socket in-process for crictl.
 nok-cri.workspace = true
+# `cargo xtask test cri` (WBS 3.11): host containers with CRI logs.
+nok-runtime.workspace = true
 nok-state.workspace = true
 tokio = { workspace = true, features = ["rt", "sync"] }
 tonic-prost-build.workspace = true

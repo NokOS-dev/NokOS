@@ -157,29 +157,47 @@ pub fn run() -> Result<()> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            // Without root no sandbox can be made; listing still works.
-            let pods = nok_cri::sandbox::Pods::open(
+            // Without root, sandboxes and containers are of the host
+            // (WBS 3.11): the streaming code runs on them unchanged.
+            let (sandboxes, backend) = backends(&work);
+            let pods = Arc::new(nok_cri::sandbox::Pods::open(
                 work.join("sandboxes"),
-                Arc::new(nok_cri::sandbox::NoSandboxes),
-            )?;
-            let pods = Arc::new(pods);
-            // Nor containers; listing them still works.
-            let containers = nok_cri::containers::Containers::open(
+                sandboxes,
+            )?);
+            let containers = Arc::new(nok_cri::containers::Containers::open(
                 work.join("containers-records"),
-                Arc::new(nok_cri::containers::NoContainers),
+                backend,
                 Arc::clone(&pods),
-            )?;
-            let runtime_service = nok_cri::Runtime::new(pods, Arc::new(containers));
+            )?);
             let images = images(&work, &registry)?;
-            runtime.block_on(nok_cri::serve(&socket, runtime_service, images, stopping))?;
+            runtime.block_on(async {
+                let (streaming, listener) =
+                    nok_cri::streaming::Streaming::bind(Arc::clone(&containers), Arc::clone(&pods))
+                        .await?;
+                tokio::spawn(nok_cri::streaming::serve(
+                    listener,
+                    Arc::clone(&streaming),
+                    stopping.clone(),
+                ));
+                let runtime_service =
+                    nok_cri::Runtime::new(pods, containers).with_streaming(streaming);
+                nok_cri::serve(&socket, runtime_service, images, stopping).await?;
+                anyhow::Ok(())
+            })?;
             Ok(())
         })
     };
-    let checked = wait_for(&socket).and_then(|()| {
-        CHECKS
-            .iter()
-            .try_for_each(|check| run_check(&crictl, &config, check, &image))
-    });
+    let mut count = CHECKS.len();
+    let checked = wait_for(&socket)
+        .and_then(|()| {
+            CHECKS
+                .iter()
+                .try_for_each(|check| run_check(&crictl, &config, check, &image))
+        })
+        .and_then(|()| {
+            count += streaming_checks(&crictl, &config, &work)?;
+            Ok(())
+        });
     let _ = stop.send(true);
     let served = server
         .join()
@@ -189,8 +207,49 @@ pub fn run() -> Result<()> {
     if socket.exists() {
         bail!("{} is left after the server stopped", socket.display());
     }
-    println!("CRI socket: {} crictl checks passed", CHECKS.len());
+    println!("CRI socket: {count} crictl checks passed");
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+type Backends = (
+    Arc<dyn nok_cri::sandbox::Backend>,
+    Arc<dyn nok_cri::containers::Backend>,
+);
+
+/// Host sandboxes and containers (WBS 3.11).
+#[cfg(target_os = "linux")]
+fn backends(work: &Path) -> Backends {
+    use crate::test_cri_fake::{HostContainers, HostSandboxes};
+    (
+        Arc::new(HostSandboxes {
+            root: work.join("sandbox-dirs"),
+        }),
+        Arc::new(HostContainers::new(&work.join("rootfs"))),
+    )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn backends(
+    _work: &Path,
+) -> (
+    Arc<dyn nok_cri::sandbox::Backend>,
+    Arc<dyn nok_cri::containers::Backend>,
+) {
+    (
+        Arc::new(nok_cri::sandbox::NoSandboxes),
+        Arc::new(nok_cri::containers::NoContainers),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn streaming_checks(crictl: &Path, config: &Path, work: &Path) -> Result<usize> {
+    crate::test_cri_streaming::run(crictl, config, work)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn streaming_checks(_crictl: &Path, _config: &Path, _work: &Path) -> Result<usize> {
+    bail!("the streaming checks run on Linux only")
 }
 
 /// The image service on a store under `work`, which may use `registry`

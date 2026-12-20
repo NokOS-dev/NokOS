@@ -17,6 +17,10 @@ mod proto;
 mod rootfs;
 mod test_apps;
 mod test_cri;
+#[cfg(target_os = "linux")]
+mod test_cri_fake;
+#[cfg(target_os = "linux")]
+mod test_cri_streaming;
 mod test_ctr;
 mod test_images;
 mod test_net;
