@@ -25,6 +25,8 @@ fn sandbox(network: Mode, pid: Mode) -> Record {
         runtime_handler: String::new(),
         labels: BTreeMap::new(),
         annotations: BTreeMap::new(),
+        port_mappings: Vec::new(),
+        ips: Vec::new(),
     }
 }
 

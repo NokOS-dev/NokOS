@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use nok_runtime::sandbox::{SandboxSpec, sysctl_path};
 
 use super::record::{Mode, Record, SandboxState};
+use crate::network::PortMapping;
 use crate::v1::{NamespaceMode, NamespaceOption, PodSandboxConfig};
 
 /// Longest `cgroup_parent` accepted.
@@ -89,6 +90,12 @@ pub fn convert(
         runtime_handler: runtime_handler.to_owned(),
         labels: config.labels.clone().into_iter().collect(),
         annotations: config.annotations.clone().into_iter().collect(),
+        // Host-network Pods use the host's ports directly.
+        port_mappings: match network {
+            Mode::Pod => PortMapping::from_cri(&config.port_mappings),
+            _ => Vec::new(),
+        },
+        ips: Vec::new(),
     };
     Ok((spec, record))
 }
