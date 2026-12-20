@@ -12,7 +12,15 @@ use tonic::{Request, Response, Status};
 
 use crate::containers::Containers;
 use crate::sandbox::Pods;
+use crate::streaming::tokens::{
+    AttachRequest as AttachStream, ExecRequest as ExecStream, Request as StreamRequest,
+};
+use crate::streaming::{Streaming, exec};
 use crate::v1::runtime_service_server::RuntimeService;
+use crate::v1::{
+    AttachRequest, AttachResponse, ExecRequest, ExecResponse, ExecSyncRequest, ExecSyncResponse,
+    PortForwardRequest, PortForwardResponse,
+};
 use crate::v1::{
     CgroupDriver, ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
     CreateContainerResponse, LinuxRuntimeConfiguration, ListContainersRequest,
@@ -45,6 +53,7 @@ const NETWORK_NOT_READY: &str = "NetworkPluginNotReady";
 pub struct Runtime {
     pods: Arc<Pods>,
     containers: Arc<Containers>,
+    streaming: Option<Arc<Streaming>>,
     /// Whether `Status` was asked for: kubelet does so every few seconds, and
     /// the first time is logged (WBS 3.9).
     status_asked: AtomicBool,
@@ -55,8 +64,22 @@ impl Runtime {
         Self {
             pods,
             containers,
+            streaming: None,
             status_asked: AtomicBool::new(false),
         }
+    }
+
+    /// Serves `Exec`, `Attach` and `PortForward` through `streaming`
+    /// (WBS 3.11); without it they answer `Unavailable`.
+    pub fn with_streaming(mut self, streaming: Arc<Streaming>) -> Self {
+        self.streaming = Some(streaming);
+        self
+    }
+
+    fn streaming(&self) -> Result<&Streaming, Status> {
+        self.streaming
+            .as_deref()
+            .ok_or_else(|| Status::unavailable("the streaming server is not running"))
     }
 
     /// The full ID of a sandbox; `None` if there is none.
@@ -244,6 +267,99 @@ impl RuntimeService for Runtime {
             info,
         }))
     }
+
+    async fn exec_sync(
+        &self,
+        request: Request<ExecSyncRequest>,
+    ) -> Result<Response<ExecSyncResponse>, Status> {
+        let request = request.into_inner();
+        let command = self
+            .containers
+            .exec_command(&request.container_id, &request.cmd, false)?;
+        // Seconds; zero or less is no limit.
+        let timeout = u64::try_from(request.timeout)
+            .ok()
+            .filter(|s| *s > 0)
+            .map(Duration::from_secs);
+        let output = exec::run_sync(command, timeout)
+            .await
+            .map_err(|e| match e {
+                exec::SyncError::Timeout(_) => Status::deadline_exceeded(e.to_string()),
+                exec::SyncError::Failed(_) => Status::internal(e.to_string()),
+            })?;
+        Ok(Response::new(ExecSyncResponse {
+            stdout: output.stdout,
+            stderr: output.stderr,
+            exit_code: output.code,
+        }))
+    }
+
+    async fn exec(&self, request: Request<ExecRequest>) -> Result<Response<ExecResponse>, Status> {
+        let request = request.into_inner();
+        let streaming = self.streaming()?;
+        if request.cmd.is_empty() {
+            return Err(Status::invalid_argument("no command"));
+        }
+        if !(request.stdin || request.stdout || request.stderr) {
+            return Err(Status::invalid_argument(
+                "one of stdin, stdout and stderr must be set",
+            ));
+        }
+        let record = self.containers.attach_target(&request.container_id)?;
+        let url = streaming.url(StreamRequest::Exec(ExecStream {
+            container_id: record.id,
+            cmd: request.cmd,
+            tty: request.tty,
+            stdin: request.stdin,
+            stdout: request.stdout,
+            // A tty carries both outputs.
+            stderr: request.stderr && !request.tty,
+        }))?;
+        Ok(Response::new(ExecResponse { url }))
+    }
+
+    async fn attach(
+        &self,
+        request: Request<AttachRequest>,
+    ) -> Result<Response<AttachResponse>, Status> {
+        let request = request.into_inner();
+        let streaming = self.streaming()?;
+        if !(request.stdin || request.stdout || request.stderr) {
+            return Err(Status::invalid_argument(
+                "one of stdin, stdout and stderr must be set",
+            ));
+        }
+        let record = self.containers.attach_target(&request.container_id)?;
+        let url = streaming.url(StreamRequest::Attach(AttachStream {
+            container_id: record.id,
+            tty: request.tty,
+            stdin: request.stdin,
+            stdout: request.stdout,
+            stderr: request.stderr && !request.tty,
+        }))?;
+        Ok(Response::new(AttachResponse { url }))
+    }
+
+    async fn port_forward(
+        &self,
+        request: Request<PortForwardRequest>,
+    ) -> Result<Response<PortForwardResponse>, Status> {
+        let request = request.into_inner();
+        let streaming = self.streaming()?;
+        let ports = request
+            .port
+            .iter()
+            .map(|p| {
+                u16::try_from(*p)
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| Status::invalid_argument(format!("invalid port {p}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (sandbox_id, _) = self.pods.connector(&request.pod_sandbox_id)?;
+        let url = streaming.url(StreamRequest::PortForward { sandbox_id, ports })?;
+        Ok(Response::new(PortForwardResponse { url }))
+    }
 }
 
 fn version() -> VersionResponse {
@@ -429,10 +545,67 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn other_rpcs_are_unimplemented() {
         let error = test_runtime()
-            .exec_sync(Request::new(Default::default()))
+            .container_stats(Request::new(Default::default()))
             .await
             .expect_err("not implemented yet");
         assert_eq!(error.code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn exec_sync_needs_a_running_container() {
+        let request = ExecSyncRequest {
+            container_id: "missing".to_owned(),
+            cmd: vec!["true".to_owned()],
+            timeout: 1,
+        };
+        let error = test_runtime()
+            .exec_sync(Request::new(request))
+            .await
+            .expect_err("no such container");
+        assert_eq!(error.code(), tonic::Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn streaming_rpcs_need_the_streaming_server() {
+        let request = ExecRequest {
+            container_id: "c".to_owned(),
+            cmd: vec!["sh".to_owned()],
+            stdout: true,
+            ..ExecRequest::default()
+        };
+        let error = test_runtime()
+            .exec(Request::new(request))
+            .await
+            .expect_err("no streaming server");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn port_forward_checks_ports_and_the_sandbox() {
+        let pods = Arc::clone(&test_runtime().pods);
+        let containers = Arc::clone(&test_runtime().containers);
+        let (streaming, _listener) = Streaming::bind(containers, Arc::clone(&pods))
+            .await
+            .expect("bind");
+        let runtime = test_runtime().with_streaming(streaming);
+        let bad_port = PortForwardRequest {
+            pod_sandbox_id: "pod".to_owned(),
+            port: vec![70000],
+        };
+        let error = runtime
+            .port_forward(Request::new(bad_port))
+            .await
+            .expect_err("bad port");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let no_sandbox = PortForwardRequest {
+            pod_sandbox_id: "pod".to_owned(),
+            port: vec![80],
+        };
+        let error = runtime
+            .port_forward(Request::new(no_sandbox))
+            .await
+            .expect_err("no sandbox");
+        assert_eq!(error.code(), tonic::Code::NotFound);
     }
 
     #[tokio::test]
