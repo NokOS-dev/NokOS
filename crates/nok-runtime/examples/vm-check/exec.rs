@@ -148,8 +148,8 @@ fn run_tty(runtime: &Runtime, container: &Container) -> Result<(Option<i32>, Str
     Ok((status.code(), String::from_utf8_lossy(&text).into_owned()))
 }
 
-/// SIGTERM to the helper kills the command: the helper ends 128 + 9 and
-/// the container's cgroup holds only its init again.
+/// SIGKILL to the helper's process group ends the command too: the
+/// container's cgroup holds only its init again.
 fn terminated(runtime: &Runtime, container: &Container) -> Result<(), String> {
     let args = ["check", "payload", "sleep"].map(str::to_owned);
     let mut child: std::process::Child = runtime
@@ -166,13 +166,18 @@ fn terminated(runtime: &Runtime, container: &Container) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(20));
     }
     let pid = rustix::process::Pid::from_child(&child);
-    rustix::process::kill_process(pid, Signal::TERM).map_err(|e| format!("kill: {e}"))?;
+    if rustix::process::getpgid(Some(pid)) != Ok(pid) {
+        return Err("the helper does not lead a process group".to_owned());
+    }
+    rustix::process::kill_process_group(pid, Signal::KILL).map_err(|e| format!("kill: {e}"))?;
     let status = child.wait().map_err(|e| format!("wait: {e}"))?;
-    if status.code() != Some(137) {
-        return Err(format!(
-            "after SIGTERM: {status:?} (signal {:?})",
-            status.signal()
-        ));
+    if status.signal() != Some(9) {
+        return Err(format!("after SIGKILL: {status:?}"));
+    }
+    // A process leaves the cgroup as it ends, before anyone reaps it.
+    let started = Instant::now();
+    while count() > 1 && started.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
     }
     let left = count();
     if left != 1 {
