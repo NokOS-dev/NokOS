@@ -89,3 +89,35 @@ impl PodNetwork for NoNetwork {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mapping(protocol: Protocol, container_port: i32, host_port: i32) -> v1::PortMapping {
+        v1::PortMapping {
+            protocol: protocol as i32,
+            container_port,
+            host_port,
+            host_ip: String::new(),
+        }
+    }
+
+    #[test]
+    fn only_host_ports_become_port_mappings() {
+        let mappings = PortMapping::from_cri(&[
+            mapping(Protocol::Tcp, 80, 8080),
+            mapping(Protocol::Udp, 53, 0),
+            mapping(Protocol::Sctp, 9, 70000),
+            mapping(Protocol::Udp, 5353, 5353),
+        ]);
+        assert_eq!(mappings.len(), 2);
+        assert_eq!(
+            serde_json::to_value(&mappings).expect("json"),
+            serde_json::json!([
+                {"hostPort": 8080, "containerPort": 80, "protocol": "tcp"},
+                {"hostPort": 5353, "containerPort": 5353, "protocol": "udp"},
+            ])
+        );
+    }
+}
