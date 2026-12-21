@@ -17,7 +17,7 @@ mod linux {
     use std::time::Duration;
 
     use nok_cri::v1::*;
-    use nok_runtime::cgroup::read_stats;
+    use nok_runtime::cgroup::{Stats, read_stats};
     use prost::Message;
     use tonic::client::Grpc;
     use tonic::codegen::http::uri::PathAndQuery;
@@ -26,6 +26,9 @@ mod linux {
     use tonic_prost::ProstCodec;
 
     const MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
+    // Allow small transient changes in memory charges and accounting between
+    // the two kernel samples, even when the sleeper is otherwise idle.
+    const MEMORY_TOLERANCE: u64 = 256 * 1024;
     const POLL: Duration = Duration::from_millis(100);
     type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -191,7 +194,7 @@ mod linux {
         .await?;
 
         // Wait for the process to be charged CPU and memory. Compare the
-        // cumulative CPU in each RPC to kernel samples bracketing the call.
+        // CPU and memory in each RPC to kernel samples bracketing the call.
         let cgroup = Path::new("/sys/fs/cgroup/nok").join(&id);
         let before = loop {
             let sample = read_stats(&cgroup)?;
@@ -199,7 +202,7 @@ mod linux {
                 return Err(format!("memory limit differs: {:?}", sample.memory.limit).into());
             }
             if sample.cpu.usage_usec > 0 && sample.memory.current > 0 {
-                break sample.cpu.usage_usec;
+                break sample;
             }
             tokio::time::sleep(POLL).await;
         };
@@ -232,7 +235,7 @@ mod linux {
             label_selector: [("test".into(), "cri-stats".into())].into(),
         };
         for filter in [None, Some(filter.clone())] {
-            let before = read_stats(&cgroup)?.cpu.usage_usec;
+            let before = read_stats(&cgroup)?;
             let response: ListContainerStatsResponse = rpc(
                 client,
                 "/runtime.v1.RuntimeService/ListContainerStats",
@@ -293,8 +296,21 @@ mod linux {
         Ok(())
     }
 
-    fn check_sample(stats: &ContainerStats, id: &str, cgroup: &Path, before: u64) -> Result<()> {
-        let after = read_stats(cgroup)?.cpu.usage_usec;
+    /// Memory can increase or decrease during the RPC, and the two reads
+    /// may miss short-lived changes. Compare against both samples with a
+    /// bounded allowance rather than requiring monotonically increasing usage.
+    fn memory_in_range(value: u64, before: u64, after: u64) -> bool {
+        let min = before.min(after).saturating_sub(MEMORY_TOLERANCE);
+        let max = before.max(after).saturating_add(MEMORY_TOLERANCE);
+        (min..=max).contains(&value)
+    }
+
+    fn check_sample(stats: &ContainerStats, id: &str, cgroup: &Path, before: Stats) -> Result<()> {
+        let after = read_stats(cgroup)?;
+        let cpu_before = before.cpu.usage_usec;
+        let cpu_after = after.cpu.usage_usec;
+        let working_before = before.memory.working_set();
+        let working_after = after.memory.working_set();
         let attributes = stats.attributes.as_ref().ok_or("no attributes")?;
         let cpu = stats.cpu.as_ref().ok_or("no CPU stats")?;
         let memory = stats.memory.as_ref().ok_or("no memory stats")?;
@@ -319,14 +335,22 @@ mod linux {
             || attributes.labels.get("test").map(String::as_str) != Some("cri-stats")
             || cpu.timestamp <= 0
             || memory.timestamp != cpu.timestamp
-            || !(before * 1_000..=after * 1_000).contains(&usage)
+            || !(cpu_before * 1_000..=cpu_after * 1_000).contains(&usage)
+            || before.memory.limit != Some(MEMORY_LIMIT)
+            || after.memory.limit != Some(MEMORY_LIMIT)
             || bytes == 0
+            || !memory_in_range(bytes, before.memory.current, after.memory.current)
             || working > bytes
+            || !memory_in_range(working, working_before, working_after)
             || available != MEMORY_LIMIT.saturating_sub(working)
         {
-            return Err(
-                format!("unexpected stats (kernel CPU {before}..={after} us): {stats:?}").into(),
-            );
+            return Err(format!(
+                "unexpected stats (kernel CPU {cpu_before}..={cpu_after} us, \
+                 memory usage {} -> {}, working set {working_before} -> {working_after} bytes, \
+                 tolerance {MEMORY_TOLERANCE} bytes): {stats:?}",
+                before.memory.current, after.memory.current,
+            )
+            .into());
         }
         Ok(())
     }
