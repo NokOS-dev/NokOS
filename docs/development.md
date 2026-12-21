@@ -470,7 +470,7 @@ nokd가 죽었다 다시 떠도 컨테이너의 출력 파이프와 종료 코�
 - **nokd (`nok_runtime::vault`):**
   - 시작하자마자 소켓을 가져가 CLOEXEC를 켜고, HELLO로 보관량을 로그에 남깁니다.
   - 이것으로 컨테이너를 되찾는 일은 아래 [컨테이너 감독](#컨테이너-감독-wbs-211)에서 합니다.
-- **unsafe (사람 리뷰어 1명 승인 + 다른 AI 리뷰 1회, CLAUDE.md):**
+- **unsafe (사람 리뷰어 1명 승인 + 다른 AI 리뷰 1회, AGENTS.md):**
   - `nok_runtime::vault::VaultClient::from_env`: 받은 번호를 `OwnedFd`로 바꿈. 그 전에 `/proc/self/fd`로 열린 소켓인지 확인하고, 한 번만 가져갑니다.
   - nok-runtime init의 `close_range`
 - **시험:**
