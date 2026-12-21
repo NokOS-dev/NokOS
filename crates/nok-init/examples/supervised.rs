@@ -40,6 +40,8 @@
 //!
 //! With `nok.test=ctr` it becomes the real nokd, which runs debug containers
 //! that the test asks for from outside (WBS 2.13).
+//! With `nok.test=cri-stats` it also starts a client of nokd's CRI socket
+//! to check container statistics (WBS 3.12).
 //!
 //! With `nok.test=apps` it becomes the real nokd, which runs public images
 //! (WBS 2.14). A helper kills that first nokd when the test outside runs a
@@ -111,6 +113,10 @@ fn main() {
             clock.show_jump();
             return;
         }
+        Some("cri-stats-check") => {
+            let error = Command::new("/usr/bin/cri-stats-check").exec();
+            panic!("cannot run cri-stats-check: {error}");
+        }
         Some("show-network-and-kill") => {
             let clock = Clock::now();
             show_network();
@@ -167,6 +173,8 @@ fn main() {
         become_nokd(Some("reboot-later"), &[]);
     } else if words.contains(&"nok.test=ctr") {
         become_nokd(None, &[]);
+    } else if words.contains(&"nok.test=cri-stats") {
+        become_nokd(Some("cri-stats-check"), &[]);
     }
     let run = fs::read_to_string(COUNTER)
         .ok()
