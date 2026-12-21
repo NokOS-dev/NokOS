@@ -2,23 +2,29 @@
 //! connecting to a port in a sandbox's network for port forwarding.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio as StdStdio;
 use std::time::{Duration, Instant};
 
 use nok_runtime::sandbox::{NsKind, SandboxSpec};
-use nok_runtime::{Container, Runtime, Sandboxes, Stdio};
-use rustix::process::Signal;
+use nok_runtime::{Container, Exit, Runtime, Sandboxes, Status, Stdio};
+use rustix::io::Errno;
+use rustix::process::{
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitIdStatus, getpgid, getpid, kill_process,
+    kill_process_group, pidfd_open, waitid,
+};
 use rustix::thread::LinkNameSpaceType;
 
 use crate::linux::{config, finish, helper};
 
 /// What the `exec-inspect` payload exits with.
 pub const INSPECT_EXIT: i32 = 5;
+const EXEC_WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(20);
 
 /// Inside the container: the PID namespace, user, directory, blocked
 /// signals and controlling terminal of an exec'd process.
@@ -57,10 +63,59 @@ pub fn exec(runtime: &Runtime) -> Result<(), String> {
         .start(&mut container)
         .map_err(|e| format!("start: {e}"))
         .and_then(|()| checks(runtime, &container));
-    let _ = runtime.kill(&container, Signal::KILL);
-    let _ = runtime.wait(&mut container);
-    let finished = finish(runtime, container);
-    checked.and(finished)
+    println!("runtime-check: exec stopping container init");
+    let finished = stop_container(runtime, container);
+    checked_and_cleaned(checked, finished)
+}
+
+fn checked_and_cleaned(
+    checked: Result<(), String>,
+    cleanup: Result<(), String>,
+) -> Result<(), String> {
+    match (checked, cleanup) {
+        (Err(check), Err(cleanup)) => Err(format!("{check}; cleanup: {cleanup}")),
+        (check, cleanup) => check.and(cleanup),
+    }
+}
+
+fn stop_container(runtime: &Runtime, mut container: Container) -> Result<(), String> {
+    if runtime.status(&container) != Status::Stopped {
+        runtime
+            .kill(&container, Signal::KILL)
+            .map_err(|e| format!("kill container init: {e}"))?;
+    }
+    wait_for("container init to exit", || {
+        Ok((runtime.status(&container) == Status::Stopped).then_some(()))
+    })
+    .map_err(|e| {
+        let pid = container.pid().as_raw_nonzero();
+        let wchan = fs::read_to_string(format!("/proc/{pid}/wchan"));
+        format!("{e}: init PID {pid}, wchan {wchan:?}")
+    })?;
+    let exit = runtime
+        .wait(&mut container)
+        .map_err(|e| format!("wait for container init: {e}"))?;
+    finish(runtime, container)?;
+    if exit != Exit::Signal(Signal::KILL.as_raw()) {
+        return Err(format!("container init exit: {exit:?}"));
+    }
+    Ok(())
+}
+
+fn wait_for<T>(
+    what: &str,
+    mut check: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    let started = Instant::now();
+    loop {
+        if let Some(value) = check()? {
+            return Ok(value);
+        }
+        if started.elapsed() >= EXEC_WAIT {
+            return Err(format!("timed out waiting for {what}"));
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 fn checks(runtime: &Runtime, container: &Container) -> Result<(), String> {
@@ -82,17 +137,34 @@ fn checks(runtime: &Runtime, container: &Container) -> Result<(), String> {
         ));
     }
 
+    println!("runtime-check: exec pipes checked");
     let out = run(runtime, container, &["/bin/missing"])?;
     if out.status.code() != Some(127) || !out.stderr.contains("executable not found") {
         return Err(format!("missing: {:?} {:?}", out.status, out.stderr));
     }
 
+    println!("runtime-check: exec missing command checked");
     let (code, text) = run_tty(runtime, container)?;
     if code != Some(INSPECT_EXIT) || !text.contains(&want) || !text.contains("ctty=1") {
         return Err(format!("tty: {code:?} {text:?}"));
     }
 
-    terminated(runtime, container)
+    println!("runtime-check: exec tty checked");
+    terminated(runtime, container, None)?;
+    for failure in [PrepareFailure::StopHelper, PrepareFailure::OpenPidfd] {
+        let result = terminated(runtime, container, Some(failure));
+        if result != Err(failure.message().to_owned()) {
+            return Err(format!(
+                "expected {} with successful cleanup, got {result:?}",
+                failure.message()
+            ));
+        }
+        println!(
+            "runtime-check: exec verified cleanup after {}",
+            failure.message()
+        );
+    }
+    Ok(())
 }
 
 struct Output {
@@ -148,42 +220,285 @@ fn run_tty(runtime: &Runtime, container: &Container) -> Result<(Option<i32>, Str
     Ok((status.code(), String::from_utf8_lossy(&text).into_owned()))
 }
 
-/// SIGKILL to the helper's process group ends the command too: the
-/// container's cgroup holds only its init again.
-fn terminated(runtime: &Runtime, container: &Container) -> Result<(), String> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrepareFailure {
+    StopHelper,
+    OpenPidfd,
+}
+
+impl PrepareFailure {
+    fn message(self) -> &'static str {
+        match self {
+            Self::StopHelper => "injected stop_helper failure",
+            Self::OpenPidfd => "injected pidfd_open failure",
+        }
+    }
+}
+
+/// SIGKILL to the helper's process group ends the command too. Stop the
+/// helper first so it cannot reap its command before dying: the subreaper
+/// must adopt and reap the command before the container's PID namespace exits.
+/// Inject preparation failures too, so cleanup is checked by the VM itself.
+fn terminated(
+    runtime: &Runtime,
+    container: &Container,
+    failure: Option<PrepareFailure>,
+) -> Result<(), String> {
     let args = ["check", "payload", "sleep"].map(str::to_owned);
-    let mut child: std::process::Child = runtime
+    let mut child = runtime
         .exec_command(container, &args, false)
         .map_err(|e| format!("exec_command: {e}"))?
         .stdin(StdStdio::null())
         .spawn()
         .map_err(|e| format!("spawn: {e}"))?;
-    let procs = container.cgroup().join("cgroup.procs");
-    let count = || fs::read_to_string(&procs).map_or(0, |t| t.lines().count());
-    let started = Instant::now();
-    // The init, the helper and the command.
-    while count() < 3 && started.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let pid = rustix::process::Pid::from_child(&child);
-    if rustix::process::getpgid(Some(pid)) != Ok(pid) {
+    let pid = Pid::from_child(&child);
+    if getpgid(Some(pid)) != Ok(pid) {
+        let _ = child.kill();
+        wait_for("ungrouped exec helper to exit", || {
+            child.try_wait().map_err(|e| format!("wait: {e}"))
+        })?;
         return Err("the helper does not lead a process group".to_owned());
     }
-    rustix::process::kill_process_group(pid, Signal::KILL).map_err(|e| format!("kill: {e}"))?;
-    let status = child.wait().map_err(|e| format!("wait: {e}"))?;
-    if status.signal() != Some(9) {
-        return Err(format!("after SIGKILL: {status:?}"));
+    let procs = container.cgroup().join("cgroup.procs");
+    let members = || {
+        let text = fs::read_to_string(&procs).map_err(|e| format!("{}: {e}", procs.display()))?;
+        text.lines()
+            .map(|line| {
+                line.parse::<i32>()
+                    .ok()
+                    .and_then(Pid::from_raw)
+                    .ok_or_else(|| format!("invalid cgroup PID: {line:?}"))
+            })
+            .collect::<Result<Vec<_>, String>>()
+    };
+    let init = container.pid();
+    // Identify the command while the original helper still owns it. Once
+    // stopped, the helper cannot reap the command or replace its PID while
+    // we open the pidfd. Keep this descriptor through the helper's death.
+    let command = wait_for("exec command to join the cgroup", || {
+        let pids = members()?;
+        if pids.len() == 3 && pids.contains(&init) && pids.contains(&pid) {
+            Ok(pids
+                .into_iter()
+                .find(|&member| member != init && member != pid))
+        } else {
+            Ok(None)
+        }
+    });
+    let prepared = command.as_ref().map_err(Clone::clone).and_then(|&command| {
+        if failure == Some(PrepareFailure::StopHelper) {
+            return Err(PrepareFailure::StopHelper.message().to_owned());
+        }
+        stop_helper(pid)?;
+        if failure == Some(PrepareFailure::OpenPidfd) {
+            return Err(PrepareFailure::OpenPidfd.message().to_owned());
+        }
+        let command_pidfd = pidfd_open(command, PidfdFlags::empty())
+            .map_err(|e| format!("open exec command pidfd: {e}"))?;
+        let parent = parent_pid(command).map_err(|e| format!("read exec command status: {e}"))?;
+        if parent != Some(pid) || getpgid(Some(command)) != Ok(pid) {
+            return Err(format!(
+                "exec command {command} is no longer a child in group {pid}"
+            ));
+        }
+        Ok((command, command_pidfd))
+    });
+    // Keep the helper waitable until all adopted commands are reaped. Its
+    // unreaped PID reserves the process group ID throughout failure cleanup.
+    println!("runtime-check: exec killing group {}", pid.as_raw_nonzero());
+    let killed = kill_process_group(pid, Signal::KILL).map_err(|e| format!("kill: {e}"));
+    if killed.is_err() {
+        let _ = child.kill();
     }
-    // A process leaves the cgroup as it ends, before anyone reaps it.
-    let started = Instant::now();
-    while count() > 1 && started.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let left = count();
-    if left != 1 {
-        return Err(format!("{left} processes left in the cgroup"));
+    let exited = wait_for("exec helper to exit without reaping", || {
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        ) {
+            Ok(status) => Ok(status),
+            Err(Errno::INTR) => Ok(None),
+            Err(e) => Err(format!("observe exec helper exit: {e}")),
+        }
+    });
+    let helper_status = match exited {
+        Ok(status) => status,
+        Err(e) => {
+            // The helper may still own the command. Do not release its PID
+            // or try to reap an unidentified child in this state.
+            return checked_and_cleaned(
+                checked_and_cleaned(prepared.map(|_| ()), killed),
+                Err(format!("exec helper cleanup incomplete: {e}")),
+            );
+        }
+    };
+    println!("runtime-check: exec helper exited: {helper_status:?}");
+    let checked = checked_and_cleaned(
+        prepared.and_then(|(command, command_pidfd)| {
+            check_adopted_command(command, command_pidfd.as_fd())
+        }),
+        killed,
+    )
+    .and_then(|()| {
+        if helper_status.terminating_signal() == Some(Signal::KILL.as_raw()) {
+            Ok(())
+        } else {
+            Err(format!("after SIGKILL: helper {helper_status:?}"))
+        }
+    });
+    // Even if stopping the helper or opening the command pidfd failed, the
+    // group may contain an adopted zombie. Reap it before reaping the helper.
+    let cleaned = if checked.is_err() {
+        reap_failed_exec(pid, command.ok())
+    } else {
+        Ok(())
+    };
+    let helper_reaped = wait_for("exec helper to be reaped", || {
+        child
+            .try_wait()
+            .map_err(|e| format!("reap exec helper: {e}"))
+    })
+    .map(|_| ());
+    let checked = checked_and_cleaned(checked_and_cleaned(checked, cleaned), helper_reaped);
+    let remaining = members().and_then(|left| {
+        if left == [init] {
+            Ok(())
+        } else {
+            Err(format!("unexpected processes left in the cgroup: {left:?}"))
+        }
+    });
+    checked_and_cleaned(checked, remaining)
+}
+
+fn parent_pid(pid: Pid) -> io::Result<Option<Pid>> {
+    let status = fs::read_to_string(format!("/proc/{}/status", pid.as_raw_nonzero()))?;
+    Ok(status.lines().find_map(|line| {
+        line.strip_prefix("PPid:")
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .and_then(Pid::from_raw)
+    }))
+}
+
+fn check_adopted_command(command: Pid, pidfd: BorrowedFd<'_>) -> Result<(), String> {
+    // Observe the zombie without consuming its exit, then reap that exact
+    // process using the pidfd captured before group termination.
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG;
+    let observe = |options| -> Result<Option<WaitIdStatus>, String> {
+        match waitid(WaitId::PidFd(pidfd), options) {
+            Ok(status) => Ok(status),
+            Err(Errno::INTR) => Ok(None),
+            Err(e) => Err(format!("wait for adopted exec command {command}: {e}")),
+        }
+    };
+    let adopted = wait_for("adopted exec command to exit", || {
+        observe(options | WaitIdOptions::NOWAIT)
+    })?;
+    println!("runtime-check: exec adopted command {command}: {adopted:?}");
+    let reaped = wait_for("adopted exec command to be reaped", || observe(options))?;
+    wait_for(
+        "reaped exec command to be no longer waitable",
+        || match waitid(WaitId::PidFd(pidfd), options | WaitIdOptions::NOWAIT) {
+            Err(Errno::CHILD) => Ok(Some(())),
+            Err(Errno::INTR) => Ok(None),
+            result => Err(format!(
+                "exec command {command} is still waitable: {result:?}"
+            )),
+        },
+    )?;
+    println!("runtime-check: exec adopted command {command} reaped");
+    if adopted.terminating_signal() != Some(Signal::KILL.as_raw())
+        || reaped.terminating_signal() != Some(Signal::KILL.as_raw())
+    {
+        return Err(format!(
+            "after SIGKILL: command {adopted:?}, reaped {reaped:?}"
+        ));
     }
     Ok(())
+}
+
+/// Failure-only cleanup in this single scenario. The group leader has exited
+/// but has not been reaped, so its group ID cannot be reused. Find adopted
+/// members even if preparation failed to identify or open a pidfd for them.
+fn reap_failed_exec(group: Pid, command: Option<Pid>) -> Result<(), String> {
+    // The fixture spawns exactly one command. If its PID is known and is
+    // still in the reserved group, cleanup needs no additional pidfd or
+    // procfs descriptor, even when pidfd_open failed with EMFILE.
+    if let Some(pid) = command
+        && getpgid(Some(pid)) == Ok(group)
+    {
+        return wait_for("known adopted exec command to be reaped", || {
+            reap_failed_child(pid)
+        });
+    }
+    wait_for("failed exec group to be cleaned up", || {
+        let mut found = false;
+        let processes = fs::read_dir("/proc").map_err(|e| format!("read /proc: {e}"))?;
+        for entry in processes {
+            let entry = entry.map_err(|e| format!("read /proc entry: {e}"))?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse::<i32>().ok())
+                .and_then(Pid::from_raw)
+            else {
+                continue;
+            };
+            if pid == group || getpgid(Some(pid)) != Ok(group) {
+                continue;
+            }
+            found = true;
+            match parent_pid(pid) {
+                Ok(Some(parent)) if parent == getpid() => {}
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("read parent of exec process {pid}: {e}")),
+            }
+            if getpgid(Some(pid)) == Ok(group) {
+                let _ = reap_failed_child(pid)?;
+            }
+        }
+        // Rescan after reaping, in case a member was newly reparented.
+        Ok((!found).then_some(()))
+    })
+}
+
+// No other thread waits for this test's command. The caller has verified its
+// still-reserved group, and an adopted child cannot lose its PID before reap.
+fn reap_failed_child(pid: Pid) -> Result<Option<()>, String> {
+    match waitid(
+        WaitId::Pid(pid),
+        WaitIdOptions::EXITED | WaitIdOptions::NOHANG,
+    ) {
+        Ok(Some(status)) => {
+            println!("runtime-check: exec failure cleanup reaped {pid}: {status:?}");
+            Ok(Some(()))
+        }
+        Ok(None) => {
+            // waitid confirmed this is still our child. If the group signal
+            // did not end it, kill it individually before the next poll.
+            match kill_process(pid, Signal::KILL) {
+                Ok(()) | Err(Errno::SRCH) => Ok(None),
+                Err(e) => Err(format!("kill adopted exec process {pid}: {e}")),
+            }
+        }
+        Err(Errno::INTR) => Ok(None),
+        Err(e) => Err(format!("reap adopted exec process {pid}: {e}")),
+    }
+}
+
+fn stop_helper(pid: Pid) -> Result<(), String> {
+    kill_process(pid, Signal::STOP).map_err(|e| format!("stop helper: {e}"))?;
+    let options = WaitIdOptions::STOPPED
+        | WaitIdOptions::EXITED
+        | WaitIdOptions::NOHANG
+        | WaitIdOptions::NOWAIT;
+    wait_for("exec helper to stop", || {
+        match waitid(WaitId::Pid(pid), options) {
+            Ok(Some(status)) if status.stopped() => Ok(Some(())),
+            Ok(Some(status)) => Err(format!("helper ended before SIGSTOP: {status:?}")),
+            Ok(None) | Err(Errno::INTR) => Ok(None),
+            Err(e) => Err(format!("wait for stopped helper: {e}")),
+        }
+    })
 }
 
 /// A listener in a sandbox's network namespace is reached through
