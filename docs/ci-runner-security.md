@@ -17,7 +17,7 @@
 | PR 트리거 없음 | `.github/workflows/kvm.yml` | `workflow_dispatch`(수동)와 `main` 푸시만. PR 코드는 머지되기 전까지 러너에서 돌지 않음 |
 | 수동 실행만 | `.github/workflows/boot-loop.yml` | `workflow_dispatch`만. 부팅 반복 시험(WBS 1.13)을 필요할 때만 돌림. `kvm.yml`과 같은 `concurrency` 그룹(`kvm-host`)이라 동시에 돌지 않음 |
 | 수동 실행과 호출만 | `.github/workflows/fuzz.yml` | `workflow_dispatch`와 `kvm.yml`의 `workflow_call`만(퍼징, WBS 2.7). 직접 실행하면 `kvm-host` 그룹. `kvm.yml`에서 부르면 부른 쪽이 이미 그 그룹을 잡고 있으므로 실행별 그룹을 씀(같은 그룹을 다시 잡으면 교착) |
-| `pull_request_target` 금지 | `CLAUDE.md` 규칙 | PR 코드를 base 저장소 권한으로 실행하는 트리거라 특히 위험 |
+| `pull_request_target` 금지 | `AGENTS.md` 규칙 | PR 코드를 base 저장소 권한으로 실행하는 트리거라 특히 위험 |
 | 저장소 확인 | 각 job의 `if: github.repository == 'NokOS-dev/NokOS'` | 포크에 복사된 워크플로가 실행되지 않음 |
 | 최소 권한 토큰 | `permissions: contents: read` | 작업 중 GITHUB_TOKEN으로 저장소를 바꿀 수 없음. |
 | 자격 증명 미보관 | `actions/checkout`의 `persist-credentials: false` | 토큰이 작업 디렉터리의 `.git/config`에 남지 않음 |
@@ -83,7 +83,7 @@ PR 검사(`ci.yml`)는 계속 GitHub 기본 러너(`ubuntu-24.04`)에서 돕니�
 | 정리 | 워크플로가 끝날 때 `cluster down`, `docker image prune` 실행. 디스크는 주기적으로 `docker system df`로 확인 |
 | 업데이트 | Ubuntu 보안 업데이트(unattended-upgrades) 유지. 러너 프로그램은 자동 업데이트 허용 |
 
-에이전트(Claude 등)는 이 서버에 SSH로 접속하지 않습니다. 서버 변경은 `scripts/`의 스크립트로 만들고 사람이 실행합니다(`CLAUDE.md`).
+에이전트는 이 서버에 SSH로 접속하지 않습니다. 서버 변경은 `scripts/`의 스크립트로 만들고 사람이 실행합니다(`AGENTS.md`).
 
 ### 4.1 시험 이미지 (WBS 2.14, #87)
 
