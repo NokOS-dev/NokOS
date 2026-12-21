@@ -362,14 +362,15 @@ impl Node {
     }
 }
 
-/// Called by the watch thread when the process of `id` ended.
-fn ended(runtime: &Runtime, table: &Table, id: &str) {
-    let mut table = lock(table);
-    let Some(entry) = table.get_mut(id) else {
+/// Called with the table locked, by the watcher or the debug list fallback.
+fn collect_exit(runtime: &Runtime, id: &str, container: &mut Container) {
+    // A late watcher notification may be for a container already collected
+    // or removed and recreated. Never wait for a process that still runs.
+    if container.exit().is_some() || runtime.status(container) != Status::Stopped {
         return;
-    };
-    match runtime.wait(&mut entry.container) {
-        Ok(exit) if entry.container.oom_killed() => {
+    }
+    match runtime.wait(container) {
+        Ok(exit) if container.oom_killed() => {
             tracing::info!("container {id}: ended, {exit} (out of memory)");
         }
         Ok(exit) => tracing::info!("container {id}: ended, {exit}"),
@@ -377,9 +378,18 @@ fn ended(runtime: &Runtime, table: &Table, id: &str) {
     }
 }
 
-fn info(runtime: &Runtime, id: &str, entry: &Entry) -> Info {
-    let c = &entry.container;
-    let state = c.state();
+/// Called by the watch thread when the process of `id` ended.
+fn ended(runtime: &Runtime, table: &Table, id: &str) {
+    let mut table = lock(table);
+    if let Some(entry) = table.get_mut(id) {
+        collect_exit(runtime, id, &mut entry.container);
+    }
+}
+
+fn info(id: &str, entry: &Entry) -> Info {
+    // Publish the status and exit from one recorded snapshot. The watcher
+    // may not yet have collected an exit even if the pidfd is readable.
+    let state = entry.container.state();
     let (image, command, network) = match &entry.record {
         Some(r) => (r.image.clone(), r.command.clone(), r.network),
         None => Default::default(),
@@ -387,13 +397,13 @@ fn info(runtime: &Runtime, id: &str, entry: &Entry) -> Info {
     Info {
         id: id.to_owned(),
         image,
-        status: runtime.status(c),
+        status: state.status,
         pid: state.pid,
         created: state.created,
         started: state.started,
         finished: state.finished,
-        exit: c.exit(),
-        oom_killed: c.oom_killed(),
+        exit: state.exit,
+        oom_killed: state.oom_killed,
         command,
         network,
     }
@@ -451,12 +461,32 @@ impl Containers for Shared {
 
     async fn list(&self) -> Vec<Info> {
         let node = &self.0;
-        let table = lock(&node.table);
-        table
-            .iter()
-            .filter(|(_, entry)| !entry.cri)
-            .map(|(id, entry)| info(&node.runtime, id, entry))
-            .collect()
+        // Collect pending exits if the watcher is delayed or could not
+        // register a pidfd. Adopted containers may have to ask the vault.
+        match blocking(node, |node| {
+            let mut table = lock(&node.table);
+            Ok(table
+                .iter_mut()
+                .filter(|(_, entry)| !entry.cri)
+                .map(|(id, entry)| {
+                    collect_exit(&node.runtime, id, &mut entry.container);
+                    info(id, entry)
+                })
+                .collect())
+        })
+        .await
+        {
+            Ok(containers) => containers,
+            Err(e) => {
+                tracing::error!("container list: {e}");
+                let table = lock(&node.table);
+                table
+                    .iter()
+                    .filter(|(_, entry)| !entry.cri)
+                    .map(|(id, entry)| info(id, entry))
+                    .collect()
+            }
+        }
     }
 
     async fn stop(&self, id: &str, timeout: Duration) -> Result<(), ContainerError> {
