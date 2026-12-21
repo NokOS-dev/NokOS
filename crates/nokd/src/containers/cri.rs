@@ -244,6 +244,18 @@ impl Backend for Cri {
         })
     }
 
+    fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError> {
+        let node = &self.0;
+        let table = lock(&node.table);
+        let entry = table
+            .get(id)
+            .filter(|e| e.cri)
+            .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
+        node.runtime
+            .stats(&entry.container)
+            .map_err(|e| run_error(id, e))
+    }
+
     fn exec(&self, id: &str, cmd: &[String], tty: bool) -> Result<Command, BackendError> {
         let node = &self.0;
         let table = lock(&node.table);

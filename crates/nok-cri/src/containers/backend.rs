@@ -54,6 +54,8 @@ pub trait Backend: Send + Sync + 'static {
     fn signal(&self, id: &str, signal: i32) -> Result<(), BackendError>;
     /// `None` when the runtime does not know `id`.
     fn state(&self, id: &str) -> Option<State>;
+    /// Reads the container cgroup statistics.
+    fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError>;
     /// Kills and deletes the container and its root filesystem. A missing
     /// one is fine.
     fn remove(&self, id: &str) -> Result<(), BackendError>;
@@ -114,6 +116,10 @@ impl Backend for NoContainers {
 
     fn state(&self, _id: &str) -> Option<State> {
         None
+    }
+
+    fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError> {
+        Err(BackendError::NotFound(id.to_owned()))
     }
 
     fn remove(&self, _id: &str) -> Result<(), BackendError> {

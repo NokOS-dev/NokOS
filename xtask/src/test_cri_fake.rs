@@ -194,6 +194,14 @@ impl Backend for HostContainers {
         self.all().get(id).map(|f| f.state)
     }
 
+    fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError> {
+        if !self.all().contains_key(id) {
+            return Err(not_found(id));
+        }
+        // Host processes have no dedicated cgroup; return synthetic stats for CRI tests.
+        Ok(nok_runtime::cgroup::Stats::default())
+    }
+
     fn remove(&self, id: &str) -> Result<(), BackendError> {
         let _ = self.signal(id, 9);
         self.all().remove(id);
