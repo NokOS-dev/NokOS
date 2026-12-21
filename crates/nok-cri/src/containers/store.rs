@@ -18,7 +18,9 @@ use super::record::{self, MountRecord, Record};
 use crate::sandbox::Pods;
 use crate::sandbox::record::SandboxState;
 use crate::v1::{
-    Container, ContainerConfig, ContainerFilter, ContainerState, ContainerStatus, PodSandboxConfig,
+    Container, ContainerAttributes, ContainerConfig, ContainerFilter, ContainerState,
+    ContainerStats, ContainerStatus, CpuUsage, MemoryUsage, PodSandboxConfig, PsiData, PsiStats,
+    UInt64Value,
 };
 
 /// How often a stopping container is looked at.
@@ -74,6 +76,59 @@ fn nanos(seconds: Option<u64>) -> i64 {
             .unwrap_or(i64::MAX)
             .saturating_mul(1_000_000_000)
     })
+}
+
+fn pressure(value: nok_runtime::cgroup::Pressure) -> PsiStats {
+    fn line(value: nok_runtime::cgroup::PressureLine) -> PsiData {
+        PsiData {
+            total: value.total_usec.saturating_mul(1_000),
+            avg10: f64::from(value.avg10) / 100.0,
+            avg60: f64::from(value.avg60) / 100.0,
+            avg300: f64::from(value.avg300) / 100.0,
+        }
+    }
+    PsiStats {
+        some: Some(line(value.some)),
+        full: value.full.map(line),
+    }
+}
+
+fn container_stats(
+    record: Record,
+    stats: nok_runtime::cgroup::Stats,
+    timestamp: i64,
+) -> ContainerStats {
+    let value = |value| Some(UInt64Value { value });
+    let working_set = stats.memory.working_set();
+    ContainerStats {
+        attributes: Some(ContainerAttributes {
+            id: record.id.clone(),
+            metadata: Some(record.metadata()),
+            labels: record.labels.into_iter().collect(),
+            annotations: record.annotations.into_iter().collect(),
+        }),
+        cpu: Some(CpuUsage {
+            timestamp,
+            usage_core_nano_seconds: value(stats.cpu.usage_usec.saturating_mul(1_000)),
+            usage_nano_cores: None,
+            psi: stats.cpu_pressure.map(pressure),
+        }),
+        memory: Some(MemoryUsage {
+            timestamp,
+            working_set_bytes: value(working_set),
+            available_bytes: stats.memory.limit.map(|limit| UInt64Value {
+                value: limit.saturating_sub(working_set),
+            }),
+            usage_bytes: value(stats.memory.current),
+            rss_bytes: None,
+            page_faults: None,
+            major_page_faults: None,
+            psi: stats.memory_pressure.map(pressure),
+        }),
+        writable_layer: None,
+        swap: None,
+        io: None,
+    }
 }
 
 /// The CRI state of what the runtime says.
@@ -451,6 +506,22 @@ impl Containers {
                 })
             })
             .collect()
+    }
+
+    /// Reads one container's cgroup without blocking the async executor.
+    pub async fn stats(&self, id: &str) -> Result<ContainerStats, Status> {
+        let id = self.resolve(id)?;
+        let record = self.record(&id)?;
+        let backend = self.backend.clone();
+        blocking(move || {
+            let stats = backend.stats(&id).map_err(backend_status)?;
+            let timestamp = crate::sandbox::now();
+            if timestamp <= 0 {
+                return Err(Status::internal("system clock is before the Unix epoch"));
+            }
+            Ok(container_stats(record, stats, timestamp))
+        })
+        .await
     }
 
     /// The status of a container, and its record for the verbose answer.

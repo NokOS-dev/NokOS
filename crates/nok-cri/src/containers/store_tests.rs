@@ -33,6 +33,7 @@ struct Fake {
     configs: Mutex<HashMap<String, Config>>,
     signals: Mutex<Vec<(String, i32)>>,
     ignore_term: bool,
+    fail_stats: bool,
 }
 
 impl Fake {
@@ -111,6 +112,28 @@ impl Backend for Fake {
         self.states.lock().unwrap().get(id).copied()
     }
 
+    fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError> {
+        if self.state(id).is_none() {
+            return Err(BackendError::NotFound(id.to_owned()));
+        }
+        if self.fail_stats {
+            return Err(BackendError::Failed("cgroup read failed".into()));
+        }
+        Ok(nok_runtime::cgroup::Stats {
+            cpu: nok_runtime::cgroup::CpuStats {
+                usage_usec: 123,
+                ..Default::default()
+            },
+            memory: nok_runtime::cgroup::MemoryStats {
+                current: 1000,
+                inactive_file: 200,
+                limit: Some(2000),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
     fn remove(&self, id: &str) -> Result<(), BackendError> {
         self.states.lock().unwrap().remove(id);
         Ok(())
@@ -121,7 +144,7 @@ struct Setup {
     dir: PathBuf,
     fake: Arc<Fake>,
     pods: Arc<Pods>,
-    containers: Containers,
+    containers: Arc<Containers>,
     sandbox: String,
 }
 
@@ -150,7 +173,8 @@ async fn setup(name: &str, fake: Fake) -> Setup {
     };
     let sandbox = pods.run(&sandbox_config, "").await.unwrap();
     let fake = Arc::new(fake);
-    let containers = Containers::open(dir.join("containers"), fake.clone(), pods.clone()).unwrap();
+    let containers =
+        Arc::new(Containers::open(dir.join("containers"), fake.clone(), pods.clone()).unwrap());
     Setup {
         dir,
         fake,
@@ -362,4 +386,129 @@ async fn a_restart_keeps_known_containers_only() {
     assert_eq!(ids, [id]);
     assert!(!s.dir.join("containers").join(&gone).exists());
     assert!(!s.dir.join("containers/orphan").exists());
+}
+
+#[tokio::test]
+async fn container_stats_rpc_reads_the_backend_and_reports_errors() {
+    use crate::v1::ContainerStatsRequest;
+    use crate::v1::runtime_service_server::RuntimeService;
+    let s = setup("stats", Fake::default()).await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let request = |id: &str| {
+        tonic::Request::new(ContainerStatsRequest {
+            container_id: id.into(),
+        })
+    };
+    let response = runtime
+        .container_stats(request(&id[..8]))
+        .await
+        .unwrap()
+        .into_inner()
+        .stats
+        .unwrap();
+    let attributes = response.attributes.unwrap();
+    assert_eq!(attributes.id, id);
+    assert_eq!(attributes.metadata.unwrap().name, "app");
+    assert_eq!(attributes.labels["app"], "web");
+    let cpu = response.cpu.unwrap();
+    let memory = response.memory.unwrap();
+    assert!(cpu.timestamp > 0);
+    assert_eq!(memory.timestamp, cpu.timestamp);
+    assert_eq!(cpu.usage_core_nano_seconds.unwrap().value, 123_000);
+    assert_eq!(memory.usage_bytes.unwrap().value, 1000);
+    assert_eq!(memory.working_set_bytes.unwrap().value, 800);
+    assert_eq!(memory.available_bytes.unwrap().value, 1200);
+    assert!(cpu.usage_nano_cores.is_none() && memory.rss_bytes.is_none());
+    assert!(response.io.is_none() && response.writable_layer.is_none() && response.swap.is_none());
+    assert_eq!(
+        runtime
+            .container_stats(request("missing"))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+    assert_eq!(
+        runtime
+            .container_stats(request(""))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::InvalidArgument
+    );
+    s.fake.states.lock().unwrap().remove(&id);
+    assert_eq!(
+        runtime
+            .container_stats(request(&id))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+}
+
+#[tokio::test]
+async fn container_stats_propagates_read_failures() {
+    let s = setup(
+        "stats-error",
+        Fake {
+            fail_stats: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    let error = s.containers.stats(&id).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+}
+
+#[test]
+fn stats_conversion_preserves_pressure_and_handles_limits() {
+    use nok_runtime::cgroup::{Pressure, PressureLine, Stats};
+    let stats = Stats {
+        memory: nok_runtime::cgroup::MemoryStats {
+            current: 10,
+            inactive_file: 20,
+            limit: Some(0),
+            ..Default::default()
+        },
+        cpu_pressure: Some(Pressure {
+            some: PressureLine {
+                avg10: 1234,
+                avg60: 50,
+                avg300: 1,
+                total_usec: 15,
+            },
+            full: None,
+        }),
+        ..Default::default()
+    };
+    let result = container_stats(record::tests::record("id", "pod", "name"), stats, 42);
+    let cpu = result.cpu.unwrap();
+    let psi = cpu.psi.unwrap();
+    let some = psi.some.unwrap();
+    assert_eq!(
+        (some.avg10, some.avg60, some.avg300, some.total),
+        (12.34, 0.5, 0.01, 15000)
+    );
+    assert!(psi.full.is_none());
+    let memory = result.memory.unwrap();
+    assert_eq!(memory.working_set_bytes.unwrap().value, 0);
+    assert_eq!(memory.available_bytes.unwrap().value, 0);
+    assert!(memory.psi.is_none());
+    let unlimited = container_stats(
+        record::tests::record("id", "pod", "name"),
+        Stats::default(),
+        42,
+    );
+    assert!(unlimited.memory.unwrap().available_bytes.is_none());
 }

@@ -22,9 +22,10 @@ use crate::v1::{
     PortForwardRequest, PortForwardResponse,
 };
 use crate::v1::{
-    CgroupDriver, ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
-    CreateContainerResponse, LinuxRuntimeConfiguration, ListContainersRequest,
-    ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse, PodSandboxStatusRequest,
+    CgroupDriver, ContainerStatsRequest, ContainerStatsResponse, ContainerStatusRequest,
+    ContainerStatusResponse, CreateContainerRequest, CreateContainerResponse,
+    LinuxRuntimeConfiguration, ListContainersRequest, ListContainersResponse,
+    ListPodSandboxRequest, ListPodSandboxResponse, PodSandboxStatusRequest,
     PodSandboxStatusResponse, RemoveContainerRequest, RemoveContainerResponse,
     RemovePodSandboxRequest, RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse,
     RuntimeCondition, RuntimeConfigRequest, RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler,
@@ -240,6 +241,17 @@ impl RuntimeService for Runtime {
             .remove(&request.into_inner().container_id)
             .await?;
         Ok(Response::new(RemoveContainerResponse {}))
+    }
+
+    async fn container_stats(
+        &self,
+        request: Request<ContainerStatsRequest>,
+    ) -> Result<Response<ContainerStatsResponse>, Status> {
+        let stats = self
+            .containers
+            .stats(&request.into_inner().container_id)
+            .await?;
+        Ok(Response::new(ContainerStatsResponse { stats: Some(stats) }))
     }
 
     async fn list_containers(
@@ -545,7 +557,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn other_rpcs_are_unimplemented() {
         let error = test_runtime()
-            .container_stats(Request::new(Default::default()))
+            .list_container_stats(Request::new(Default::default()))
             .await
             .expect_err("not implemented yet");
         assert_eq!(error.code(), tonic::Code::Unimplemented);
