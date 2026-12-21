@@ -24,15 +24,15 @@ use crate::v1::{
 use crate::v1::{
     CgroupDriver, ContainerStatsRequest, ContainerStatsResponse, ContainerStatusRequest,
     ContainerStatusResponse, CreateContainerRequest, CreateContainerResponse,
-    LinuxRuntimeConfiguration, ListContainersRequest, ListContainersResponse,
-    ListPodSandboxRequest, ListPodSandboxResponse, PodSandboxStatusRequest,
-    PodSandboxStatusResponse, RemoveContainerRequest, RemoveContainerResponse,
-    RemovePodSandboxRequest, RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse,
-    RuntimeCondition, RuntimeConfigRequest, RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler,
-    RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest, StartContainerResponse,
-    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
-    StopPodSandboxRequest, StopPodSandboxResponse, UpdateRuntimeConfigRequest,
-    UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
+    LinuxRuntimeConfiguration, ListContainerStatsRequest, ListContainerStatsResponse,
+    ListContainersRequest, ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse,
+    PodSandboxStatusRequest, PodSandboxStatusResponse, RemoveContainerRequest,
+    RemoveContainerResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
+    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition, RuntimeConfigRequest,
+    RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler, RuntimeHandlerFeatures, RuntimeStatus,
+    StartContainerRequest, StartContainerResponse, StatusRequest, StatusResponse,
+    StopContainerRequest, StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse,
+    UpdateRuntimeConfigRequest, UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
 };
 
 /// Version of the kubelet runtime API that kubelet itself sends; every CRI
@@ -252,6 +252,17 @@ impl RuntimeService for Runtime {
             .stats(&request.into_inner().container_id)
             .await?;
         Ok(Response::new(ContainerStatsResponse { stats: Some(stats) }))
+    }
+
+    async fn list_container_stats(
+        &self,
+        request: Request<ListContainerStatsRequest>,
+    ) -> Result<Response<ListContainerStatsResponse>, Status> {
+        let stats = self
+            .containers
+            .list_stats(request.into_inner().filter)
+            .await?;
+        Ok(Response::new(ListContainerStatsResponse { stats }))
     }
 
     async fn list_containers(
@@ -557,10 +568,20 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn other_rpcs_are_unimplemented() {
         let error = test_runtime()
-            .list_container_stats(Request::new(Default::default()))
+            .pod_sandbox_stats(Request::new(Default::default()))
             .await
             .expect_err("not implemented yet");
         assert_eq!(error.code(), tonic::Code::Unimplemented);
+    }
+
+    #[tokio::test]
+    async fn list_container_stats_starts_empty() {
+        let list = test_runtime()
+            .list_container_stats(Request::new(ListContainerStatsRequest::default()))
+            .await
+            .expect("list")
+            .into_inner();
+        assert!(list.stats.is_empty());
     }
 
     #[tokio::test]
