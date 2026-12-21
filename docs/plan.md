@@ -372,7 +372,7 @@ nokos/
 
 ### 코드 규칙
 
-- unsafe 블록에는 SAFETY 주석을 필수로 답니다. unsafe가 들어간 PR은 머지 전에 사람 리뷰어 1명(저장소 관리자)의 승인과, 코드를 쓴 에이전트와 다른 AI의 리뷰 1회를 받습니다. AI 리뷰는 unsafe 위치마다 판단을 PR 댓글로 남깁니다. 함께할 사람 리뷰어가 생기면 사람 2명 승인으로 되돌립니다(CLAUDE.md).
+- unsafe 블록에는 SAFETY 주석을 필수로 답니다. unsafe가 들어간 PR은 머지 전에 사람 리뷰어 1명(저장소 관리자)의 승인과, 코드를 쓴 에이전트와 다른 AI의 리뷰 1회를 받습니다. AI 리뷰는 unsafe 위치마다 판단을 PR 댓글로 남깁니다. 함께할 사람 리뷰어가 생기면 사람 2명 승인으로 되돌립니다(AGENTS.md).
 - 라이브러리 크레이트는 thiserror로 오류 타입을 정의하고, anyhow는 바이너리 경계에서만 씁니다.
 - clippy 경고를 CI에서 오류로 처리하고, nok-init는 unwrap·expect·panic 계열 린트를 금지합니다.
 - 커밋 메시지는 Conventional Commits를 따르고, 변경 이력은 이것으로 자동 생성합니다.
