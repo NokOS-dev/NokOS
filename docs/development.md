@@ -392,7 +392,7 @@ nok-image(2.4~2.6)의 저장소 위에서 답합니다(#105).
 - **알려진 한계:** `tty: true` 컨테이너 자체에 pty가 없음(입력은 파이프).
 - **로컬에서 crictl 시험:** `cargo xtask builder run cargo xtask test cri`(Mac의 arm64 빌더에서도 돔, VM 불필요). kvm.yml을 돌리기 전에 먼저 확인합니다.
 - **퍼징:** `spdy_frame`(아래 퍼징 표).
-- **시험:** 단위 시험(프레임·zlib·세션·토큰·Status·resize·exec·attach·portforward·HTTP), VM `runtime` 사례 `exec`·`sandbox connect`(같은 pid namespace, 막힌 신호 없음, tty, 그룹 SIGKILL, Pod 네트워크 안 연결), `cargo xtask test cri`의 crictl `exec`·`exec -i`·`exec -it`(창 크기)·`exec --sync`(시간 제한)·`attach -i`·`port-forward`(호스트 프로세스로 흉내 낸 컨테이너, root 불필요), 클러스터 smoke의 `kubectl exec`·`kubectl port-forward`.
+- **시험:** 단위 시험(프레임·zlib·세션·토큰·Status·resize·exec·attach·portforward·HTTP), VM `runtime` 사례 `exec`·`sandbox connect`(같은 pid namespace, tty, SIGTERM, Pod 네트워크 안 연결), `cargo xtask test cri`의 crictl `exec`·`exec -i`·`exec -it`(창 크기)·`exec --sync`(시간 제한)·`attach -i`·`port-forward`(호스트 프로세스로 흉내 낸 컨테이너, root 불필요), 클러스터 smoke의 `kubectl exec`·`kubectl port-forward`.
 
 ### 보안 기본값 (WBS 2.10)
 
