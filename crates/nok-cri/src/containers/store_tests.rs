@@ -34,6 +34,7 @@ struct Fake {
     signals: Mutex<Vec<(String, i32)>>,
     ignore_term: bool,
     fail_stats: bool,
+    vanish_on_stats: Mutex<Option<String>>,
 }
 
 impl Fake {
@@ -113,6 +114,9 @@ impl Backend for Fake {
     }
 
     fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError> {
+        if self.vanish_on_stats.lock().unwrap().as_deref() == Some(id) {
+            self.states.lock().unwrap().remove(id);
+        }
         if self.state(id).is_none() {
             return Err(BackendError::NotFound(id.to_owned()));
         }
@@ -469,6 +473,185 @@ async fn container_stats_propagates_read_failures() {
         .unwrap();
     let error = s.containers.stats(&id).await.unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
+}
+
+#[tokio::test]
+async fn list_container_stats_filters_running_containers() {
+    use crate::v1::ListContainerStatsRequest;
+    use crate::v1::runtime_service_server::RuntimeService;
+
+    let s = setup("list-stats", Fake::default()).await;
+    let other_sandbox = s
+        .pods
+        .run(
+            &PodSandboxConfig {
+                metadata: Some(PodSandboxMetadata {
+                    name: "other".into(),
+                    uid: "u2".into(),
+                    namespace: "default".into(),
+                    attempt: 0,
+                }),
+                hostname: "other".into(),
+                log_directory: "/var/log/pods/default_other_u2".into(),
+                ..PodSandboxConfig::default()
+            },
+            "",
+        )
+        .await
+        .unwrap();
+    let mut app_config = config("app", "nginx");
+    app_config.labels.insert("tier".into(), "frontend".into());
+    app_config.annotations.insert("note".into(), "test".into());
+    let app = s
+        .containers
+        .create(&s.sandbox, &app_config, None)
+        .await
+        .unwrap();
+    let sidecar = s
+        .containers
+        .create(&s.sandbox, &config("sidecar", "nginx"), None)
+        .await
+        .unwrap();
+    let other = s
+        .containers
+        .create(&other_sandbox, &app_config, None)
+        .await
+        .unwrap();
+    let exited = s
+        .containers
+        .create(&s.sandbox, &config("exited", "nginx"), None)
+        .await
+        .unwrap();
+    let created = s
+        .containers
+        .create(&s.sandbox, &config("created", "nginx"), None)
+        .await
+        .unwrap();
+    for id in [&app, &sidecar, &other, &exited] {
+        s.containers.start(id).await.unwrap();
+    }
+    s.containers.stop(&exited, Duration::ZERO).await.unwrap();
+
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let filter = |id: &str, sandbox: &str, labels: &[(&str, &str)]| {
+        Some(ContainerStatsFilter {
+            id: id.into(),
+            pod_sandbox_id: sandbox.into(),
+            label_selector: labels
+                .iter()
+                .map(|&(key, value)| (key.into(), value.into()))
+                .collect(),
+        })
+    };
+    let labels = [("app", "web"), ("tier", "frontend")];
+    let cases = [
+        (None, vec![&app, &sidecar, &other]),
+        (filter("", "", &[]), vec![&app, &sidecar, &other]),
+        (filter(&app, "", &[]), vec![&app]),
+        (filter(&app[..16], "", &[]), vec![&app]),
+        (filter("", &s.sandbox, &[]), vec![&app, &sidecar]),
+        (filter("", &s.sandbox[..16], &[]), vec![&app, &sidecar]),
+        (filter("", "", &labels), vec![&app, &other]),
+        (filter(&app, &s.sandbox, &labels), vec![&app]),
+        (filter(&app, &other_sandbox, &labels), vec![]),
+        (filter(&app, &s.sandbox, &[("app", "wrong")]), vec![]),
+        (filter("missing", "", &[]), vec![]),
+        (filter("", "missing", &[]), vec![]),
+        (filter(&created, "", &[]), vec![]),
+        (filter(&exited, "", &[]), vec![]),
+    ];
+    for (filter, mut expected) in cases {
+        let response = runtime
+            .list_container_stats(tonic::Request::new(ListContainerStatsRequest {
+                filter: filter.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let ids: Vec<_> = response
+            .stats
+            .iter()
+            .map(|stats| &stats.attributes.as_ref().unwrap().id)
+            .collect();
+        expected.sort();
+        assert_eq!(ids, expected, "filter: {filter:?}");
+        for stats in response.stats {
+            let cpu = stats.cpu.unwrap();
+            let memory = stats.memory.unwrap();
+            assert!(cpu.timestamp > 0);
+            assert_eq!(memory.timestamp, cpu.timestamp);
+            assert_eq!(cpu.usage_core_nano_seconds.unwrap().value, 123_000);
+            assert_eq!(memory.working_set_bytes.unwrap().value, 800);
+            assert_eq!(memory.available_bytes.unwrap().value, 1200);
+            let attributes = stats.attributes.unwrap();
+            if attributes.id == app {
+                assert_eq!(attributes.metadata.unwrap().name, "app");
+                assert_eq!(attributes.labels["tier"], "frontend");
+                assert_eq!(attributes.annotations["note"], "test");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_container_stats_skips_containers_removed_during_collection() {
+    let s = setup("list-stats-removed", Fake::default()).await;
+    let gone = s
+        .containers
+        .create(&s.sandbox, &config("gone", "nginx"), None)
+        .await
+        .unwrap();
+    let kept = s
+        .containers
+        .create(&s.sandbox, &config("kept", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&gone).await.unwrap();
+    s.containers.start(&kept).await.unwrap();
+    *s.fake.vanish_on_stats.lock().unwrap() = Some(gone);
+
+    let stats = s.containers.list_stats(None).await.unwrap();
+    assert_eq!(stats.len(), 1);
+    assert_eq!(stats[0].attributes.as_ref().unwrap().id, kept);
+}
+
+#[tokio::test]
+async fn list_container_stats_propagates_read_failures_only_for_matches() {
+    use crate::v1::ListContainerStatsRequest;
+    use crate::v1::runtime_service_server::RuntimeService;
+
+    let s = setup(
+        "list-stats-error",
+        Fake {
+            fail_stats: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let response = runtime
+        .list_container_stats(tonic::Request::new(ListContainerStatsRequest {
+            filter: Some(ContainerStatsFilter {
+                id: "missing".into(),
+                ..Default::default()
+            }),
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(response.stats.is_empty());
+    let error = runtime
+        .list_container_stats(tonic::Request::new(ListContainerStatsRequest::default()))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(error.message(), "cgroup read failed");
 }
 
 #[test]
