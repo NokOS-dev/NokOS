@@ -378,6 +378,17 @@ nok-image(2.4~2.6)의 저장소 위에서 답합니다(#105).
 - **알려진 한계:** `oom_score_adj`(3.12), Pod 안 `/dev/shm` 공유 없음, 장치 cgroup 제한 없음.
 - **시험:** 단위 시험(변환, 가짜 백엔드로 만들기~삭제·재시작), VM `runtime` 사례 `sandbox join`, crictl `ps -a`.
 
+### CRI 컨테이너 자원 변경 (WBS 3.12)
+
+`UpdateContainerResources`(#126)는 ADR-003의 cgroup v2 파일을 통해 생성 또는 실행 중인 컨테이너를 갱신합니다.
+
+- 생성과 같은 CRI→OCI 변환을 사용합니다. 0과 빈 문자열은 미지정이고, CPU quota와 메모리 제한의 -1은 `max`입니다. quota나 period 하나만 주면 현재 `cpu.max`의 나머지 값을 유지합니다. swap은 OCI와 같은 메모리+swap 합계이며 합계에서 메모리 제한을 뺍니다. NokOS 커널에 swap이 없으므로 swap 0에 해당하는 요청만 수용합니다.
+- `unified`는 지정한 파일의 값을 우선합니다. 갱신에서는 이전 값을 다시 쓸 수 있는 제한 파일만 받습니다(`cpu.max`, `cpu.weight`, `cpu.max.burst`, `cpuset.cpus/mems`, `memory.max/low/high/min/swap.max/oom.group`, `pids.max`). 명령·통계 파일, Windows 자원, 갱신용 annotations, 0이 아닌 hugepage 및 `oom_score_adj`는 거부합니다.
+- ID 해석은 다른 CRI 컨테이너 RPC와 같습니다. 종료됐거나 이미 삭제된 컨테이너는 갱신할 수 없습니다. nokd의 컨테이너 테이블 잠금 아래 상태 확인과 파일 갱신을 수행합니다.
+- 모든 대상 파일을 읽고 이전 값을 준비한 뒤 쓰며, 실패하면 앞선 변경을 역순 복구합니다. 메모리 상한은 마지막에 씁니다. cgroupfs는 여러 파일의 원자적 변경을 제공하지 않으므로 순간적인 중간 상태, 메모리 회수·OOM, nokd 강제 종료 또는 복구 실패까지 되돌리는 것은 보장하지 못합니다. 복구 실패도 RPC 오류에 포함합니다.
+- 현재 제한의 원천은 살아 있는 컨테이너 cgroup입니다. 초기 OCI `config.json`은 시작·exec 설정이고 CRI 기록에는 자원 값이 없습니다. 기존 형식을 유지하며 재시작 때 원래 제한을 재적용하지 않습니다. `ContainerStatus.resources` 보고와 process-level OOM 점수 수정은 별도 작업이 필요합니다.
+- 시험은 단위 시험과 VM `cri-stats`에서 실제 CRI 소켓을 사용합니다. CPU·메모리·cpuset 변경 전후 값, 부분 갱신, 제한 해제, 미지원 요청 및 커널 쓰기 실패 시 복구를 확인합니다.
+
 ### CRI 스트리밍 (WBS 3.11)
 
 `ExecSync`·`Exec`·`Attach`·`PortForward`(#113, ADR-018).
