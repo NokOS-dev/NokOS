@@ -129,3 +129,23 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "cri_container"
+path = "fuzz_targets/cri_container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cri_sandbox"
+path = "fuzz_targets/cri_sandbox.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cri_resources"
+path = "fuzz_targets/cri_resources.rs"
+test = false
+doc = false
+bench = false
