@@ -283,6 +283,7 @@ fn cni_config() -> Vec<Vec<u8>> {
         r#"{"name":"cbr0","cniVersion":"0.3.1","plugins":[{"type":"flannel","delegate":{"hairpinMode":true,"isDefaultGateway":true}},{"type":"portmap","capabilities":{"portMappings":true}}]}"#,
         r#"{"name":"nok","cniVersion":"1.0.0","cniVersions":["1.0.0","1.1.0"],"disableCheck":"true","plugins":[{"type":"bridge","bridge":"cni0","ipam":{"type":"host-local","ranges":[[{"subnet":"10.88.0.0/16"}]]}}]}"#,
         r#"{"name":"single","cniVersion":"0.4.0","type":"bridge","bridge":"cni0"}"#,
+        r#"{"name":"n","cniVersions":["0.4.0","1.1.0","9.0.0"],"plugins":[{"type":"portmap","capabilities":{"portMappings":true,"bandwidth":false}}]}"#,
     ]
     .map(|s| s.as_bytes().to_vec())
     .to_vec()
@@ -293,6 +294,7 @@ fn cni_result() -> Vec<Vec<u8>> {
     [
         r#"{"cniVersion":"1.0.0","interfaces":[{"name":"cni0","mac":"aa:bb:cc:00:00:01"},{"name":"eth0","sandbox":"/run/netns/p"}],"ips":[{"address":"10.88.0.5/16","gateway":"10.88.0.1","interface":1}],"routes":[{"dst":"0.0.0.0/0","gw":"10.88.0.1"}],"dns":{"nameservers":["10.96.0.10"]}}"#,
         r#"{"cniVersion":"0.3.1","ips":[{"version":"6","address":"fd00::5/64"}]}"#,
+        r#"{"cniVersion":"1.1.0","interfaces":[{"name":"eth0","sandbox":"/p"}],"ips":[{"address":"fd00::1/128","interface":0},{"address":"10.0.0.1/32","interface":0},{"address":"fd00::2/128","interface":0},{"address":"fd00::1/128","interface":0}],"routes":[{"dst":"::/0"},{"dst":"10.0.0.1/32"}]}"#,
         r#"{"cniVersion":"1.0.0","code":7,"msg":"invalid config","details":"x"}"#,
     ]
     .map(|s| s.as_bytes().to_vec())
