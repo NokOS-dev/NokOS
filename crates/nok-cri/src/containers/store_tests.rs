@@ -19,6 +19,41 @@ impl crate::sandbox::Backend for Sandboxes {
         fs::create_dir_all(self.0.join(id)).map_err(|e| e.to_string())
     }
 
+    fn stats(&self, parent: &str) -> Result<nok_runtime::cgroup::Stats, String> {
+        use nok_runtime::cgroup::{
+            CpuStats, MemoryStats, PidsStats, Pressure, PressureLine, Stats,
+        };
+        if parent != "/kubepods/test" {
+            return Err("Pod cgroup read failed".into());
+        }
+        Ok(Stats {
+            cpu: CpuStats {
+                usage_usec: 500,
+                ..Default::default()
+            },
+            memory: MemoryStats {
+                current: 3000,
+                inactive_file: 400,
+                limit: Some(6000),
+                ..Default::default()
+            },
+            pids: PidsStats {
+                current: 7,
+                limit: None,
+            },
+            cpu_pressure: Some(Pressure {
+                some: PressureLine {
+                    total_usec: 20,
+                    avg10: 123,
+                    avg60: 0,
+                    avg300: 0,
+                },
+                full: None,
+            }),
+            memory_pressure: None,
+        })
+    }
+
     fn remove(&self, id: &str) -> Result<(), String> {
         let _ = fs::remove_dir_all(self.0.join(id));
         Ok(())
@@ -159,6 +194,10 @@ impl Drop for Setup {
 }
 
 async fn setup(name: &str, fake: Fake) -> Setup {
+    setup_with_parent(name, fake, "").await
+}
+
+async fn setup_with_parent(name: &str, fake: Fake, parent: &str) -> Setup {
     let dir = std::env::temp_dir().join(format!("nok-cri-ctr-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let sandboxes = dir.join("sandboxes");
@@ -173,6 +212,12 @@ async fn setup(name: &str, fake: Fake) -> Setup {
         }),
         hostname: "web".into(),
         log_directory: "/var/log/pods/default_web_u1".into(),
+        labels: [("app".into(), "web".into())].into(),
+        annotations: [("note".into(), "original".into())].into(),
+        linux: Some(crate::v1::LinuxPodSandboxConfig {
+            cgroup_parent: parent.into(),
+            ..Default::default()
+        }),
         ..PodSandboxConfig::default()
     };
     let sandbox = pods.run(&sandbox_config, "").await.unwrap();
@@ -694,4 +739,176 @@ fn stats_conversion_preserves_pressure_and_handles_limits() {
         42,
     );
     assert!(unlimited.memory.unwrap().available_bytes.is_none());
+}
+
+#[tokio::test]
+async fn pod_stats_reads_parent_and_only_running_sandbox_containers() {
+    use crate::v1::{PodSandboxStatsRequest, runtime_service_server::RuntimeService};
+    let s = setup_with_parent("pod-stats", Fake::default(), "/kubepods/test").await;
+    let other = s
+        .pods
+        .run(
+            &PodSandboxConfig {
+                metadata: Some(PodSandboxMetadata {
+                    name: "other".into(),
+                    uid: "u2".into(),
+                    namespace: "default".into(),
+                    attempt: 0,
+                }),
+                ..Default::default()
+            },
+            "",
+        )
+        .await
+        .unwrap();
+    let mut running = Vec::new();
+    for (pod, name, start) in [
+        (&s.sandbox, "app", true),
+        (&s.sandbox, "sidecar", true),
+        (&s.sandbox, "created", false),
+        (&s.sandbox, "exited", true),
+        (&other, "foreign", true),
+    ] {
+        let id = s
+            .containers
+            .create(pod, &config(name, "nginx"), None)
+            .await
+            .unwrap();
+        if start {
+            s.containers.start(&id).await.unwrap();
+        }
+        if name == "exited" {
+            s.containers.stop(&id, Duration::ZERO).await.unwrap();
+        }
+        if pod == &s.sandbox && matches!(name, "app" | "sidecar") {
+            running.push(id);
+        }
+    }
+    running.sort();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let response = runtime
+        .pod_sandbox_stats(tonic::Request::new(PodSandboxStatsRequest {
+            pod_sandbox_id: s.sandbox[..8].into(),
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+        .stats
+        .unwrap();
+    let attributes = response.attributes.unwrap();
+    assert_eq!(attributes.id, s.sandbox);
+    assert_eq!(
+        attributes.metadata.unwrap(),
+        s.pods.status(&s.sandbox).unwrap().metadata()
+    );
+    assert_eq!(attributes.labels["app"], "web");
+    assert_eq!(attributes.annotations["note"], "original");
+    assert!(response.windows.is_none());
+    let linux = response.linux.unwrap();
+    let cpu = linux.cpu.unwrap();
+    let memory = linux.memory.unwrap();
+    let process = linux.process.unwrap();
+    assert!(cpu.timestamp > 0);
+    assert_eq!(cpu.timestamp, memory.timestamp);
+    assert_eq!(cpu.timestamp, process.timestamp);
+    assert_eq!(cpu.usage_core_nano_seconds.unwrap().value, 500_000);
+    assert_eq!(cpu.psi.unwrap().some.unwrap().total, 20_000);
+    assert!(cpu.usage_nano_cores.is_none());
+    assert_eq!(memory.usage_bytes.unwrap().value, 3000);
+    assert_eq!(memory.working_set_bytes.unwrap().value, 2600);
+    assert_eq!(memory.available_bytes.unwrap().value, 3400);
+    assert!(
+        memory.psi.is_none()
+            && memory.rss_bytes.is_none()
+            && memory.page_faults.is_none()
+            && memory.major_page_faults.is_none()
+    );
+    assert_eq!(process.process_count.unwrap().value, 7);
+    assert!(linux.network.is_none() && linux.io.is_none());
+    assert_eq!(
+        linux
+            .containers
+            .iter()
+            .map(|c| c.attributes.as_ref().unwrap().id.clone())
+            .collect::<Vec<_>>(),
+        running
+    );
+    for stats in linux.containers {
+        assert_eq!(
+            stats.cpu.unwrap().usage_core_nano_seconds.unwrap().value,
+            123_000
+        );
+    }
+}
+
+#[tokio::test]
+async fn pod_stats_handles_absent_parent_and_collection_errors() {
+    use crate::v1::{PodSandboxStatsRequest, runtime_service_server::RuntimeService};
+    let request = |id: &str| {
+        tonic::Request::new(PodSandboxStatsRequest {
+            pod_sandbox_id: id.into(),
+        })
+    };
+    let s = setup("pod-stats-no-parent", Fake::default()).await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let stats = runtime
+        .pod_sandbox_stats(request(&s.sandbox))
+        .await
+        .unwrap()
+        .into_inner()
+        .stats
+        .unwrap()
+        .linux
+        .unwrap();
+    assert!(stats.cpu.is_none() && stats.memory.is_none() && stats.process.is_none());
+    assert_eq!(stats.containers.len(), 1);
+    for (id, code) in [
+        ("", tonic::Code::InvalidArgument),
+        ("missing", tonic::Code::NotFound),
+    ] {
+        assert_eq!(
+            runtime
+                .pod_sandbox_stats(request(id))
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+    }
+    let s = setup_with_parent("pod-stats-read-error", Fake::default(), "/kubepods/missing").await;
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let error = runtime
+        .pod_sandbox_stats(request(&s.sandbox))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert!(error.message().contains("Pod cgroup read failed"));
+    let s = setup_with_parent(
+        "pod-stats-container-error",
+        Fake {
+            fail_stats: true,
+            ..Default::default()
+        },
+        "/kubepods/test",
+    )
+    .await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let error = runtime
+        .pod_sandbox_stats(request(&s.sandbox))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert_eq!(error.message(), "cgroup read failed");
 }
