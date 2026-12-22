@@ -375,7 +375,10 @@ pub fn log_path(directory: &str, path: &str) -> Result<Option<PathBuf>, ConvertE
     if directory.is_empty() || path.is_empty() {
         return Ok(None);
     }
-    let inside = !path.starts_with('/') && clean_absolute(&format!("/{path}"));
+    let absolute = format!("/{path}");
+    let inside = !path.starts_with('/')
+        && clean_absolute(&absolute)
+        && Path::new(&absolute) != Path::new("/");
     if !clean_absolute(directory) || !inside {
         return Err(ConvertError::Invalid(format!(
             "log path {directory:?} + {path:?} must stay below the log directory"
