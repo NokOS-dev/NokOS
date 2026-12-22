@@ -92,21 +92,7 @@ fn report(recovery: Recovery) -> Vec<Recovered> {
         }
         let record = records.read(&id);
         let cri = record.is_none() && is_cri(&id);
-        let mut log = None;
-        if let Some(path) = container.log_path()
-            && let Some(output) = Output::recovered(&container, recovered.kept)
-        {
-            match start_copy(&id, path, output, cri) {
-                Ok(handle) => log = handle,
-                Err(e) => {
-                    // The vault keeps the pipes open for the next nokd.
-                    tracing::error!(
-                        "container {id}: cannot open its log {}: {e}",
-                        path.display()
-                    );
-                }
-            }
-        }
+        let output = Output::recovered(&container, recovered.kept);
         match (recovered.decision, container.exit()) {
             (Decision::Adopt, _) => {
                 let status = match container.state().status {
@@ -125,12 +111,15 @@ fn report(recovery: Recovery) -> Vec<Recovered> {
             (_, Some(exit)) => tracing::info!("container {id}: stopped earlier, {exit}"),
             (decision, None) => tracing::warn!("container {id}: {decision:?} without an exit"),
         }
-        containers.push(Recovered {
-            container,
-            record,
-            cri,
-            log,
-        });
+        containers.push((
+            Recovered {
+                container,
+                record,
+                cri,
+                log: None,
+            },
+            output,
+        ));
     }
     for broken in &recovery.broken {
         tracing::error!("supervision: {}: {}; left alone", broken.name, broken.error);
@@ -144,7 +133,29 @@ fn report(recovery: Recovery) -> Vec<Recovered> {
     tracing::info!(
         "supervision: {found} containers found, {adopted} adopted, {ended} ended while nokd was down"
     );
+    // Announce the recovered states before the copies resume, as on the
+    // original recovery path. Each handle is ready before the node starts.
     containers
+        .into_iter()
+        .map(|(mut found, output)| {
+            if let Some(path) = found.container.log_path()
+                && let Some(output) = output
+            {
+                let id = found.container.id();
+                match start_copy(id, path, output, found.cri) {
+                    Ok(handle) => found.log = handle,
+                    Err(e) => {
+                        // The vault keeps the pipes open for the next nokd.
+                        tracing::error!(
+                            "container {id}: cannot open its log {}: {e}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            found
+        })
+        .collect()
 }
 
 /// Whether a container found after a restart is kubelet's: nok-cri wrote
