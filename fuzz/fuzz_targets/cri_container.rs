@@ -64,10 +64,7 @@ fuzz_target!(|data: &[u8]| {
     let Ok(resolv) = resolv_conf(dns) else {
         return;
     };
-    let files = Files {
-        resolv_conf: resolv.map(|_| PathBuf::from("/run/nok/container/resolv.conf")),
-        hostname: Some("/run/nok/container/hostname".into()),
-    };
+    let resolv_conf = resolv.map(|_| PathBuf::from("/run/nok/container/resolv.conf"));
     // Exercise both ordinary and host-namespace sandboxes.
     for host in [false, true] {
         let pod = v1::PodSandboxConfig {
@@ -77,6 +74,7 @@ fuzz_target!(|data: &[u8]| {
                 uid: "u1".into(),
                 ..Default::default()
             }),
+            hostname: "web".into(),
             log_directory: "/var/log/pods/default_web_u1".into(),
             linux: Some(v1::LinuxPodSandboxConfig {
                 cgroup_parent: "/kubepods/burstable/podu1".into(),
@@ -106,6 +104,13 @@ fuzz_target!(|data: &[u8]| {
             ..Default::default()
         };
         let (_, record) = sandbox::convert(&pod, "").expect("valid sandbox fixture");
+        let files = Files {
+            resolv_conf: resolv_conf.clone(),
+            hostname: record
+                .hostname
+                .as_ref()
+                .map(|_| "/run/nok/container/hostname".into()),
+        };
         if let Ok(Some(path)) = log_path(&record.log_directory, &config.log_path) {
             let directory = Path::new(&record.log_directory);
             assert!(path.starts_with(directory) && path != directory);
