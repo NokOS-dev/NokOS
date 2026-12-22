@@ -11,7 +11,7 @@ use std::time::Duration;
 use tonic::{Request, Response, Status};
 
 use crate::containers::Containers;
-use crate::sandbox::Pods;
+use crate::sandbox::{Pods, record::Record};
 use crate::stats::{cpu_usage, memory_usage};
 use crate::streaming::tokens::{
     AttachRequest as AttachStream, ExecRequest as ExecStream, Request as StreamRequest,
@@ -27,15 +27,17 @@ use crate::v1::{
     ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
     CreateContainerResponse, LinuxPodSandboxStats, LinuxRuntimeConfiguration,
     ListContainerStatsRequest, ListContainerStatsResponse, ListContainersRequest,
-    ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse, PodSandboxAttributes,
-    PodSandboxStats, PodSandboxStatsRequest, PodSandboxStatsResponse, PodSandboxStatusRequest,
-    PodSandboxStatusResponse, ProcessUsage, RemoveContainerRequest, RemoveContainerResponse,
-    RemovePodSandboxRequest, RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse,
-    RuntimeCondition, RuntimeConfigRequest, RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler,
-    RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest, StartContainerResponse,
-    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
-    StopPodSandboxRequest, StopPodSandboxResponse, UInt64Value, UpdateRuntimeConfigRequest,
-    UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
+    ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse,
+    ListPodSandboxStatsRequest, ListPodSandboxStatsResponse, PodSandboxAttributes,
+    PodSandboxFilter, PodSandboxStats, PodSandboxStatsRequest, PodSandboxStatsResponse,
+    PodSandboxStatusRequest, PodSandboxStatusResponse, ProcessUsage, RemoveContainerRequest,
+    RemoveContainerResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
+    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition, RuntimeConfigRequest,
+    RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler, RuntimeHandlerFeatures, RuntimeStatus,
+    StartContainerRequest, StartContainerResponse, StatusRequest, StatusResponse,
+    StopContainerRequest, StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse,
+    UInt64Value, UpdateRuntimeConfigRequest, UpdateRuntimeConfigResponse, VersionRequest,
+    VersionResponse,
 };
 
 /// Version of the kubelet runtime API that kubelet itself sends; every CRI
@@ -89,6 +91,38 @@ impl Runtime {
     /// The full ID of a sandbox; `None` if there is none.
     fn sandbox_id(&self, id: &str) -> Option<String> {
         self.pods.status(id).ok().map(|record| record.id)
+    }
+
+    async fn collect_pod_stats(&self, record: Record) -> Result<PodSandboxStats, Status> {
+        let mut linux = LinuxPodSandboxStats::default();
+        if let Some((stats, timestamp)) = self.pods.stats(&record).await? {
+            linux.cpu = Some(cpu_usage(&stats, timestamp));
+            linux.memory = Some(memory_usage(&stats, timestamp));
+            linux.process = Some(ProcessUsage {
+                timestamp,
+                process_count: Some(UInt64Value {
+                    value: stats.pids.current,
+                }),
+            });
+        }
+        linux.containers = self
+            .containers
+            .list_stats(Some(ContainerStatsFilter {
+                pod_sandbox_id: record.id.clone(),
+                ..Default::default()
+            }))
+            .await?;
+        let metadata = record.metadata();
+        Ok(PodSandboxStats {
+            attributes: Some(PodSandboxAttributes {
+                id: record.id,
+                metadata: Some(metadata),
+                labels: record.labels.into_iter().collect(),
+                annotations: record.annotations.into_iter().collect(),
+            }),
+            linux: Some(linux),
+            windows: None,
+        })
     }
 }
 
@@ -194,37 +228,39 @@ impl RuntimeService for Runtime {
         request: Request<PodSandboxStatsRequest>,
     ) -> Result<Response<PodSandboxStatsResponse>, Status> {
         let record = self.pods.status(&request.into_inner().pod_sandbox_id)?;
-        let mut linux = LinuxPodSandboxStats::default();
-        if let Some((stats, timestamp)) = self.pods.stats(&record).await? {
-            linux.cpu = Some(cpu_usage(&stats, timestamp));
-            linux.memory = Some(memory_usage(&stats, timestamp));
-            linux.process = Some(ProcessUsage {
-                timestamp,
-                process_count: Some(UInt64Value {
-                    value: stats.pids.current,
-                }),
-            });
-        }
-        linux.containers = self
-            .containers
-            .list_stats(Some(ContainerStatsFilter {
-                pod_sandbox_id: record.id.clone(),
-                ..Default::default()
-            }))
-            .await?;
-        let metadata = record.metadata();
+        let stats = self.collect_pod_stats(record).await?;
         Ok(Response::new(PodSandboxStatsResponse {
-            stats: Some(PodSandboxStats {
-                attributes: Some(PodSandboxAttributes {
-                    id: record.id,
-                    metadata: Some(metadata),
-                    labels: record.labels.into_iter().collect(),
-                    annotations: record.annotations.into_iter().collect(),
-                }),
-                linux: Some(linux),
-                windows: None,
-            }),
+            stats: Some(stats),
         }))
+    }
+
+    async fn list_pod_sandbox_stats(
+        &self,
+        request: Request<ListPodSandboxStatsRequest>,
+    ) -> Result<Response<ListPodSandboxStatsResponse>, Status> {
+        let filter = request.into_inner().filter.map(|filter| PodSandboxFilter {
+            id: filter.id,
+            label_selector: filter.label_selector,
+            state: None,
+        });
+        let mut stats = Vec::new();
+        for pod in self.pods.list(filter.as_ref()) {
+            let record = match self.pods.status(&pod.id) {
+                Ok(record) => record,
+                Err(e) if e.code() == tonic::Code::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let result = self.collect_pod_stats(record).await;
+            // A sandbox may disappear while its cgroup or containers are
+            // being read. Only skip a confirmed removal, including when
+            // collection failed; errors for existing sandboxes still matter.
+            match self.pods.status(&pod.id) {
+                Ok(_) => stats.push(result?),
+                Err(e) if e.code() == tonic::Code::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Response::new(ListPodSandboxStatsResponse { stats }))
     }
 
     async fn list_pod_sandbox(
@@ -607,12 +643,13 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn other_rpcs_are_unimplemented() {
-        let error = test_runtime()
+    async fn list_pod_sandbox_stats_starts_empty() {
+        let response = test_runtime()
             .list_pod_sandbox_stats(Request::new(Default::default()))
             .await
-            .expect_err("not implemented yet");
-        assert_eq!(error.code(), tonic::Code::Unimplemented);
+            .expect("list")
+            .into_inner();
+        assert!(response.stats.is_empty());
     }
 
     #[tokio::test]
