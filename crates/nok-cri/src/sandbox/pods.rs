@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use nok_runtime::cgroup::Stats;
 use nok_runtime::sandbox::SandboxSpec;
 use tonic::Status;
 
@@ -23,6 +24,11 @@ pub trait Backend: Send + Sync + 'static {
     fn create(&self, id: &str, spec: &SandboxSpec) -> Result<(), String>;
     /// Removes the namespaces and the directory; a missing one is fine.
     fn remove(&self, id: &str) -> Result<(), String>;
+    /// Reads the statistics of the dedicated Pod cgroup, using its absolute
+    /// cgroupfs path (relative to the cgroup filesystem root).
+    fn stats(&self, _parent: &str) -> Result<Stats, String> {
+        Err("this host cannot read Pod cgroups".to_owned())
+    }
     /// Connects to `port` on 127.0.0.1 in the sandbox's network
     /// (`PortForward`, WBS 3.11). Blocks.
     fn connect(&self, id: &str, port: u16) -> Result<std::net::TcpStream, String> {
@@ -40,6 +46,15 @@ impl Backend for nok_runtime::Sandboxes {
 
     fn remove(&self, id: &str) -> Result<(), String> {
         nok_runtime::Sandboxes::remove(self, id).map_err(|e| e.to_string())
+    }
+
+    fn stats(&self, parent: &str) -> Result<Stats, String> {
+        // Never read the root cgroup or a path outside the cgroup filesystem.
+        if parent.is_empty() || !super::convert::valid_cgroup_parent(parent) {
+            return Err(format!("invalid Pod cgroup parent {parent:?}"));
+        }
+        let path = Path::new(nok_runtime::CGROUP_ROOT).join(parent.trim_start_matches('/'));
+        nok_runtime::cgroup::read_stats(&path).map_err(|e| e.to_string())
     }
 
     fn connect(&self, id: &str, port: u16) -> Result<std::net::TcpStream, String> {
@@ -246,6 +261,29 @@ impl Pods {
             .ok_or_else(|| Status::not_found(format!("sandbox {id} not found")))
     }
 
+    /// Reads the recorded Pod cgroup without blocking the async executor.
+    /// An empty parent means that the containers use the shared default
+    /// hierarchy, so there is no dedicated Pod cgroup to measure.
+    pub(crate) async fn stats(&self, record: &Record) -> Result<Option<(Stats, i64)>, Status> {
+        if record.cgroup_parent.is_empty() {
+            return Ok(None);
+        }
+        let backend = Arc::clone(&self.backend);
+        let parent = record.cgroup_parent.clone();
+        let id = record.id.clone();
+        blocking(move || {
+            let stats = backend
+                .stats(&parent)
+                .map_err(|e| format!("sandbox {id} cgroup {parent}: {e}"))?;
+            let timestamp = now();
+            if timestamp <= 0 {
+                return Err("system clock is before the Unix epoch".to_owned());
+            }
+            Ok(Some((stats, timestamp)))
+        })
+        .await
+    }
+
     pub fn list(&self, filter: Option<&PodSandboxFilter>) -> Vec<PodSandbox> {
         self.records()
             .values()
@@ -306,12 +344,13 @@ fn matches(record: &Record, filter: &PodSandboxFilter) -> bool {
             .all(|(key, value)| record.labels.get(key) == Some(value))
 }
 
-async fn blocking<F>(work: F) -> Result<(), Status>
+async fn blocking<T, F>(work: F) -> Result<T, Status>
 where
-    F: FnOnce() -> Result<(), String> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
 {
     match tokio::task::spawn_blocking(work).await {
-        Ok(Ok(())) => Ok(()),
+        Ok(Ok(value)) => Ok(value),
         Ok(Err(e)) => Err(Status::internal(e)),
         Err(e) => Err(Status::internal(format!("sandbox task: {e}"))),
     }
