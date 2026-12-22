@@ -23,7 +23,9 @@ fuzz_target!(|data: &[u8]| {
         );
         let port_mappings = json!([{"hostPort": 8080, "containerPort": 80}]);
         let attachment = Attachment {
-            capability_args: [("portMappings".into(), port_mappings.clone())].into(),
+            capability_args: [("portMappings".into(), port_mappings.clone())]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         let prev = json!({"cniVersion": list.cni_version, "ips": []});
