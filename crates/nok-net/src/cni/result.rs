@@ -4,6 +4,7 @@
 //! fuzzed. The whole result is also kept as JSON, because the next plugin and
 //! later DEL and CHECK get it back as `prevResult` with every field.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use serde_json::{Map, Value};
@@ -90,7 +91,8 @@ impl CniResult {
             self.ips.iter().map(|ip| ip.address).collect()
         };
         ips.sort_by_key(|ip| ip.is_ipv6());
-        ips.dedup();
+        let mut seen = BTreeSet::new();
+        ips.retain(|ip| seen.insert(*ip));
         ips
     }
 }
