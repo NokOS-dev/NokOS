@@ -9,6 +9,7 @@ pub mod network;
 pub mod runtime;
 pub mod sandbox;
 pub mod server;
+mod stats;
 pub mod streaming;
 
 pub use runtime::Runtime;

@@ -1,5 +1,5 @@
 //! The CRI statistics check of `cargo xtask test vm` (WBS 3.12).
-//! Runs inside the guest against the real nokd and its container cgroups.
+//! Runs inside the guest against the real nokd and its Pod and container cgroups.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -25,6 +25,7 @@ mod linux {
     use tonic::{Request, Status};
     use tonic_prost::ProstCodec;
 
+    const POD_PARENT: &str = "/cri-stats-pod";
     const MEMORY_LIMIT: u64 = 64 * 1024 * 1024;
     // Allow small transient changes in memory charges and accounting between
     // the two kernel samples, even when the sleeper is otherwise idle.
@@ -112,8 +113,10 @@ mod linux {
                 attempt: 0,
             }),
             log_directory: "/var/log/pods/default_cri-stats_cri-stats".into(),
+            labels: [("pod-test".into(), "stats".into())].into(),
+            annotations: [("note".into(), "pod stats".into())].into(),
             linux: Some(LinuxPodSandboxConfig {
-                cgroup_parent: "/nok".into(),
+                cgroup_parent: POD_PARENT.into(),
                 security_context: Some(LinuxSandboxSecurityContext {
                     namespace_options: Some(NamespaceOption {
                         network: NamespaceMode::Node as i32,
@@ -179,7 +182,7 @@ mod linux {
             CreateContainerRequest {
                 pod_sandbox_id: pod.into(),
                 config: Some(container),
-                sandbox_config: Some(sandbox),
+                sandbox_config: Some(sandbox.clone()),
             },
         )
         .await?;
@@ -195,7 +198,8 @@ mod linux {
 
         // Wait for the process to be charged CPU and memory. Compare the
         // CPU and memory in each RPC to kernel samples bracketing the call.
-        let cgroup = Path::new("/sys/fs/cgroup/nok").join(&id);
+        let pod_cgroup = Path::new("/sys/fs/cgroup").join(POD_PARENT.trim_start_matches('/'));
+        let cgroup = pod_cgroup.join(&id);
         let before = loop {
             let sample = read_stats(&cgroup)?;
             if sample.memory.limit != Some(MEMORY_LIMIT) {
@@ -274,6 +278,8 @@ mod linux {
             }
         }
 
+        check_pod(client, pod, &sandbox, &id, &pod_cgroup, &cgroup).await?;
+
         let _: StopContainerResponse = rpc(
             client,
             "/runtime.v1.RuntimeService/StopContainer",
@@ -293,7 +299,155 @@ mod linux {
             return Err(format!("stopped container is still listed: {stopped:?}").into());
         }
         println!("cri-stats: ListContainerStats ok");
+        let stopped: PodSandboxStatsResponse = rpc(
+            client,
+            "/runtime.v1.RuntimeService/PodSandboxStats",
+            PodSandboxStatsRequest {
+                pod_sandbox_id: pod.into(),
+            },
+        )
+        .await?;
+        if !stopped
+            .stats
+            .and_then(|s| s.linux)
+            .ok_or("no stopped Pod stats")?
+            .containers
+            .is_empty()
+        {
+            return Err("stopped container remains in Pod stats".into());
+        }
+        for (id, code) in [
+            (format!("{pod}0"), tonic::Code::NotFound),
+            (String::new(), tonic::Code::InvalidArgument),
+        ] {
+            let response = rpc::<_, PodSandboxStatsResponse>(
+                client,
+                "/runtime.v1.RuntimeService/PodSandboxStats",
+                PodSandboxStatsRequest { pod_sandbox_id: id },
+            )
+            .await;
+            if !matches!(&response, Err(e) if e.code() == code) {
+                return Err(format!("unexpected Pod stats error: {response:?}").into());
+            }
+        }
+        println!("cri-stats: PodSandboxStats ok");
         Ok(())
+    }
+
+    async fn check_pod(
+        client: &mut Grpc<Channel>,
+        pod: &str,
+        sandbox: &PodSandboxConfig,
+        id: &str,
+        pod_cgroup: &Path,
+        container_cgroup: &Path,
+    ) -> Result<()> {
+        let child_before = read_stats(container_cgroup)?;
+        let before = read_stats(pod_cgroup)?;
+        let response: PodSandboxStatsResponse = rpc(
+            client,
+            "/runtime.v1.RuntimeService/PodSandboxStats",
+            PodSandboxStatsRequest {
+                pod_sandbox_id: pod[..8].into(),
+            },
+        )
+        .await?;
+        let after = read_stats(pod_cgroup)?;
+        let stats = response.stats.ok_or("no Pod stats")?;
+        let attributes = stats.attributes.as_ref().ok_or("no Pod attributes")?;
+        let linux = stats.linux.as_ref().ok_or("no Linux Pod stats")?;
+        let cpu = linux.cpu.as_ref().ok_or("no Pod CPU")?;
+        let memory = linux.memory.as_ref().ok_or("no Pod memory")?;
+        let process = linux.process.as_ref().ok_or("no Pod process stats")?;
+        let usage = cpu
+            .usage_core_nano_seconds
+            .as_ref()
+            .ok_or("no Pod CPU usage")?
+            .value;
+        let bytes = memory
+            .usage_bytes
+            .as_ref()
+            .ok_or("no Pod memory usage")?
+            .value;
+        let working = memory
+            .working_set_bytes
+            .as_ref()
+            .ok_or("no Pod working set")?
+            .value;
+        if attributes.id != pod
+            || attributes.metadata != sandbox.metadata
+            || attributes.labels != sandbox.labels
+            || attributes.annotations != sandbox.annotations
+            || cpu.timestamp <= 0
+            || memory.timestamp != cpu.timestamp
+            || process.timestamp != cpu.timestamp
+            || !(before.cpu.usage_usec * 1_000..=after.cpu.usage_usec * 1_000).contains(&usage)
+            || bytes == 0
+            || !memory_in_range(bytes, before.memory.current, after.memory.current)
+            || working > bytes
+            || !memory_in_range(
+                working,
+                before.memory.working_set(),
+                after.memory.working_set(),
+            )
+            || memory.available_bytes.as_ref().map(|v| v.value)
+                != before
+                    .memory
+                    .limit
+                    .map(|limit| limit.saturating_sub(working))
+            || process.process_count.as_ref().map(|v| v.value) != Some(before.pids.current)
+            || before.pids.current == 0
+            || before.pids.current != after.pids.current
+            || cpu.usage_nano_cores.is_some()
+            || memory.rss_bytes.is_some()
+            || memory.page_faults.is_some()
+            || memory.major_page_faults.is_some()
+            || linux.network.is_some()
+            || linux.io.is_some()
+            || stats.windows.is_some()
+            || !pressure_in_range(cpu.psi.as_ref(), before.cpu_pressure, after.cpu_pressure)
+            || !pressure_in_range(
+                memory.psi.as_ref(),
+                before.memory_pressure,
+                after.memory_pressure,
+            )
+        {
+            return Err(format!(
+                "unexpected Pod stats: {stats:?}, cgroup before {before:?}, after {after:?}"
+            )
+            .into());
+        }
+        let [child] = linux.containers.as_slice() else {
+            return Err(format!("expected one running Pod container: {linux:?}").into());
+        };
+        check_sample(child, id, container_cgroup, child_before)?;
+        Ok(())
+    }
+
+    fn pressure_in_range(
+        psi: Option<&PsiStats>,
+        before: Option<nok_runtime::cgroup::Pressure>,
+        after: Option<nok_runtime::cgroup::Pressure>,
+    ) -> bool {
+        let in_range = |value: &PsiData,
+                        before: nok_runtime::cgroup::PressureLine,
+                        after: nok_runtime::cgroup::PressureLine| {
+            (before.total_usec * 1_000..=after.total_usec * 1_000).contains(&value.total)
+        };
+        match (psi, before, after) {
+            (None, None, None) => true,
+            (Some(psi), Some(before), Some(after)) => {
+                psi.some
+                    .as_ref()
+                    .is_some_and(|some| in_range(some, before.some, after.some))
+                    && match (psi.full.as_ref(), before.full, after.full) {
+                        (None, None, None) => true,
+                        (Some(full), Some(before), Some(after)) => in_range(full, before, after),
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
     }
 
     /// Memory can increase or decrease during the RPC, and the two reads

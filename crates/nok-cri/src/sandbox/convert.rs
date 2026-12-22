@@ -132,7 +132,7 @@ fn modes(options: Option<&NamespaceOption>) -> Result<(Mode, Mode, Mode), Conver
 
 /// Empty, or an absolute cgroup path with plain parts, such as
 /// `/kubepods/burstable/pod<uid>` (cgroupfs driver).
-fn valid_cgroup_parent(path: &str) -> bool {
+pub(super) fn valid_cgroup_parent(path: &str) -> bool {
     if path.is_empty() {
         return true;
     }

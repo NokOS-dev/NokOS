@@ -12,6 +12,7 @@ use tonic::{Request, Response, Status};
 
 use crate::containers::Containers;
 use crate::sandbox::Pods;
+use crate::stats::{cpu_usage, memory_usage};
 use crate::streaming::tokens::{
     AttachRequest as AttachStream, ExecRequest as ExecStream, Request as StreamRequest,
 };
@@ -22,17 +23,19 @@ use crate::v1::{
     PortForwardRequest, PortForwardResponse,
 };
 use crate::v1::{
-    CgroupDriver, ContainerStatsRequest, ContainerStatsResponse, ContainerStatusRequest,
-    ContainerStatusResponse, CreateContainerRequest, CreateContainerResponse,
-    LinuxRuntimeConfiguration, ListContainerStatsRequest, ListContainerStatsResponse,
-    ListContainersRequest, ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse,
-    PodSandboxStatusRequest, PodSandboxStatusResponse, RemoveContainerRequest,
-    RemoveContainerResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
-    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition, RuntimeConfigRequest,
-    RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler, RuntimeHandlerFeatures, RuntimeStatus,
-    StartContainerRequest, StartContainerResponse, StatusRequest, StatusResponse,
-    StopContainerRequest, StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse,
-    UpdateRuntimeConfigRequest, UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
+    CgroupDriver, ContainerStatsFilter, ContainerStatsRequest, ContainerStatsResponse,
+    ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
+    CreateContainerResponse, LinuxPodSandboxStats, LinuxRuntimeConfiguration,
+    ListContainerStatsRequest, ListContainerStatsResponse, ListContainersRequest,
+    ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse, PodSandboxAttributes,
+    PodSandboxStats, PodSandboxStatsRequest, PodSandboxStatsResponse, PodSandboxStatusRequest,
+    PodSandboxStatusResponse, ProcessUsage, RemoveContainerRequest, RemoveContainerResponse,
+    RemovePodSandboxRequest, RemovePodSandboxResponse, RunPodSandboxRequest, RunPodSandboxResponse,
+    RuntimeCondition, RuntimeConfigRequest, RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler,
+    RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest, StartContainerResponse,
+    StatusRequest, StatusResponse, StopContainerRequest, StopContainerResponse,
+    StopPodSandboxRequest, StopPodSandboxResponse, UInt64Value, UpdateRuntimeConfigRequest,
+    UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
 };
 
 /// Version of the kubelet runtime API that kubelet itself sends; every CRI
@@ -183,6 +186,44 @@ impl RuntimeService for Runtime {
             info,
             containers_statuses: self.containers.statuses_of(&record.id),
             timestamp: 0,
+        }))
+    }
+
+    async fn pod_sandbox_stats(
+        &self,
+        request: Request<PodSandboxStatsRequest>,
+    ) -> Result<Response<PodSandboxStatsResponse>, Status> {
+        let record = self.pods.status(&request.into_inner().pod_sandbox_id)?;
+        let mut linux = LinuxPodSandboxStats::default();
+        if let Some((stats, timestamp)) = self.pods.stats(&record).await? {
+            linux.cpu = Some(cpu_usage(&stats, timestamp));
+            linux.memory = Some(memory_usage(&stats, timestamp));
+            linux.process = Some(ProcessUsage {
+                timestamp,
+                process_count: Some(UInt64Value {
+                    value: stats.pids.current,
+                }),
+            });
+        }
+        linux.containers = self
+            .containers
+            .list_stats(Some(ContainerStatsFilter {
+                pod_sandbox_id: record.id.clone(),
+                ..Default::default()
+            }))
+            .await?;
+        let metadata = record.metadata();
+        Ok(Response::new(PodSandboxStatsResponse {
+            stats: Some(PodSandboxStats {
+                attributes: Some(PodSandboxAttributes {
+                    id: record.id,
+                    metadata: Some(metadata),
+                    labels: record.labels.into_iter().collect(),
+                    annotations: record.annotations.into_iter().collect(),
+                }),
+                linux: Some(linux),
+                windows: None,
+            }),
         }))
     }
 
@@ -568,7 +609,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn other_rpcs_are_unimplemented() {
         let error = test_runtime()
-            .pod_sandbox_stats(Request::new(Default::default()))
+            .list_pod_sandbox_stats(Request::new(Default::default()))
             .await
             .expect_err("not implemented yet");
         assert_eq!(error.code(), tonic::Code::Unimplemented);
