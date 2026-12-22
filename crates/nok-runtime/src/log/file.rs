@@ -78,11 +78,17 @@ impl LogFile {
         &self.path
     }
 
-    /// Closes the file and opens `path` again, as after someone else renamed
-    /// it (CRI `ReopenContainerLog`).
+    /// Opens `path` again, as after someone else renamed it (CRI
+    /// `ReopenContainerLog`). Keep the old writer on failure.
     pub fn reopen(&mut self) -> io::Result<()> {
-        self.file = open(&self.path)?;
-        self.size = self.file.metadata()?.len();
+        let file = open(&self.path)?;
+        // With external rotation, opening the file is the only fallible
+        // operation: no size accounting is needed to decide when to rotate.
+        self.size = match self.rotation {
+            Rotation::None => 0,
+            Rotation::Size { .. } => file.metadata()?.len(),
+        };
+        self.file = file;
         Ok(())
     }
 

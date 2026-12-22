@@ -523,7 +523,7 @@ const CASES: &[Case] = &[
             "registry settings are not used",
         ],
     },
-    // The real CRI socket and Pod and container cgroups (WBS 3.12).
+    // The real CRI socket, Pod and container cgroups and log rotation (WBS 3.12).
     Case {
         name: "cri-stats",
         var: IN_MEMORY,
@@ -534,6 +534,8 @@ const CASES: &[Case] = &[
             "cri-stats: UpdateContainerResources ok",
             "cri-stats: ListContainerStats ok",
             "cri-stats: PodSandboxStats ok",
+            "cri-stats: ReopenContainerLog old/new logs ok",
+            "cri-stats: ReopenContainerLog after nokd restart ok",
             "cri-stats: all passed",
         ],
         end: None,

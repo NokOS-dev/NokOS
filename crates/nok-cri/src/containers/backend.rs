@@ -62,6 +62,8 @@ pub trait Backend: Send + Sync + 'static {
     fn state(&self, id: &str) -> Option<State>;
     /// Updates a created or running container's resource limits.
     fn update(&self, id: &str, resources: &Resources) -> Result<(), BackendError>;
+    /// Reopens the running container's actual log writer synchronously.
+    fn reopen_log(&self, id: &str) -> Result<(), BackendError>;
     /// Reads the container cgroup statistics.
     fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError>;
     /// Kills and deletes the container and its root filesystem. A missing
@@ -127,6 +129,10 @@ impl Backend for NoContainers {
     }
 
     fn update(&self, id: &str, _resources: &Resources) -> Result<(), BackendError> {
+        Err(BackendError::NotFound(id.to_owned()))
+    }
+
+    fn reopen_log(&self, id: &str) -> Result<(), BackendError> {
         Err(BackendError::NotFound(id.to_owned()))
     }
 

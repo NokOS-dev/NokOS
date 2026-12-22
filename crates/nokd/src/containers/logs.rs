@@ -6,6 +6,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::supervision::{LogHandle, start_copy};
 use nok_runtime::log::{self, Pipes};
 use nok_runtime::{Container, Runtime, Stdio};
 
@@ -31,7 +32,7 @@ pub fn start(
     pipes: Pipes,
 ) -> Result<(), ContainerError> {
     let path = path(container.id());
-    start_at(runtime, container, pipes, path)
+    start_at(runtime, container, pipes, path, false).map(drop)
 }
 
 /// [`start`] into the log at `path`: kubelet's for a CRI container (WBS 3.8).
@@ -40,16 +41,14 @@ pub fn start_at(
     container: &mut Container,
     pipes: Pipes,
     path: PathBuf,
-) -> Result<(), ContainerError> {
+    cri: bool,
+) -> Result<Option<LogHandle>, ContainerError> {
     let id = container.id().to_owned();
     let output = runtime
         .log_to(container, pipes, &path)
         .map_err(|e| ContainerError::Failed(format!("log: {e}")))?;
-    std::thread::Builder::new()
-        .name(format!("log-{id}"))
-        .spawn(move || crate::supervision::copy_output(&id, &path, output))
-        .map_err(|e| ContainerError::Failed(format!("log thread: {e}")))?;
-    Ok(())
+    start_copy(&id, &path, output, cri)
+        .map_err(|e| ContainerError::Failed(format!("log {}: {e}", path.display())))
 }
 
 /// Removes the log directory of debug container `id`

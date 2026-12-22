@@ -41,7 +41,7 @@
 //! With `nok.test=ctr` it becomes the real nokd, which runs debug containers
 //! that the test asks for from outside (WBS 2.13).
 //! With `nok.test=cri-stats` it also starts a client of nokd's CRI socket
-//! to check container statistics (WBS 3.12).
+//! to check container statistics, resources and log reopening (WBS 3.12).
 //!
 //! With `nok.test=apps` it becomes the real nokd, which runs public images
 //! (WBS 2.14). A helper kills that first nokd when the test outside runs a
@@ -173,8 +173,6 @@ fn main() {
         become_nokd(Some("reboot-later"), &[]);
     } else if words.contains(&"nok.test=ctr") {
         become_nokd(None, &[]);
-    } else if words.contains(&"nok.test=cri-stats") {
-        become_nokd(Some("cri-stats-check"), &[]);
     }
     let run = fs::read_to_string(COUNTER)
         .ok()
@@ -188,7 +186,9 @@ fn main() {
         .find_map(|w| w.strip_prefix("nok.test.ntp="))
         .map(|port| format!("--ntp-server=10.0.2.2:{port}"))
         .unwrap_or_default();
-    if words.contains(&"nok.test=net-dhcp") {
+    if words.contains(&"nok.test=cri-stats") {
+        become_nokd((run == 1).then_some("cri-stats-check"), &[]);
+    } else if words.contains(&"nok.test=net-dhcp") {
         become_nokd((run == 1).then_some("show-network-and-kill"), &[&ntp]);
     } else if words.contains(&"nok.test=apps") {
         // Only the first nokd is killed; the one nok-init starts next stays.

@@ -491,6 +491,12 @@ impl Containers {
         blocking(move || backend.update(&id, &resources).map_err(backend_status)).await
     }
 
+    pub async fn reopen_log(&self, id: &str) -> Result<(), Status> {
+        let id = self.resolve(id)?;
+        let backend = Arc::clone(&self.backend);
+        blocking(move || backend.reopen_log(&id).map_err(backend_status)).await
+    }
+
     /// Reads one container's cgroup without blocking the async executor.
     pub async fn stats(&self, id: &str) -> Result<ContainerStats, Status> {
         let id = self.resolve(id)?;

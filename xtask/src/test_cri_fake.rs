@@ -215,6 +215,15 @@ impl Backend for HostContainers {
         Ok(nok_runtime::cgroup::Stats::default())
     }
 
+    fn reopen_log(&self, id: &str) -> Result<(), BackendError> {
+        if !self.all().contains_key(id) {
+            return Err(not_found(id));
+        }
+        Err(BackendError::NotSupported(
+            "host test containers cannot reopen logs".into(),
+        ))
+    }
+
     fn remove(&self, id: &str) -> Result<(), BackendError> {
         let _ = self.signal(id, 9);
         self.all().remove(id);

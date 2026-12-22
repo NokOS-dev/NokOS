@@ -161,25 +161,34 @@ impl Backend for Cri {
             .runtime
             .create(id, config, stdio)
             .map_err(|e| run_error(id, e))?;
-        let mut kept = match (log, pipes) {
-            (Some(path), Some(pipes)) => {
-                logs::start_at(&node.runtime, &mut container, pipes, PathBuf::from(path))
-                    .map_err(|e| e.to_string())
+        let kept = (|| {
+            let log = match (log, pipes) {
+                (Some(path), Some(pipes)) => logs::start_at(
+                    &node.runtime,
+                    &mut container,
+                    pipes,
+                    PathBuf::from(path),
+                    true,
+                )
+                .map_err(|e| e.to_string())?,
+                _ => None,
+            };
+            if let Some(writer) = input {
+                node.runtime
+                    .keep_stdin(&mut container, writer)
+                    .map_err(|e| format!("input pipe: {e}"))?;
             }
-            _ => Ok(()),
+            Ok(log)
+        })();
+        let log = match kept {
+            Ok(log) => log,
+            Err(e) => {
+                let _ = node.runtime.kill(&container, Signal::KILL);
+                let _ = node.runtime.wait(&mut container);
+                let _ = node.runtime.delete(container);
+                return Err(BackendError::Failed(e));
+            }
         };
-        if let (Ok(()), Some(writer)) = (&kept, input) {
-            kept = node
-                .runtime
-                .keep_stdin(&mut container, writer)
-                .map_err(|e| format!("input pipe: {e}"));
-        }
-        if let Err(e) = kept {
-            let _ = node.runtime.kill(&container, Signal::KILL);
-            let _ = node.runtime.wait(&mut container);
-            let _ = node.runtime.delete(container);
-            return Err(BackendError::Failed(e));
-        }
         let mut table = lock(&node.table);
         if let Some(pidfd) = container.pidfd()
             && let Err(e) = node.watcher.watch(id, pidfd)
@@ -192,6 +201,7 @@ impl Backend for Cri {
                 container,
                 record: None,
                 cri: true,
+                log,
             },
         );
         Ok(())
@@ -275,6 +285,32 @@ impl Backend for Cri {
         node.runtime
             .stats(&entry.container)
             .map_err(|e| run_error(id, e))
+    }
+
+    fn reopen_log(&self, id: &str) -> Result<(), BackendError> {
+        let node = &self.0;
+        // Keep the entry until reopening has completed, serializing against
+        // CRI start, signal and removal. The copier never takes this lock.
+        let table = lock(&node.table);
+        let entry = table
+            .get(id)
+            .filter(|e| e.cri)
+            .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
+        if node.runtime.status(&entry.container) != Status::Running {
+            return Err(BackendError::Precondition(format!(
+                "container {id} is not running"
+            )));
+        }
+        let log = entry.log.as_ref().ok_or_else(|| {
+            BackendError::Precondition(format!("container {id} has no active log writer"))
+        })?;
+        log.reopen().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                BackendError::Precondition(format!("container {id} has no active log writer"))
+            } else {
+                BackendError::Failed(format!("container {id}: reopen log: {e}"))
+            }
+        })
     }
 
     fn exec(&self, id: &str, cmd: &[String], tty: bool) -> Result<Command, BackendError> {

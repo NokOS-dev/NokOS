@@ -91,7 +91,20 @@ impl Output {
     /// Copies the output into `log` until every pipe has ended: the
     /// container and everything that got its output have exited. Blocks;
     /// run it in a thread of its own.
-    pub fn copy(self, log: &mut LogFile, mut on_event: impl FnMut(Event)) -> io::Result<Copied> {
+    pub fn copy(self, log: &mut LogFile, on_event: impl FnMut(Event)) -> io::Result<Copied> {
+        self.copy_with(
+            |stream, time, chunk| log.write(stream, time, chunk),
+            on_event,
+        )
+    }
+
+    /// As in [`Output::copy`], with a writer that can synchronize each chunk
+    /// with a log reopen. No writer lock needs to be held while polling pipes.
+    pub fn copy_with(
+        self,
+        mut write: impl FnMut(Stream, &str, &[u8]) -> io::Result<()>,
+        mut on_event: impl FnMut(Event),
+    ) -> io::Result<Copied> {
         let (peek, peek_w) = pipe_with(PipeFlags::CLOEXEC)?;
         let mut open = self.sources;
         let mut buf = vec![0; CHUNK];
@@ -114,7 +127,7 @@ impl Output {
                     }
                 };
                 let chunk = buf.get(..n).unwrap_or_default();
-                match log.write(*stream, &time::now(), chunk) {
+                match write(*stream, &time::now(), chunk) {
                     Ok(()) => {
                         copied.bytes += n as u64;
                         if let Some(dropped) = failing.take() {

@@ -26,6 +26,7 @@ use super::logs;
 use super::record::{Record, Records};
 use super::watch::Watcher;
 use super::{ContainerError, Containers, Info, Pulled, RunSpec, spec};
+use crate::supervision::{LogHandle, Recovered};
 
 /// Containers made through the management API at once.
 pub const MAX_CONTAINERS: usize = 32;
@@ -39,6 +40,7 @@ pub(super) struct Entry {
     pub(super) record: Option<Record>,
     /// Kubelet's (WBS 3.8): the management API neither shows nor touches it.
     pub(super) cri: bool,
+    pub(super) log: Option<LogHandle>,
 }
 
 pub(super) type Table = Arc<Mutex<BTreeMap<String, Entry>>>;
@@ -56,15 +58,6 @@ fn debug_entry<'a>(
         .get(id)
         .filter(|entry| !entry.cri)
         .ok_or_else(|| ContainerError::NotFound(id.to_owned()))
-}
-
-/// Whether a container found after a restart is kubelet's: nok-cri wrote
-/// its record before creating it.
-fn is_cri(id: &str) -> bool {
-    std::path::Path::new(nok_cri::containers::record::ROOT)
-        .join(id)
-        .join(nok_cri::containers::record::FILE)
-        .is_file()
 }
 
 /// The image store, unpacked layers and registry client, opened once and
@@ -132,7 +125,7 @@ impl Node {
     /// `/var/lib/nok/containers` still has them. Blocks.
     pub fn start(
         runtime: Runtime,
-        found: Vec<Container>,
+        found: Vec<Recovered>,
         images: ImageParts,
     ) -> Result<Arc<Self>, ContainerError> {
         let ImageParts {
@@ -163,9 +156,15 @@ impl Node {
 
     /// Watches the containers found after a restart; those that ended are
     /// listed until removed.
-    fn take(&self, found: Vec<Container>) {
+    fn take(&self, found: Vec<Recovered>) {
         let mut table = lock(&self.table);
-        for container in found {
+        for Recovered {
+            container,
+            record,
+            cri,
+            log,
+        } in found
+        {
             let id = container.id().to_owned();
             if let Some(pidfd) = container.pidfd()
                 && container.exit().is_none()
@@ -173,14 +172,13 @@ impl Node {
             {
                 tracing::error!("container {id}: cannot watch it: {e}");
             }
-            let record = self.records.read(&id);
-            let cri = record.is_none() && is_cri(&id);
             table.insert(
                 id,
                 Entry {
                     container,
                     record,
                     cri,
+                    log,
                 },
             );
         }
@@ -300,6 +298,7 @@ impl Node {
                 container,
                 record,
                 cri: false,
+                log: None,
             },
         );
         Ok(pid)
