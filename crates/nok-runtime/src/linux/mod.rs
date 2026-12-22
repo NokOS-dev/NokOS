@@ -422,11 +422,10 @@ impl Runtime {
     /// `UpdateContainerResources` in Phase 3). Limits left out of `resources`
     /// keep their current values.
     pub fn update(&self, container: &Container, resources: &Resources) -> Result<(), Error> {
-        if container.exit.is_some() {
+        if self.status(container) == Status::Stopped {
             return Err(Error::Ended(container.id.clone()));
         }
-        let limits = cgroup::limit_files(Some(resources))?;
-        cgroup::apply(&container.cgroup, &limits).map_err(io_error(format!(
+        cgroup::update(&container.cgroup, resources).map_err(io_error(format!(
             "set limits on {}",
             container.cgroup.display()
         )))
