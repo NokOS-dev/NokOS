@@ -997,6 +997,29 @@ mod linux {
                 std::thread::sleep(Duration::from_secs(60));
                 0
             }
+            "reopen-log" => {
+                for (number, label) in ["before", "failed", "after", "recovered"]
+                    .iter()
+                    .enumerate()
+                {
+                    if number != 0 {
+                        let next = format!("/tmp/reopen-{number}");
+                        while !Path::new(&next).exists() {
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    }
+                    io::stdout()
+                        .lock()
+                        .write_all(format!("{label}-out\n").as_bytes())
+                        .unwrap();
+                    io::stderr()
+                        .lock()
+                        .write_all(format!("{label}-err\n").as_bytes())
+                        .unwrap();
+                }
+                std::thread::sleep(Duration::from_secs(60));
+                0
+            }
             // Writes once the checker that made it is gone (WBS 2.3).
             "late" => {
                 std::thread::sleep(Duration::from_millis(300));

@@ -1285,3 +1285,84 @@ async fn update_resources_rpc_checks_id_state_and_backend_errors() {
     );
 }
 
+#[tokio::test]
+async fn reopen_log_rpc_resolves_id_and_reports_writer_result() {
+    use crate::v1::{ReopenContainerLogRequest, runtime_service_server::RuntimeService};
+    let request = |id: &str| {
+        tonic::Request::new(ReopenContainerLogRequest {
+            container_id: id.into(),
+        })
+    };
+
+    let s = setup("reopen", Fake::default()).await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    for (target, code) in [
+        ("", tonic::Code::InvalidArgument),
+        ("missing", tonic::Code::NotFound),
+        (id.as_str(), tonic::Code::FailedPrecondition),
+    ] {
+        assert_eq!(
+            runtime
+                .reopen_container_log(request(target))
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+    }
+    assert!(s.fake.reopened.lock().unwrap().is_empty());
+    s.containers.start(&id).await.unwrap();
+    let (first, second) = tokio::join!(
+        runtime.reopen_container_log(request(&id[..8])),
+        runtime.reopen_container_log(request(&id)),
+    );
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(*s.fake.reopened.lock().unwrap(), [id.clone(), id.clone()]);
+    s.containers.stop(&id, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        runtime
+            .reopen_container_log(request(&id))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    s.containers.remove(&id).await.unwrap();
+    assert_eq!(
+        runtime
+            .reopen_container_log(request(&id))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+
+    let s = setup(
+        "reopen-fail",
+        Fake {
+            fail_reopen: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let error = runtime
+        .reopen_container_log(request(&id))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::Internal);
+    assert!(error.message().contains("reopen failed"));
+    assert!(s.fake.reopened.lock().unwrap().is_empty());
+}

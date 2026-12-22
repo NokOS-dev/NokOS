@@ -1,5 +1,5 @@
-//! The CRI statistics check of `cargo xtask test vm` (WBS 3.12).
-//! Runs inside the guest against the real nokd and its Pod and container cgroups.
+//! The CRI statistics, resources and log check of `cargo xtask test vm` (WBS 3.12).
+//! Runs inside the guest against the real nokd.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -10,6 +10,10 @@ fn main() {
 fn main() {
     linux::main();
 }
+
+#[cfg(target_os = "linux")]
+#[path = "cri-stats-check/reopen.rs"]
+mod reopen;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -30,8 +34,8 @@ mod linux {
     // Allow small transient changes in memory charges and accounting between
     // the two kernel samples, even when the sleeper is otherwise idle.
     const MEMORY_TOLERANCE: u64 = 256 * 1024;
-    const POLL: Duration = Duration::from_millis(100);
-    type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+    pub(super) const POLL: Duration = Duration::from_millis(100);
+    pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
     #[tokio::main(flavor = "current_thread")]
     pub async fn main() {
@@ -50,7 +54,7 @@ mod linux {
 
     /// The CRI proto generates server stubs only. Use its message types and
     /// name each unary method explicitly, with tonic handling the gRPC wire.
-    async fn rpc<Req, Resp>(
+    pub(super) async fn rpc<Req, Resp>(
         client: &mut Grpc<Channel>,
         path: &'static str,
         request: Req,
@@ -74,7 +78,7 @@ mod linux {
             .map_err(|e| Status::new(e.code(), format!("{path}: {}", e.message())))
     }
 
-    async fn run() -> Result<()> {
+    pub(super) async fn connect() -> Result<Grpc<Channel>> {
         let endpoint = Endpoint::from_shared(format!("unix://{}", nok_cri::SOCKET))?
             .connect_timeout(Duration::from_secs(2))
             .timeout(Duration::from_secs(30));
@@ -84,7 +88,11 @@ mod linux {
             }
             tokio::time::sleep(POLL).await;
         };
-        let mut client = Grpc::new(channel);
+        Ok(Grpc::new(channel))
+    }
+
+    async fn run() -> Result<()> {
+        let mut client = connect().await?;
 
         // nokd starts CRI and DHCP independently. It writes resolv.conf
         // after configuring the interface, before the registry is needed.
@@ -138,7 +146,17 @@ mod linux {
             },
         )
         .await?;
-        let checked = check_container(&mut client, &pod.pod_sandbox_id, sandbox, image).await;
+        let checked = async {
+            check_container(
+                &mut client,
+                &pod.pod_sandbox_id,
+                sandbox.clone(),
+                image.clone(),
+            )
+            .await?;
+            super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await
+        }
+        .await;
         let removed: std::result::Result<RemovePodSandboxResponse, _> = rpc(
             &mut client,
             "/runtime.v1.RuntimeService/RemovePodSandbox",

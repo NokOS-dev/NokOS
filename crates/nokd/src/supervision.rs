@@ -219,3 +219,6 @@ fn copy_output(id: &str, output: Output, log: Arc<Mutex<LogFile>>) {
     }
 }
 
+#[cfg(test)]
+#[path = "supervision_tests.rs"]
+mod tests;
