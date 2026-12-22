@@ -194,6 +194,19 @@ impl Backend for HostContainers {
         self.all().get(id).map(|f| f.state)
     }
 
+    fn update(
+        &self,
+        id: &str,
+        _resources: &nok_runtime::config::Resources,
+    ) -> Result<(), BackendError> {
+        if !self.all().contains_key(id) {
+            return Err(not_found(id));
+        }
+        Err(BackendError::NotSupported(
+            "host containers have no cgroup".into(),
+        ))
+    }
+
     fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError> {
         if !self.all().contains_key(id) {
             return Err(not_found(id));

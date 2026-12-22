@@ -18,7 +18,10 @@ use super::mounts::{self, Files};
 use super::user::{self, Resolved, Wanted};
 use crate::sandbox::record::{Mode, Record};
 use crate::v1::security_profile::ProfileType;
-use crate::v1::{ContainerConfig, KeyValue, LinuxContainerSecurityContext, NamespaceMode};
+use crate::v1::{
+    ContainerConfig, KeyValue, LinuxContainerResources, LinuxContainerSecurityContext,
+    NamespaceMode, UpdateContainerResourcesRequest,
+};
 
 /// When neither the image nor the request sets one (as containerd).
 pub const DEFAULT_PATH: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -289,24 +292,48 @@ fn resources(config: &ContainerConfig) -> Result<Option<Resources>, ConvertError
     let Some(r) = config.linux.as_ref().and_then(|l| l.resources.as_ref()) else {
         return Ok(None);
     };
+    let resources = linux_resources(r)?;
+    Ok((resources != Resources::default()).then_some(resources))
+}
+
+/// CRI scalar zero and empty strings mean unspecified. Signed limits use
+/// -1 for unlimited, as OCI does.
+fn linux_resources(r: &LinuxContainerResources) -> Result<Resources, ConvertError> {
     if r.hugepage_limits.iter().any(|h| h.limit > 0) {
         return Err(ConvertError::Unsupported("hugepage limits".to_owned()));
     }
-    let positive = |v: i64| (v > 0).then_some(v);
+    for (name, value, minimum) in [
+        ("cpu_shares", r.cpu_shares, 0),
+        ("cpu_period", r.cpu_period, 0),
+        ("cpu_quota", r.cpu_quota, -1),
+        ("memory_limit_in_bytes", r.memory_limit_in_bytes, -1),
+        (
+            "memory_swap_limit_in_bytes",
+            r.memory_swap_limit_in_bytes,
+            -1,
+        ),
+    ] {
+        if value < minimum {
+            return Err(ConvertError::Invalid(format!(
+                "{name}: invalid value {value}"
+            )));
+        }
+    }
+    let specified = |v: i64| (v != 0).then_some(v);
     let text = |v: &str| (!v.is_empty()).then(|| v.to_owned());
     let cpu = Cpu {
-        shares: positive(r.cpu_shares).and_then(|v| u64::try_from(v).ok()),
-        quota: positive(r.cpu_quota),
-        period: positive(r.cpu_period).and_then(|v| u64::try_from(v).ok()),
+        shares: specified(r.cpu_shares).and_then(|v| u64::try_from(v).ok()),
+        quota: specified(r.cpu_quota),
+        period: specified(r.cpu_period).and_then(|v| u64::try_from(v).ok()),
         cpus: text(&r.cpuset_cpus),
         mems: text(&r.cpuset_mems),
     };
     let memory = Memory {
-        limit: positive(r.memory_limit_in_bytes),
-        swap: positive(r.memory_swap_limit_in_bytes),
+        limit: specified(r.memory_limit_in_bytes),
+        swap: specified(r.memory_swap_limit_in_bytes),
         ..Memory::default()
     };
-    let resources = Resources {
+    Ok(Resources {
         cpu: (cpu != Cpu::default()).then_some(cpu),
         memory: (memory != Memory::default()).then_some(memory),
         pids: None,
@@ -315,8 +342,31 @@ fn resources(config: &ContainerConfig) -> Result<Option<Resources>, ConvertError
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect(),
+    })
+}
+
+/// An update cannot change process-level settings or unsupported resource
+/// options. Zero hugepage limits are already satisfied without hugetlb.
+pub fn update_resources(
+    request: &UpdateContainerResourcesRequest,
+) -> Result<Resources, ConvertError> {
+    if request.windows.is_some() {
+        return Err(ConvertError::Unsupported("Windows resources".to_owned()));
+    }
+    if !request.annotations.is_empty() {
+        return Err(ConvertError::Unsupported(
+            "resource update annotations".to_owned(),
+        ));
+    }
+    let Some(linux) = &request.linux else {
+        return Ok(Resources::default());
     };
-    Ok((resources != Resources::default()).then_some(resources))
+    if linux.oom_score_adj != 0 {
+        return Err(ConvertError::Unsupported(
+            "oom_score_adj updates".to_owned(),
+        ));
+    }
+    linux_resources(linux)
 }
 
 /// `<cgroup_parent>/<id>`, as containerd with cgroupfs.

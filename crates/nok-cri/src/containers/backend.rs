@@ -6,7 +6,7 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::Command;
 
-use nok_runtime::config::Config;
+use nok_runtime::config::{Config, Resources};
 use nok_runtime::{Exit, Status};
 
 use super::convert::Prepared;
@@ -17,6 +17,12 @@ pub enum BackendError {
     NotFound(String),
     #[error("image {0} is not pulled")]
     NoImage(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("{0}")]
+    NotSupported(String),
+    #[error("{0}")]
+    Precondition(String),
     #[error("{0}")]
     Failed(String),
 }
@@ -54,6 +60,8 @@ pub trait Backend: Send + Sync + 'static {
     fn signal(&self, id: &str, signal: i32) -> Result<(), BackendError>;
     /// `None` when the runtime does not know `id`.
     fn state(&self, id: &str) -> Option<State>;
+    /// Updates a created or running container's resource limits.
+    fn update(&self, id: &str, resources: &Resources) -> Result<(), BackendError>;
     /// Reads the container cgroup statistics.
     fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError>;
     /// Kills and deletes the container and its root filesystem. A missing
@@ -116,6 +124,10 @@ impl Backend for NoContainers {
 
     fn state(&self, _id: &str) -> Option<State> {
         None
+    }
+
+    fn update(&self, id: &str, _resources: &Resources) -> Result<(), BackendError> {
+        Err(BackendError::NotFound(id.to_owned()))
     }
 
     fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError> {
