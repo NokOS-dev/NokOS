@@ -152,12 +152,12 @@ mod linux {
         Ok(())
     }
 
-    async fn check_container(
+    async fn start_container(
         client: &mut Grpc<Channel>,
         pod: &str,
-        sandbox: PodSandboxConfig,
+        sandbox: &PodSandboxConfig,
         image: ImageSpec,
-    ) -> Result<()> {
+    ) -> Result<String> {
         let container = ContainerConfig {
             metadata: Some(ContainerMetadata {
                 name: "sleeper".into(),
@@ -195,6 +195,17 @@ mod linux {
             },
         )
         .await?;
+
+        Ok(id)
+    }
+
+    async fn check_container(
+        client: &mut Grpc<Channel>,
+        pod: &str,
+        sandbox: PodSandboxConfig,
+        image: ImageSpec,
+    ) -> Result<()> {
+        let id = start_container(client, pod, &sandbox, image.clone()).await?;
 
         // Wait for the process to be charged CPU and memory. Compare the
         // CPU and memory in each RPC to kernel samples bracketing the call.
@@ -279,6 +290,7 @@ mod linux {
         }
 
         check_pod(client, pod, &sandbox, &id, &pod_cgroup, &cgroup).await?;
+        check_list_pods(client, pod, &sandbox, &id, image).await?;
 
         let _: StopContainerResponse = rpc(
             client,
@@ -352,8 +364,28 @@ mod linux {
             },
         )
         .await?;
-        let after = read_stats(pod_cgroup)?;
         let stats = response.stats.ok_or("no Pod stats")?;
+        check_pod_sample(
+            &stats,
+            pod,
+            sandbox,
+            id,
+            pod_cgroup,
+            container_cgroup,
+            (&before, &child_before),
+        )
+    }
+
+    fn check_pod_sample(
+        stats: &PodSandboxStats,
+        pod: &str,
+        sandbox: &PodSandboxConfig,
+        id: &str,
+        pod_cgroup: &Path,
+        container_cgroup: &Path,
+        (before, child_before): (&Stats, &Stats),
+    ) -> Result<()> {
+        let after = read_stats(pod_cgroup)?;
         let attributes = stats.attributes.as_ref().ok_or("no Pod attributes")?;
         let linux = stats.linux.as_ref().ok_or("no Linux Pod stats")?;
         let cpu = linux.cpu.as_ref().ok_or("no Pod CPU")?;
@@ -420,7 +452,173 @@ mod linux {
         let [child] = linux.containers.as_slice() else {
             return Err(format!("expected one running Pod container: {linux:?}").into());
         };
-        check_sample(child, id, container_cgroup, child_before)?;
+        check_sample(child, id, container_cgroup, *child_before)?;
+        Ok(())
+    }
+
+    async fn list_pods(
+        client: &mut Grpc<Channel>,
+        filter: Option<PodSandboxStatsFilter>,
+    ) -> Result<Vec<PodSandboxStats>> {
+        let response: ListPodSandboxStatsResponse = rpc(
+            client,
+            "/runtime.v1.RuntimeService/ListPodSandboxStats",
+            ListPodSandboxStatsRequest { filter },
+        )
+        .await?;
+        Ok(response.stats)
+    }
+
+    async fn check_list_pods(
+        client: &mut Grpc<Channel>,
+        pod: &str,
+        sandbox: &PodSandboxConfig,
+        id: &str,
+        image: ImageSpec,
+    ) -> Result<()> {
+        let mut other = sandbox.clone();
+        let metadata = other.metadata.as_mut().ok_or("no sandbox metadata")?;
+        metadata.name = "cri-stats-other".into();
+        metadata.uid = "cri-stats-other".into();
+        other.log_directory = "/var/log/pods/default_cri-stats-other_cri-stats-other".into();
+        other.labels.insert("tier".into(), "other".into());
+        let other_parent = "/cri-stats-other";
+        other.linux.as_mut().ok_or("no Linux config")?.cgroup_parent = other_parent.into();
+        let response: RunPodSandboxResponse = rpc(
+            client,
+            "/runtime.v1.RuntimeService/RunPodSandbox",
+            RunPodSandboxRequest {
+                config: Some(other.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let other_pod = response.pod_sandbox_id;
+        let other_id = start_container(client, &other_pod, &other, image).await?;
+        let root = Path::new("/sys/fs/cgroup");
+        let first_parent = root.join(POD_PARENT.trim_start_matches('/'));
+        let second_parent = root.join(other_parent.trim_start_matches('/'));
+        let first_child = first_parent.join(id);
+        let second_child = second_parent.join(&other_id);
+        loop {
+            let sample = read_stats(&second_child)?;
+            if sample.cpu.usage_usec > 0 && sample.memory.current > 0 {
+                break;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+        let filter = |id: &str, labels: &[(&str, &str)]| {
+            Some(PodSandboxStatsFilter {
+                id: id.into(),
+                label_selector: labels
+                    .iter()
+                    .map(|&(key, value)| (key.into(), value.into()))
+                    .collect(),
+            })
+        };
+        let cases = [
+            (None, vec![pod, other_pod.as_str()]),
+            (filter("", &[]), vec![pod, other_pod.as_str()]),
+            (filter(pod, &[]), vec![pod]),
+            (filter(&pod[..16], &[]), vec![pod]),
+            (
+                filter("", &[("pod-test", "stats")]),
+                vec![pod, other_pod.as_str()],
+            ),
+            (
+                filter("", &[("pod-test", "stats"), ("tier", "other")]),
+                vec![other_pod.as_str()],
+            ),
+            (
+                filter(&other_pod, &[("pod-test", "stats"), ("tier", "other")]),
+                vec![other_pod.as_str()],
+            ),
+            (filter(pod, &[("tier", "other")]), vec![]),
+            (
+                filter("", &[("pod-test", "wrong"), ("tier", "other")]),
+                vec![],
+            ),
+            (filter(&format!("{pod}0"), &[]), vec![]),
+        ];
+        for (filter, mut expected) in cases {
+            let first_before = (read_stats(&first_parent)?, read_stats(&first_child)?);
+            let second_before = (read_stats(&second_parent)?, read_stats(&second_child)?);
+            let stats = list_pods(client, filter.clone()).await?;
+            let ids = stats
+                .iter()
+                .map(|s| {
+                    s.attributes
+                        .as_ref()
+                        .map(|a| a.id.as_str())
+                        .ok_or("no Pod attributes")
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            expected.sort_unstable();
+            if ids != expected {
+                return Err(
+                    format!("Pod filter {filter:?}: expected {expected:?}, got {ids:?}").into(),
+                );
+            }
+            for (stats, selected) in stats.iter().zip(ids) {
+                if selected == pod {
+                    check_pod_sample(
+                        stats,
+                        pod,
+                        sandbox,
+                        id,
+                        &first_parent,
+                        &first_child,
+                        (&first_before.0, &first_before.1),
+                    )?;
+                } else {
+                    check_pod_sample(
+                        stats,
+                        &other_pod,
+                        &other,
+                        &other_id,
+                        &second_parent,
+                        &second_child,
+                        (&second_before.0, &second_before.1),
+                    )?;
+                }
+            }
+        }
+        let _: StopPodSandboxResponse = rpc(
+            client,
+            "/runtime.v1.RuntimeService/StopPodSandbox",
+            StopPodSandboxRequest {
+                pod_sandbox_id: other_pod.clone(),
+            },
+        )
+        .await?;
+        let stats = list_pods(client, filter(&other_pod, &[])).await?;
+        let [stopped] = stats.as_slice() else {
+            return Err(format!("expected one stopped sandbox: {stats:?}").into());
+        };
+        let linux = stopped.linux.as_ref().ok_or("no stopped Pod stats")?;
+        if stopped.attributes.as_ref().map(|a| a.id.as_str()) != Some(other_pod.as_str())
+            || !linux.containers.is_empty()
+            || linux
+                .process
+                .as_ref()
+                .and_then(|p| p.process_count.as_ref())
+                .map(|v| v.value)
+                != Some(0)
+        {
+            return Err(format!("unexpected stopped Pod stats: {stopped:?}").into());
+        }
+        let _: RemovePodSandboxResponse = rpc(
+            client,
+            "/runtime.v1.RuntimeService/RemovePodSandbox",
+            RemovePodSandboxRequest {
+                pod_sandbox_id: other_pod.clone(),
+            },
+        )
+        .await?;
+        if !list_pods(client, filter(&other_pod, &[])).await?.is_empty() {
+            return Err("removed sandbox remains in Pod stats".into());
+        }
+        println!("cri-stats: ListPodSandboxStats ok");
         Ok(())
     }
 

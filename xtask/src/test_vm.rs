@@ -532,6 +532,7 @@ const CASES: &[Case] = &[
             "cri-stats: ContainerStats ok",
             "cri-stats: ListContainerStats ok",
             "cri-stats: PodSandboxStats ok",
+            "cri-stats: ListPodSandboxStats ok",
             "cri-stats: all passed",
         ],
         end: None,
