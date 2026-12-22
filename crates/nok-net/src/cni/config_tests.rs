@@ -124,3 +124,26 @@ fn chooses_the_first_valid_file_by_name() {
     assert_eq!(choice.skipped[0].0, "05-broken.conflist");
     assert!(choose(&files[2..]).chosen.is_none());
 }
+
+#[test]
+fn single_and_list_configs_enforce_name_and_plugin_path_boundaries() {
+    for (name, valid) in [("a".repeat(128), true), ("a".repeat(129), false)] {
+        let single = serde_json::json!({"name": name, "cniVersion": "1.1.0", "type": "bridge"});
+        let list = serde_json::json!({"name": name, "cniVersion": "1.1.0", "plugins": [{"type": "bridge"}]});
+        assert_eq!(
+            parse_single(&serde_json::to_vec(&single).unwrap()).is_ok(),
+            valid
+        );
+        assert_eq!(
+            parse_list(&serde_json::to_vec(&list).unwrap()).is_ok(),
+            valid
+        );
+    }
+    for kind in [".", "..", "/bin/sh", "a\0b"] {
+        let single = serde_json::json!({"name": "n", "cniVersion": "1.1.0", "type": kind});
+        assert!(matches!(
+            parse_single(&serde_json::to_vec(&single).unwrap()),
+            Err(ConfigError::Kind(_))
+        ));
+    }
+}

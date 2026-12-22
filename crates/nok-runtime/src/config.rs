@@ -520,7 +520,10 @@ impl Config {
             ("linux.maskedPaths", &self.linux.masked_paths),
             ("linux.readonlyPaths", &self.linux.readonly_paths),
         ] {
-            if let Some(bad) = paths.iter().find(|p| !clean_absolute(p) || *p == "/") {
+            if let Some(bad) = paths
+                .iter()
+                .find(|p| !clean_absolute(p) || Path::new(p) == Path::new("/"))
+            {
                 return Err(ConfigError::Path {
                     field,
                     path: bad.clone(),
@@ -646,7 +649,7 @@ impl Mount {
     }
 
     fn check(&self) -> Result<(), ConfigError> {
-        if !clean_absolute(&self.destination) || self.destination == "/" {
+        if !clean_absolute(&self.destination) || Path::new(&self.destination) == Path::new("/") {
             return Err(self.fail("destination must be an absolute path below /, without .."));
         }
         let options = self.options()?;

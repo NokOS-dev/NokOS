@@ -41,6 +41,9 @@ pub const LANES: &[&[&str]] = &[
         "cni_config",
         "cni_result",
         "spdy_frame",
+        "cri_container",
+        "cri_sandbox",
+        "cri_resources",
     ],
 ];
 

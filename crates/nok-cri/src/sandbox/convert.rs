@@ -293,4 +293,23 @@ mod tests {
         }
         assert!(matches!(convert(&sysctl, ""), Err(ConvertError::Sysctl(_))));
     }
+    #[test]
+    fn cgroup_parent_length_and_unknown_namespace_mode() {
+        let mut pod = config(None);
+        for (len, valid) in [(4096, true), (4097, false)] {
+            pod.linux.as_mut().unwrap().cgroup_parent = format!("/{}", "a".repeat(len - 1));
+            assert_eq!(convert(&pod, "").is_ok(), valid);
+        }
+
+        let mut unknown = options(
+            NamespaceMode::Pod,
+            NamespaceMode::Pod,
+            NamespaceMode::Container,
+        );
+        unknown.network = i32::MAX;
+        assert!(matches!(
+            convert(&config(Some(unknown)), ""),
+            Err(ConvertError::Mode("unknown", "network"))
+        ));
+    }
 }

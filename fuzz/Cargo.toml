@@ -15,11 +15,13 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 nok-common = { path = "../crates/nok-common" }
 nok-config = { path = "../crates/nok-config" }
-# SPDY frames of the streaming server (WBS 3.11).
+# CRI requests and SPDY frames (WBS 3.13, 3.11).
 nok-cri = { path = "../crates/nok-cri" }
 nok-image = { path = "../crates/nok-image" }
 nok-net = { path = "../crates/nok-net" }
 nok-runtime = { path = "../crates/nok-runtime" }
+# Decode the same protobuf messages as the CRI server; already in Cargo.lock.
+prost = { version = "0.14", default-features = false, features = ["derive", "std"] }
 # The version the workspace uses; reads back what the CNI targets write.
 serde_json = "1"
 
@@ -123,6 +125,27 @@ bench = false
 [[bin]]
 name = "spdy_frame"
 path = "fuzz_targets/spdy_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cri_container"
+path = "fuzz_targets/cri_container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cri_sandbox"
+path = "fuzz_targets/cri_sandbox.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cri_resources"
+path = "fuzz_targets/cri_resources.rs"
 test = false
 doc = false
 bench = false

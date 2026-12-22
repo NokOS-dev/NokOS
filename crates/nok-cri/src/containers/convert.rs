@@ -369,6 +369,24 @@ pub fn update_resources(
     linux_resources(linux)
 }
 
+/// `<log_directory>/<log_path>`; kubelet's part must stay below the
+/// directory. `None` when kubelet asks for no log.
+pub fn log_path(directory: &str, path: &str) -> Result<Option<PathBuf>, ConvertError> {
+    if directory.is_empty() || path.is_empty() {
+        return Ok(None);
+    }
+    let absolute = format!("/{path}");
+    let inside = !path.starts_with('/')
+        && clean_absolute(&absolute)
+        && Path::new(&absolute) != Path::new("/");
+    if !clean_absolute(directory) || !inside {
+        return Err(ConvertError::Invalid(format!(
+            "log path {directory:?} + {path:?} must stay below the log directory"
+        )));
+    }
+    Ok(Some(Path::new(directory).join(path)))
+}
+
 /// `<cgroup_parent>/<id>`, as containerd with cgroupfs.
 fn cgroups_path(parent: &str, id: &str) -> Option<String> {
     let parent = parent.trim_end_matches('/');

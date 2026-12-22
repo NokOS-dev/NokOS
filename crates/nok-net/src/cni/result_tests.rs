@@ -112,3 +112,47 @@ fn reads_plugin_errors() {
     assert!(parse_error(b"panic: runtime error").is_none());
     assert!(parse_error(br#"{"msg":"no code"}"#).is_none());
 }
+
+#[test]
+fn repeated_nonadjacent_pod_ips_keep_first_occurrence_per_family() {
+    let text = br#"{"cniVersion":"1.1.0","ips":[
+        {"address":"fd00::1/128"}, {"address":"10.0.0.1/32"},
+        {"address":"fd00::2/128"}, {"address":"10.0.0.2/32"},
+        {"address":"fd00::1/128"}, {"address":"10.0.0.1/32"}]}"#;
+    let result = parse_result(text).unwrap();
+    assert_eq!(
+        result.pod_ips(),
+        [ip("10.0.0.1"), ip("10.0.0.2"), ip("fd00::1"), ip("fd00::2")]
+    );
+}
+
+#[test]
+fn route_prefixes_and_interface_indices_at_boundaries() {
+    let text = br#"{"cniVersion":"1.1.0","interfaces":[{"name":"eth0"}],
+        "ips":[{"address":"10.0.0.5/32","interface":0},{"address":"fd00::5/128","interface":null}],
+        "routes":[{"dst":"0.0.0.0/0"},{"dst":"::/0"},{"dst":"fd00::1/128"}]}"#;
+    let result = parse_result(text).unwrap();
+    assert_eq!(result.ips[0].interface, Some(0));
+    assert_eq!(result.ips[1].interface, None);
+    assert_eq!(
+        result.routes.iter().map(|r| r.prefix).collect::<Vec<_>>(),
+        [0, 0, 128]
+    );
+    for index in ["1", "0.5", "18446744073709551615"] {
+        let text = format!(
+            r#"{{"cniVersion":"1.1.0","interfaces":[{{"name":"eth0"}}],
+            "ips":[{{"address":"10.0.0.5/32","interface":{index}}}]}}"#
+        );
+        assert!(matches!(
+            parse_result(text.as_bytes()),
+            Err(ResultError::Field("ip interface"))
+        ));
+    }
+    for dst in ["0.0.0.0/33", "::/129"] {
+        let text = format!(r#"{{"cniVersion":"1.1.0","routes":[{{"dst":"{dst}"}}]}}"#);
+        assert!(matches!(
+            parse_result(text.as_bytes()),
+            Err(ResultError::Field("route dst"))
+        ));
+    }
+}

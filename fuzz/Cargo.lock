@@ -610,6 +610,7 @@ dependencies = [
  "nok-image",
  "nok-net",
  "nok-runtime",
+ "prost",
  "ruzstd",
  "serde_json",
 ]

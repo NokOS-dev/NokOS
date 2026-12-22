@@ -10,6 +10,8 @@ use flate2::write::GzEncoder;
 use nok_common::init_proto::{
     Ended, ErrorCode, ExitRecord, ProcessId, Reply, Request, VERSION, encode_reply, encode_request,
 };
+use nok_cri::v1::{self, NamespaceMode};
+use prost::Message;
 use ruzstd::encoding::CompressionLevel;
 
 const SHA256: &str = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -281,6 +283,7 @@ fn cni_config() -> Vec<Vec<u8>> {
         r#"{"name":"cbr0","cniVersion":"0.3.1","plugins":[{"type":"flannel","delegate":{"hairpinMode":true,"isDefaultGateway":true}},{"type":"portmap","capabilities":{"portMappings":true}}]}"#,
         r#"{"name":"nok","cniVersion":"1.0.0","cniVersions":["1.0.0","1.1.0"],"disableCheck":"true","plugins":[{"type":"bridge","bridge":"cni0","ipam":{"type":"host-local","ranges":[[{"subnet":"10.88.0.0/16"}]]}}]}"#,
         r#"{"name":"single","cniVersion":"0.4.0","type":"bridge","bridge":"cni0"}"#,
+        r#"{"name":"n","cniVersions":["0.4.0","1.1.0","9.0.0"],"plugins":[{"type":"portmap","capabilities":{"portMappings":true,"bandwidth":false}}]}"#,
     ]
     .map(|s| s.as_bytes().to_vec())
     .to_vec()
@@ -291,6 +294,7 @@ fn cni_result() -> Vec<Vec<u8>> {
     [
         r#"{"cniVersion":"1.0.0","interfaces":[{"name":"cni0","mac":"aa:bb:cc:00:00:01"},{"name":"eth0","sandbox":"/run/netns/p"}],"ips":[{"address":"10.88.0.5/16","gateway":"10.88.0.1","interface":1}],"routes":[{"dst":"0.0.0.0/0","gw":"10.88.0.1"}],"dns":{"nameservers":["10.96.0.10"]}}"#,
         r#"{"cniVersion":"0.3.1","ips":[{"version":"6","address":"fd00::5/64"}]}"#,
+        r#"{"cniVersion":"1.1.0","interfaces":[{"name":"eth0","sandbox":"/p"}],"ips":[{"address":"fd00::1/128","interface":0},{"address":"10.0.0.1/32","interface":0},{"address":"fd00::2/128","interface":0},{"address":"fd00::1/128","interface":0}],"routes":[{"dst":"::/0"},{"dst":"10.0.0.1/32"}]}"#,
         r#"{"cniVersion":"1.0.0","code":7,"msg":"invalid config","details":"x"}"#,
     ]
     .map(|s| s.as_bytes().to_vec())
@@ -328,6 +332,220 @@ fn spdy_frame() -> Vec<Vec<u8>> {
     vec![connection]
 }
 
+/// Prost encodes the actual CreateContainer request. The first byte selects
+/// the request (0), passwd bytes (1) or group bytes (2).
+fn cri_container() -> Vec<Vec<u8>> {
+    let config = v1::ContainerConfig {
+        metadata: Some(v1::ContainerMetadata {
+            name: "app".into(),
+            attempt: 0,
+        }),
+        image: Some(v1::ImageSpec {
+            image: "nginx".into(),
+            ..Default::default()
+        }),
+        command: vec!["/bin/sh".into()],
+        args: vec!["-c".into(), "true".into()],
+        working_dir: "/srv".into(),
+        log_path: "app/0.log".into(),
+        envs: vec![v1::KeyValue {
+            key: "MODE".into(),
+            value: b"pod".to_vec(),
+        }],
+        mounts: vec![v1::Mount {
+            container_path: "/data".into(),
+            host_path: "/var/lib/data".into(),
+            readonly: true,
+            propagation: v1::MountPropagation::PropagationHostToContainer as i32,
+            ..Default::default()
+        }],
+        linux: Some(v1::LinuxContainerConfig {
+            resources: Some(v1::LinuxContainerResources {
+                cpu_shares: 1024,
+                cpu_period: 100_000,
+                cpu_quota: 20_000,
+                memory_limit_in_bytes: 64 << 20,
+                cpuset_cpus: "0-2,4".into(),
+                ..Default::default()
+            }),
+            security_context: Some(v1::LinuxContainerSecurityContext {
+                run_as_user: Some(v1::Int64Value { value: 1000 }),
+                supplemental_groups: vec![33, 1000, 33],
+                capabilities: Some(v1::Capability {
+                    add_capabilities: vec!["NET_BIND_SERVICE".into()],
+                    drop_capabilities: vec!["ALL".into()],
+                    ..Default::default()
+                }),
+                seccomp: Some(v1::SecurityProfile::default()),
+                masked_paths: vec!["/proc/kcore".into()],
+                readonly_paths: vec!["/proc/sys".into()],
+                ..Default::default()
+            }),
+        }),
+        ..Default::default()
+    };
+    let mut privileged = config.clone();
+    let security = privileged
+        .linux
+        .as_mut()
+        .unwrap()
+        .security_context
+        .as_mut()
+        .unwrap();
+    security.privileged = true;
+    security.run_as_user = None;
+    security.run_as_username = "app".into();
+    let mut bad = config.clone();
+    bad.log_path = ".".into();
+    bad.mounts[0].container_path = "/./".into();
+    let mut seeds: Vec<_> = [v1::ContainerConfig::default(), config, privileged, bad]
+        .into_iter()
+        .map(|config| {
+            let request = v1::CreateContainerRequest {
+                pod_sandbox_id: "s1".into(),
+                config: Some(config),
+                sandbox_config: Some(v1::PodSandboxConfig {
+                    dns_config: Some(v1::DnsConfig {
+                        servers: vec!["10.96.0.10".into()],
+                        searches: vec!["default.svc.cluster.local".into()],
+                        options: vec!["ndots:5".into()],
+                    }),
+                    ..Default::default()
+                }),
+            };
+            [&[0], request.encode_to_vec().as_slice()].concat()
+        })
+        .collect();
+    seeds.push(b"\x01bad line\napp:x:1000:1000::/:/bin/sh\r\n".to_vec());
+    seeds.push(b"\x02www:x:33:app,root\ncopy:x:33:app\napp:x:1000:app\n".to_vec());
+    seeds
+}
+
+/// Pod sandbox requests with ordinary and host namespaces, sysctls and ports.
+fn cri_sandbox() -> Vec<Vec<u8>> {
+    let config = v1::PodSandboxConfig {
+        metadata: Some(v1::PodSandboxMetadata {
+            name: "web".into(),
+            namespace: "default".into(),
+            uid: "u1".into(),
+            attempt: 1,
+        }),
+        hostname: "web".into(),
+        log_directory: "/var/log/pods/default_web_u1".into(),
+        linux: Some(v1::LinuxPodSandboxConfig {
+            cgroup_parent: "/kubepods/burstable/podu1".into(),
+            sysctls: [
+                ("net.ipv4.ip_unprivileged_port_start".into(), "0".into()),
+                ("kernel.shm_rmid_forced".into(), "1".into()),
+            ]
+            .into(),
+            security_context: Some(v1::LinuxSandboxSecurityContext {
+                namespace_options: Some(v1::NamespaceOption {
+                    pid: NamespaceMode::Container as i32,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        port_mappings: vec![
+            v1::PortMapping {
+                host_port: 8080,
+                container_port: 80,
+                ..Default::default()
+            },
+            v1::PortMapping {
+                host_port: 65535,
+                container_port: 65535,
+                protocol: v1::Protocol::Udp as i32,
+                ..Default::default()
+            },
+            v1::PortMapping {
+                host_port: 65536,
+                container_port: -1,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let mut host = config.clone();
+    let linux = host.linux.as_mut().unwrap();
+    linux.sysctls.clear();
+    let options = linux
+        .security_context
+        .as_mut()
+        .unwrap()
+        .namespace_options
+        .as_mut()
+        .unwrap();
+    options.network = NamespaceMode::Node as i32;
+    options.ipc = NamespaceMode::Node as i32;
+    options.pid = NamespaceMode::Node as i32;
+    let mut bad = config.clone();
+    bad.linux.as_mut().unwrap().cgroup_parent = "/kubepods/../escape".into();
+    [v1::PodSandboxConfig::default(), config, host, bad]
+        .into_iter()
+        .map(|config| {
+            v1::RunPodSandboxRequest {
+                config: Some(config),
+                runtime_handler: String::new(),
+            }
+            .encode_to_vec()
+        })
+        .collect()
+}
+
+/// Partial resource updates, unlimited, and invalid signed limits.
+fn cri_resources() -> Vec<Vec<u8>> {
+    let cases = [
+        v1::LinuxContainerResources::default(),
+        v1::LinuxContainerResources {
+            cpu_quota: -1,
+            memory_limit_in_bytes: -1,
+            memory_swap_limit_in_bytes: -1,
+            ..Default::default()
+        },
+        v1::LinuxContainerResources {
+            cpu_shares: 1024,
+            cpu_period: 100_000,
+            cpu_quota: 1000,
+            memory_limit_in_bytes: 64 << 20,
+            memory_swap_limit_in_bytes: 128 << 20,
+            cpuset_cpus: "0-3,6".into(),
+            cpuset_mems: "0".into(),
+            unified: [("memory.high".into(), "33554432".into())].into(),
+            ..Default::default()
+        },
+        v1::LinuxContainerResources {
+            memory_swap_limit_in_bytes: i64::MAX,
+            ..Default::default()
+        },
+        v1::LinuxContainerResources {
+            cpu_shares: i64::MAX,
+            cpu_quota: i64::MIN,
+            ..Default::default()
+        },
+        v1::LinuxContainerResources {
+            hugepage_limits: vec![v1::HugepageLimit {
+                page_size: "2MB".into(),
+                limit: 1,
+            }],
+            ..Default::default()
+        },
+    ];
+    cases
+        .into_iter()
+        .map(|linux| {
+            v1::UpdateContainerResourcesRequest {
+                container_id: "c1".into(),
+                linux: Some(linux),
+                ..Default::default()
+            }
+            .encode_to_vec()
+        })
+        .collect()
+}
+
 fn write(dir: &Path, target: &str, seeds: Vec<Vec<u8>>) -> io::Result<()> {
     let dir = dir.join(target);
     fs::create_dir_all(&dir)?;
@@ -356,5 +574,8 @@ fn main() -> io::Result<()> {
     write(dir, "cni_config", cni_config())?;
     write(dir, "cni_result", cni_result())?;
     write(dir, "spdy_frame", spdy_frame())?;
+    write(dir, "cri_container", cri_container())?;
+    write(dir, "cri_sandbox", cri_sandbox())?;
+    write(dir, "cri_resources", cri_resources())?;
     Ok(())
 }
