@@ -10,19 +10,28 @@ use crate::v1::{
     ContainerMetadata, ContainerStateValue, DnsConfig, ImageSpec, Mount, PodSandboxMetadata,
 };
 
+type StatsPause = (Arc<tokio::sync::Notify>, std::sync::mpsc::Receiver<()>);
+
 /// Sandboxes as directories only.
 #[derive(Debug)]
-struct Sandboxes(PathBuf);
+struct Sandboxes {
+    root: PathBuf,
+    pause_stats: Mutex<Option<StatsPause>>,
+}
 
 impl crate::sandbox::Backend for Sandboxes {
     fn create(&self, id: &str, _spec: &SandboxSpec) -> Result<(), String> {
-        fs::create_dir_all(self.0.join(id)).map_err(|e| e.to_string())
+        fs::create_dir_all(self.root.join(id)).map_err(|e| e.to_string())
     }
 
     fn stats(&self, parent: &str) -> Result<nok_runtime::cgroup::Stats, String> {
         use nok_runtime::cgroup::{
             CpuStats, MemoryStats, PidsStats, Pressure, PressureLine, Stats,
         };
+        if let Some((entered, resume)) = self.pause_stats.lock().unwrap().take() {
+            entered.notify_one();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         if parent != "/kubepods/test" {
             return Err("Pod cgroup read failed".into());
         }
@@ -55,7 +64,7 @@ impl crate::sandbox::Backend for Sandboxes {
     }
 
     fn remove(&self, id: &str) -> Result<(), String> {
-        let _ = fs::remove_dir_all(self.0.join(id));
+        let _ = fs::remove_dir_all(self.root.join(id));
         Ok(())
     }
 }
@@ -182,6 +191,7 @@ impl Backend for Fake {
 struct Setup {
     dir: PathBuf,
     fake: Arc<Fake>,
+    sandboxes: Arc<Sandboxes>,
     pods: Arc<Pods>,
     containers: Arc<Containers>,
     sandbox: String,
@@ -202,7 +212,11 @@ async fn setup_with_parent(name: &str, fake: Fake, parent: &str) -> Setup {
     let _ = fs::remove_dir_all(&dir);
     let sandboxes = dir.join("sandboxes");
     fs::create_dir_all(&sandboxes).unwrap();
-    let pods = Arc::new(Pods::open(&sandboxes, Arc::new(Sandboxes(sandboxes.clone()))).unwrap());
+    let backend = Arc::new(Sandboxes {
+        root: sandboxes.clone(),
+        pause_stats: Mutex::new(None),
+    });
+    let pods = Arc::new(Pods::open(&sandboxes, backend.clone()).unwrap());
     let sandbox_config = PodSandboxConfig {
         metadata: Some(PodSandboxMetadata {
             name: "web".into(),
@@ -227,6 +241,7 @@ async fn setup_with_parent(name: &str, fake: Fake, parent: &str) -> Setup {
     Setup {
         dir,
         fake,
+        sandboxes: backend,
         pods,
         containers,
         sandbox,
@@ -911,4 +926,223 @@ async fn pod_stats_handles_absent_parent_and_collection_errors() {
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
     assert_eq!(error.message(), "cgroup read failed");
+}
+
+async fn add_stats_pod(pods: &Pods, name: &str, parent: &str) -> String {
+    pods.run(
+        &PodSandboxConfig {
+            metadata: Some(PodSandboxMetadata {
+                name: name.into(),
+                uid: name.into(),
+                namespace: "default".into(),
+                attempt: 0,
+            }),
+            labels: [("app".into(), "web".into()), ("tier".into(), name.into())].into(),
+            linux: Some(crate::v1::LinuxPodSandboxConfig {
+                cgroup_parent: parent.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        "",
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn list_pod_stats_filters_all_sandbox_states_and_reuses_collection() {
+    use crate::v1::{
+        ListPodSandboxStatsRequest, PodSandboxStatsFilter, runtime_service_server::RuntimeService,
+    };
+
+    let s = setup_with_parent("list-pod-stats", Fake::default(), "/kubepods/test").await;
+    let stopped = add_stats_pod(&s.pods, "stopped", "").await;
+    let other = add_stats_pod(&s.pods, "other", "/kubepods/test").await;
+    s.pods.stop(&stopped).await.unwrap();
+    let running = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&running).await.unwrap();
+    let foreign = s
+        .containers
+        .create(&other, &config("foreign", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&foreign).await.unwrap();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let filter = |id: &str, labels: &[(&str, &str)]| {
+        Some(PodSandboxStatsFilter {
+            id: id.into(),
+            label_selector: labels.iter().map(|&(k, v)| (k.into(), v.into())).collect(),
+        })
+    };
+    let cases = [
+        (None, vec![&s.sandbox, &stopped, &other]),
+        (filter("", &[]), vec![&s.sandbox, &stopped, &other]),
+        (filter(&s.sandbox, &[]), vec![&s.sandbox]),
+        (filter(&s.sandbox[..16], &[]), vec![&s.sandbox]),
+        (
+            filter("", &[("app", "web")]),
+            vec![&s.sandbox, &stopped, &other],
+        ),
+        (
+            filter("", &[("app", "web"), ("tier", "stopped")]),
+            vec![&stopped],
+        ),
+        (
+            filter(&other, &[("app", "web"), ("tier", "other")]),
+            vec![&other],
+        ),
+        (filter(&s.sandbox, &[("tier", "other")]), vec![]),
+        (filter("", &[("app", "wrong"), ("tier", "other")]), vec![]),
+        (filter("", &[("absent", "")]), vec![]),
+        (filter("missing", &[]), vec![]),
+    ];
+    for (filter, mut expected) in cases {
+        let result = runtime
+            .list_pod_sandbox_stats(tonic::Request::new(ListPodSandboxStatsRequest {
+                filter: filter.clone(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        expected.sort();
+        assert_eq!(
+            result
+                .stats
+                .iter()
+                .map(|s| &s.attributes.as_ref().unwrap().id)
+                .collect::<Vec<_>>(),
+            expected,
+            "filter: {filter:?}"
+        );
+        for stats in result.stats {
+            let attributes = stats.attributes.unwrap();
+            let record = s.pods.status(&attributes.id).unwrap();
+            assert_eq!(attributes.metadata.unwrap(), record.metadata());
+            assert_eq!(
+                attributes.labels,
+                record.labels.into_iter().collect::<HashMap<_, _>>()
+            );
+            assert_eq!(
+                attributes.annotations,
+                record.annotations.into_iter().collect::<HashMap<_, _>>()
+            );
+            assert!(stats.windows.is_none());
+            let linux = stats.linux.unwrap();
+            assert!(linux.network.is_none() && linux.io.is_none());
+            if attributes.id == stopped {
+                assert!(linux.cpu.is_none() && linux.memory.is_none() && linux.process.is_none());
+                assert!(linux.containers.is_empty());
+            } else {
+                let cpu = linux.cpu.unwrap();
+                let memory = linux.memory.unwrap();
+                let process = linux.process.unwrap();
+                assert!(cpu.timestamp > 0);
+                assert_eq!(cpu.timestamp, memory.timestamp);
+                assert_eq!(cpu.timestamp, process.timestamp);
+                assert_eq!(cpu.usage_core_nano_seconds.unwrap().value, 500_000);
+                assert_eq!(memory.working_set_bytes.unwrap().value, 2600);
+                assert_eq!(process.process_count.unwrap().value, 7);
+                let [container] = linux.containers.as_slice() else {
+                    panic!("expected one running container");
+                };
+                let expected = if attributes.id == s.sandbox {
+                    &running
+                } else {
+                    &foreign
+                };
+                assert_eq!(&container.attributes.as_ref().unwrap().id, expected);
+                assert_eq!(
+                    container
+                        .cpu
+                        .as_ref()
+                        .unwrap()
+                        .usage_core_nano_seconds
+                        .as_ref()
+                        .unwrap()
+                        .value,
+                    123_000
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn list_pod_stats_propagates_only_matching_read_errors() {
+    use crate::v1::{
+        ListPodSandboxStatsRequest, PodSandboxStatsFilter, runtime_service_server::RuntimeService,
+    };
+    for (parent, fail_container, message) in [
+        ("/kubepods/missing", false, "Pod cgroup read failed"),
+        ("/kubepods/test", true, "cgroup read failed"),
+    ] {
+        let s = setup_with_parent(
+            "list-pod-error",
+            Fake {
+                fail_stats: fail_container,
+                ..Default::default()
+            },
+            parent,
+        )
+        .await;
+        let healthy = add_stats_pod(&s.pods, "healthy", "").await;
+        let id = s
+            .containers
+            .create(&s.sandbox, &config("app", "nginx"), None)
+            .await
+            .unwrap();
+        s.containers.start(&id).await.unwrap();
+        let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+        let response = runtime
+            .list_pod_sandbox_stats(tonic::Request::new(ListPodSandboxStatsRequest {
+                filter: Some(PodSandboxStatsFilter {
+                    id: healthy.clone(),
+                    ..Default::default()
+                }),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(response.stats.len(), 1);
+        assert_eq!(response.stats[0].attributes.as_ref().unwrap().id, healthy);
+        let error = runtime
+            .list_pod_sandbox_stats(tonic::Request::new(ListPodSandboxStatsRequest::default()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(error.message().contains(message));
+    }
+}
+
+#[tokio::test]
+async fn list_pod_stats_skips_sandbox_removed_during_collection() {
+    use crate::v1::{ListPodSandboxStatsRequest, runtime_service_server::RuntimeService};
+    // Both a successful read and a read failure must be discarded once removal
+    // is confirmed. The other sandbox remains in the result.
+    for parent in ["/kubepods/test", "/kubepods/missing"] {
+        let s = setup_with_parent("list-pod-race", Fake::default(), parent).await;
+        let kept = add_stats_pod(&s.pods, "kept", "").await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (resume, paused) = std::sync::mpsc::channel();
+        *s.sandboxes.pause_stats.lock().unwrap() = Some((entered.clone(), paused));
+        let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+        let list = tokio::spawn(async move {
+            runtime
+                .list_pod_sandbox_stats(tonic::Request::new(ListPodSandboxStatsRequest::default()))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        s.pods.remove(&s.sandbox).await.unwrap();
+        resume.send(()).unwrap();
+        let response = list.await.unwrap().unwrap().into_inner();
+        assert_eq!(response.stats.len(), 1);
+        assert_eq!(response.stats[0].attributes.as_ref().unwrap().id, kept);
+    }
 }
