@@ -763,7 +763,7 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
 - **이미지 바꾸기:** `test_images.rs`의 태그와 인덱스 다이제스트를 고칩니다. 다이제스트는 `docker buildx imagetools inspect <이미지>:<태그>`의 `Digest`(인덱스)입니다. 다음 서버 실행이 한 번 받습니다. 노트북에서는 이미지를 받지 않습니다.
 - **시간:** `apps` 부팅은 약 40초입니다(첫 실행 KVM 49779945727에서 37초). 이미지를 처음 받는 시간은 따로 듭니다.
 
-### 퍼징 (WBS 2.7)
+### 퍼징 (WBS 2.7, 3.13)
 
 외부 입력을 읽는 해석기를 cargo-fuzz(libFuzzer)로 퍼징합니다(#77).
 
@@ -782,6 +782,11 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
 | `cgroup_stats` | `cgroup::parse::{value, keyed, pressure}` | 입력·줄 수 한도 |
 | `machine_config` | `nok_config::schema::parse` | 호스트 이름 규칙, 시간 서버 3개 이하 |
 | `cri_log` | `nok_runtime::log::entry::{parse, split}` | 나눈 항목을 다시 읽으면 원래 출력, 항목 길이 한도 |
+| `cni_config` | `parse_list`, `parse_single`, `stdin` | 캐시·플러그인 이름, 지원 버전, prevResult 및 capability 전달 |
+| `cni_result` | `parse_result`, `parse_error`, `pod_ips` | IP·라우트 접두사, 인터페이스 인덱스, 중복 제거·IPv4 우선, 원본 JSON 보존 |
+| `cri_container` | `CreateContainerRequest::decode`, `containers::convert::convert`, `resolv_conf`, `log_path` | 고정된 이미지·샌드박스 입력에서 로그·마운트 경로, UID/GID·보조 그룹, stop signal, namespace·cgroup 및 seccomp 불변 조건. passwd/group 입력도 변환 |
+| `cri_sandbox` | `RunPodSandboxRequest::decode`, `sandbox::convert::convert` | metadata, namespace·hostname·sysctl 소유, cgroup 경로, 호스트 포트 |
+| `cri_resources` | `UpdateContainerResourcesRequest::decode`, `update_resources` | 지원하지 않는 요청 거부, 0(생략)·-1(무제한)·부분 갱신·unified 보존 |
 | `spdy_frame` | `nok_cri::streaming::spdy::{frame, zlib}` (연결의 바이트를 프레임 단위로, 헤더 블록은 zlib 하나로) | DATA는 다시 써도 같은 프레임, 페이로드·헤더 블록·헤더 개수 한도 |
 
 ```sh
@@ -791,7 +796,8 @@ cargo xtask builder run --fuzz cargo xtask fuzz run --seconds 30 unpack # 대상
 cargo xtask builder run --fuzz cargo xtask fuzz cmin                    # 말뭉치 줄이기
 ```
 
-- **동시 실행:** `run`은 대상을 7칸으로 나눠 동시에 돌립니다. 이미지 파서 6개(`reference`~`unpack`)는 칸 하나씩, 나머지 셋은 한 칸에서 시간을 나눕니다. 프로세스마다 메모리 1 GiB, 입력 하나 30초, 입력 길이는 `unpack` 1 MiB, 나머지 64 KiB까지입니다.
+- **동시 실행:** `run`은 대상을 7칸으로 나눠 동시에 돌립니다. 이미지 파서 6개(`reference`~`unpack`)는 칸 하나씩, 나머지 10개는 한 칸에서 시간을 나눕니다(일반 CI 60초 설정에서는 각 6초). 프로세스마다 메모리 1 GiB, 입력 하나 30초, 입력 길이는 `unpack` 1 MiB, 나머지 64 KiB까지입니다.
+- **CRI 범위:** 실제 gRPC 메시지와 같은 protobuf 바이트를 prost로 읽습니다. 컨테이너 대상은 첫 바이트(3으로 나눈 나머지)로 CreateContainer 요청·passwd·group 입력을 선택합니다. 순수 변환만 실행하며 파일을 만들거나 namespace·cgroup·CNI 플러그인을 실행하지 않습니다. 자원 갱신에서 현재 커널 값과 합쳐 쓰는 계획, 실제 쓰기·롤백 및 CRI RPC 상태 검사 등은 별도 단위·VM 시험 범위입니다. CI의 짧은 퍼징은 시작 말뭉치와 무충돌 여부를 확인하는 스모크 검사입니다. 필요하면 새 대상별로 시간을 지정해 더 실행합니다.
 - **초기 말뭉치:** `fuzz/examples/seeds.rs`가 시험 fixture와 작은 예(tar는 세 가지 압축)를 `target/fuzz/seeds/`에 만듭니다.
 - **결과:** `target/fuzz/corpus/`(쌓인 말뭉치), `target/fuzz/logs/`, `target/fuzz/summary.md`. 충돌한 입력은 `fuzz/artifacts/<대상>/`에 남습니다.
 - **재현:** `cargo xtask builder run --fuzz bash`로 들어가 `cargo +nightly-2026-12-01 fuzz run --fuzz-dir fuzz <대상> fuzz/artifacts/<대상>/crash-…` (날짜는 `fuzz/rust-toolchain.toml`의 것)
