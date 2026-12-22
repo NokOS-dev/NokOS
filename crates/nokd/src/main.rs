@@ -287,7 +287,7 @@ struct NodeStart {
     /// `None` when not started by nok-init: a nokd started by hand leaves
     /// `/var/lib/nok` alone.
     runtime: Option<nok_runtime::Runtime>,
-    found: Vec<nok_runtime::Container>,
+    found: Vec<nokd::supervision::Recovered>,
 }
 
 #[cfg(not(target_os = "linux"))]

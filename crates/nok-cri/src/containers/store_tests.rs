@@ -80,6 +80,8 @@ struct Fake {
     fail_stats: bool,
     fail_update: bool,
     updates: Mutex<Vec<(String, nok_runtime::config::Resources)>>,
+    fail_reopen: bool,
+    reopened: Mutex<Vec<String>>,
     vanish_on_stats: Mutex<Option<String>>,
 }
 
@@ -203,6 +205,22 @@ impl Backend for Fake {
             },
             ..Default::default()
         })
+    }
+
+    fn reopen_log(&self, id: &str) -> Result<(), BackendError> {
+        let state = self
+            .state(id)
+            .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
+        if state.status != nok_runtime::Status::Running {
+            return Err(BackendError::Precondition(
+                "container is not running".into(),
+            ));
+        }
+        if self.fail_reopen {
+            return Err(BackendError::Failed("reopen failed".into()));
+        }
+        self.reopened.lock().unwrap().push(id.to_owned());
+        Ok(())
     }
 
     fn remove(&self, id: &str) -> Result<(), BackendError> {
@@ -1266,3 +1284,4 @@ async fn update_resources_rpc_checks_id_state_and_backend_errors() {
         tonic::Code::Internal
     );
 }
+
