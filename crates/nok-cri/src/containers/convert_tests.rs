@@ -268,3 +268,96 @@ fn signals_by_name_and_number() {
         assert!(signal(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn update_resource_conversion_preserves_unlimited_and_omitted_values() {
+    let request = |linux| UpdateContainerResourcesRequest {
+        linux: Some(linux),
+        ..Default::default()
+    };
+    assert_eq!(
+        update_resources(&request(LinuxContainerResources::default())).unwrap(),
+        Resources::default()
+    );
+    let r = update_resources(&request(LinuxContainerResources {
+        cpu_quota: -1,
+        memory_limit_in_bytes: -1,
+        memory_swap_limit_in_bytes: -1,
+        ..Default::default()
+    }))
+    .unwrap();
+    assert_eq!(
+        r.cpu.unwrap(),
+        Cpu {
+            quota: Some(-1),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        r.memory.unwrap(),
+        Memory {
+            limit: Some(-1),
+            swap: Some(-1),
+            ..Default::default()
+        }
+    );
+    for linux in [
+        LinuxContainerResources {
+            cpu_period: -1,
+            ..Default::default()
+        },
+        LinuxContainerResources {
+            cpu_shares: -1,
+            ..Default::default()
+        },
+        LinuxContainerResources {
+            cpu_quota: -2,
+            ..Default::default()
+        },
+        LinuxContainerResources {
+            memory_limit_in_bytes: -2,
+            ..Default::default()
+        },
+        LinuxContainerResources {
+            memory_swap_limit_in_bytes: -2,
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            update_resources(&request(linux)),
+            Err(ConvertError::Invalid(_))
+        ));
+    }
+    for linux in [
+        LinuxContainerResources {
+            oom_score_adj: 1,
+            ..Default::default()
+        },
+        LinuxContainerResources {
+            hugepage_limits: vec![HugepageLimit {
+                page_size: "2MB".into(),
+                limit: 1,
+            }],
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            update_resources(&request(linux)),
+            Err(ConvertError::Unsupported(_))
+        ));
+    }
+    assert!(
+        update_resources(&UpdateContainerResourcesRequest {
+            windows: Some(Default::default()),
+            ..Default::default()
+        })
+        .is_err()
+    );
+    assert!(
+        update_resources(&UpdateContainerResourcesRequest {
+            annotations: [("unknown".into(), "option".into())].into(),
+            ..Default::default()
+        })
+        .is_err()
+    );
+}

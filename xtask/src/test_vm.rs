@@ -531,6 +531,7 @@ const CASES: &[Case] = &[
         messages: &[
             "cri-stats: ContainerStats ok",
             "cri-stats: ListPodSandboxStats ok",
+            "cri-stats: UpdateContainerResources ok",
             "cri-stats: ListContainerStats ok",
             "cri-stats: PodSandboxStats ok",
             "cri-stats: all passed",
