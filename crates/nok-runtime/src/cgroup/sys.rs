@@ -6,6 +6,7 @@ use std::path::{Component, Path};
 
 use super::parse::{self, MAX_INPUT};
 use super::{CONTROLLERS, CpuStats, MemoryEvents, MemoryStats, PidsStats, Stats};
+use crate::config::Resources;
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -111,6 +112,129 @@ pub fn apply(cgroup: &Path, files: &[(String, String)]) -> io::Result<()> {
                 ));
             }
             Err(e) => return Err(io::Error::new(e.kind(), format!("{name} = {value}: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+/// Plans a partial update from the current kernel values, then applies it.
+/// Snapshot all targeted files before changing any of them. On a failed
+/// write restore earlier writes in reverse order. A memory limit reduction
+/// can reclaim memory or kill processes, so it goes last.
+pub fn update(cgroup: &Path, resources: &Resources) -> io::Result<()> {
+    let mut resources = resources.clone();
+    if let Some(cpu) = &mut resources.cpu
+        && (cpu.quota.is_some() != cpu.period.is_some())
+    {
+        let path = cgroup.join("cpu.max");
+        let current = fs::read_to_string(&path)?;
+        let fields: Vec<_> = current.split_whitespace().collect();
+        let [quota, period] = fields.as_slice() else {
+            return Err(invalid(format!("invalid cpu.max: {current:?}")));
+        };
+        if cpu.quota.is_none() {
+            cpu.quota = Some(if *quota == "max" {
+                -1
+            } else {
+                quota
+                    .parse()
+                    .map_err(|_| invalid("invalid cpu.max quota".into()))?
+            });
+        }
+        if cpu.period.is_none() {
+            cpu.period = Some(
+                period
+                    .parse()
+                    .map_err(|_| invalid("invalid cpu.max period".into()))?,
+            );
+        }
+    }
+    let mut implied_memory_limit = false;
+    if let Some(memory) = &mut resources.memory
+        && memory.swap.is_some_and(|swap| swap > 0)
+        && memory.limit.is_none()
+    {
+        memory.limit = Some(match value(cgroup, "memory.max")? {
+            Some(limit) => {
+                i64::try_from(limit).map_err(|_| invalid("memory.max exceeds i64".into()))?
+            }
+            None => -1,
+        });
+        implied_memory_limit = true;
+    }
+    let mut files =
+        super::resource_files(Some(&resources), false).map_err(|e| invalid(e.to_string()))?;
+    // The current limit is used only for calculating swap.max.
+    if implied_memory_limit && !resources.unified.contains_key("memory.max") {
+        files.retain(|(name, _)| name != "memory.max");
+    }
+    apply_update(cgroup, files)
+}
+
+fn apply_update(cgroup: &Path, mut files: Vec<(String, String)>) -> io::Result<()> {
+    // These are settings whose read value can be written back. Command
+    // files (e.g. memory.reclaim, memory.peak) cannot be rolled back.
+    for (name, _) in &files {
+        if !matches!(
+            name.as_str(),
+            "cpu.max"
+                | "cpu.weight"
+                | "cpu.max.burst"
+                | "cpuset.cpus"
+                | "cpuset.mems"
+                | "memory.max"
+                | "memory.low"
+                | "memory.high"
+                | "memory.min"
+                | "memory.swap.max"
+                | "memory.oom.group"
+                | "pids.max"
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("{name}: unsupported resource update"),
+            ));
+        }
+    }
+    files.sort_by_key(|(name, _)| name == "memory.max");
+    let mut changes = Vec::new();
+    for (name, value) in files {
+        let path = cgroup.join(&name);
+        let old = match fs::read_to_string(&path) {
+            Ok(old) => old.trim().to_owned(),
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && name == "memory.swap.max"
+                    && value == "0" =>
+            {
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("{name}: the kernel has no such cgroup file"),
+                ));
+            }
+            Err(e) => return Err(with_path(&path, e)),
+        };
+        if old != value {
+            changes.push((path, old, value));
+        }
+    }
+    for (index, (path, _, value)) in changes.iter().enumerate() {
+        if let Err(error) = write(path, value) {
+            let mut kind = error.kind();
+            let mut message = format!("{} = {value}: {error}", path.display());
+            for (path, old, _) in changes[..index].iter().rev() {
+                // An empty cpuset is represented as a newline, not zero bytes.
+                let old = if old.is_empty() { "\n" } else { old };
+                if let Err(error) = write(path, old) {
+                    kind = io::ErrorKind::Other;
+                    use std::fmt::Write as _;
+                    let _ = write!(message, "; rollback {}: {error}", path.display());
+                }
+            }
+            return Err(io::Error::new(kind, message));
         }
     }
     Ok(())
@@ -342,6 +466,73 @@ mod tests {
         assert!(!tree.0.join("memory.swap.max").exists());
         let err = apply(&tree.0, &files(&[("memory.swap.max", "max")])).unwrap_err();
         assert!(err.to_string().contains("no such cgroup file"), "{err}");
+    }
+
+    #[test]
+    fn update_preserves_unspecified_limits_and_validates_before_writing() {
+        use crate::config::{Cpu, Memory};
+        let tree = Tree::new("update");
+        for (name, value) in [
+            ("cpu.max", "50000 200000"),
+            ("cpu.weight", "100"),
+            ("memory.max", "67108864"),
+            ("memory.oom.group", "0"),
+        ] {
+            fs::write(tree.0.join(name), value).unwrap();
+        }
+        let read = |name| fs::read_to_string(tree.0.join(name)).unwrap();
+        update(&tree.0, &Resources::default()).unwrap();
+        update(
+            &tree.0,
+            &Resources {
+                cpu: Some(Cpu {
+                    quota: Some(-1),
+                    ..Default::default()
+                }),
+                memory: Some(Memory {
+                    swap: Some(67108864),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(read("cpu.max"), "max 200000");
+        assert_eq!(read("memory.max"), "67108864");
+        assert_eq!(read("memory.oom.group"), "0");
+        update(
+            &tree.0,
+            &Resources {
+                cpu: Some(Cpu {
+                    period: Some(100000),
+                    ..Default::default()
+                }),
+                memory: Some(Memory {
+                    limit: Some(-1),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(read("cpu.max"), "max 100000");
+        assert_eq!(read("memory.max"), "max");
+        for (name, value) in [
+            ("memory.reclaim", "1"),
+            ("pids.max", "10"),
+            ("../cpu.max", "1"),
+        ] {
+            let bad = Resources {
+                cpu: Some(Cpu {
+                    shares: Some(2048),
+                    ..Default::default()
+                }),
+                unified: [(name.to_owned(), value.to_owned())].into(),
+                ..Default::default()
+            };
+            assert!(update(&tree.0, &bad).is_err(), "{name}");
+            assert_eq!(read("cpu.weight"), "100");
+        }
     }
 
     #[test]

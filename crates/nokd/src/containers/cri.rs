@@ -16,7 +16,7 @@ use nok_cri::containers::{Backend, BackendError, State};
 use nok_image::config::parse_config;
 use nok_image::snapshot::Snapshotter;
 use nok_image::store::read_blob;
-use nok_runtime::config::Config;
+use nok_runtime::config::{Config, Resources};
 use nok_runtime::{Error as RunError, Status, Stdio};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::process::Signal;
@@ -242,6 +242,27 @@ impl Backend for Cri {
             oom_killed: c.oom_killed(),
             pid: state.pid,
         })
+    }
+
+    fn update(&self, id: &str, resources: &Resources) -> Result<(), BackendError> {
+        let node = &self.0;
+        let table = lock(&node.table);
+        let entry = table
+            .get(id)
+            .filter(|e| e.cri)
+            .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
+        node.runtime
+            .update(&entry.container, resources)
+            .map_err(|e| match &e {
+                RunError::Ended(_) => BackendError::Precondition(e.to_string()),
+                RunError::Config(_) => BackendError::Invalid(e.to_string()),
+                RunError::Io { source, .. } => match source.kind() {
+                    std::io::ErrorKind::InvalidInput => BackendError::Invalid(e.to_string()),
+                    std::io::ErrorKind::Unsupported => BackendError::NotSupported(e.to_string()),
+                    _ => BackendError::Failed(e.to_string()),
+                },
+                _ => BackendError::Failed(e.to_string()),
+            })
     }
 
     fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError> {

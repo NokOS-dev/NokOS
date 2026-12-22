@@ -199,6 +199,154 @@ mod linux {
         Ok(id)
     }
 
+    async fn update(
+        client: &mut Grpc<Channel>,
+        id: &str,
+        linux: LinuxContainerResources,
+    ) -> std::result::Result<UpdateContainerResourcesResponse, Status> {
+        rpc(
+            client,
+            "/runtime.v1.RuntimeService/UpdateContainerResources",
+            UpdateContainerResourcesRequest {
+                container_id: id.into(),
+                linux: Some(linux),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    fn expect_limits(cgroup: &Path, expected: &[(&str, &str)]) -> Result<()> {
+        for (name, value) in expected {
+            let actual = std::fs::read_to_string(cgroup.join(name))?;
+            if actual.trim() != *value {
+                return Err(format!("{name}: expected {value}, got {actual:?}").into());
+            }
+            println!("cri-stats: {name} = {value}");
+        }
+        Ok(())
+    }
+
+    async fn check_update(client: &mut Grpc<Channel>, id: &str, cgroup: &Path) -> Result<()> {
+        expect_limits(
+            cgroup,
+            &[
+                ("cpu.max", "max 100000"),
+                ("cpu.weight", "100"),
+                ("memory.max", "67108864"),
+            ],
+        )?;
+        // Pick an allowed CPU and memory node rather than assuming the VM topology.
+        let first = |name: &str| -> Result<String> {
+            let text = std::fs::read_to_string(cgroup.join(name))?;
+            Ok(text
+                .trim()
+                .split([',', '-'])
+                .next()
+                .ok_or("empty cpuset")?
+                .to_owned())
+        };
+        let cpu = first("cpuset.cpus.effective")?;
+        let mem = first("cpuset.mems.effective")?;
+        update(
+            client,
+            &id[..8],
+            LinuxContainerResources {
+                cpu_quota: 50000,
+                cpu_period: 200000,
+                cpu_shares: 2048,
+                memory_limit_in_bytes: 128 * 1024 * 1024,
+                memory_swap_limit_in_bytes: 128 * 1024 * 1024,
+                cpuset_cpus: cpu.clone(),
+                cpuset_mems: mem.clone(),
+                ..Default::default()
+            },
+        )
+        .await?;
+        expect_limits(
+            cgroup,
+            &[
+                ("cpu.max", "50000 200000"),
+                ("cpu.weight", "174"),
+                ("memory.max", "134217728"),
+                ("cpuset.cpus", &cpu),
+                ("cpuset.mems", &mem),
+            ],
+        )?;
+        update(
+            client,
+            id,
+            LinuxContainerResources {
+                cpu_period: 100000,
+                ..Default::default()
+            },
+        )
+        .await?;
+        expect_limits(
+            cgroup,
+            &[("cpu.max", "50000 100000"), ("memory.max", "134217728")],
+        )?;
+        // The kernel rejects the last write; the earlier cpu.weight write
+        // must have been rolled back.
+        let bad = update(
+            client,
+            id,
+            LinuxContainerResources {
+                cpu_shares: 1024,
+                unified: [("pids.max".into(), "invalid".into())].into(),
+                ..Default::default()
+            },
+        )
+        .await;
+        if !matches!(&bad, Err(e) if e.code() == tonic::Code::InvalidArgument) {
+            return Err(format!("expected invalid update: {bad:?}").into());
+        }
+        expect_limits(
+            cgroup,
+            &[
+                ("cpu.weight", "174"),
+                ("cpu.max", "50000 100000"),
+                ("memory.max", "134217728"),
+            ],
+        )?;
+        let unsupported = update(
+            client,
+            id,
+            LinuxContainerResources {
+                cpu_shares: 1024,
+                oom_score_adj: 100,
+                ..Default::default()
+            },
+        )
+        .await;
+        if !matches!(&unsupported, Err(e) if e.code() == tonic::Code::Unimplemented) {
+            return Err(format!("expected unsupported update: {unsupported:?}").into());
+        }
+        update(
+            client,
+            id,
+            LinuxContainerResources {
+                cpu_quota: -1,
+                memory_limit_in_bytes: -1,
+                ..Default::default()
+            },
+        )
+        .await?;
+        update(client, id, LinuxContainerResources::default()).await?;
+        expect_limits(
+            cgroup,
+            &[
+                ("cpu.max", "max 100000"),
+                ("cpu.weight", "174"),
+                ("memory.max", "max"),
+                ("cpuset.cpus", &cpu),
+                ("cpuset.mems", &mem),
+            ],
+        )?;
+        println!("cri-stats: UpdateContainerResources ok");
+        Ok(())
+    }
+
     async fn check_container(
         client: &mut Grpc<Channel>,
         pod: &str,
@@ -291,16 +439,21 @@ mod linux {
 
         check_pod(client, pod, &sandbox, &id, &pod_cgroup, &cgroup).await?;
         check_list_pods(client, pod, &sandbox, &id, image).await?;
+        check_update(client, &id, &cgroup).await?;
 
         let _: StopContainerResponse = rpc(
             client,
             "/runtime.v1.RuntimeService/StopContainer",
             StopContainerRequest {
-                container_id: id,
+                container_id: id.clone(),
                 timeout: 0,
             },
         )
         .await?;
+        let stopped_update = update(client, &id, LinuxContainerResources::default()).await;
+        if !matches!(&stopped_update, Err(e) if e.code() == tonic::Code::FailedPrecondition) {
+            return Err(format!("expected stopped update failure: {stopped_update:?}").into());
+        }
         let stopped: ListContainerStatsResponse = rpc(
             client,
             "/runtime.v1.RuntimeService/ListContainerStats",

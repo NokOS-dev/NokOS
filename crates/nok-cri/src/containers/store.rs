@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use tonic::Status;
 
 use super::backend::{Backend, BackendError, State};
-use super::convert::{Context, convert};
-use super::error::clean_absolute;
+use super::convert::{Context, convert, update_resources};
+use super::error::{ConvertError, clean_absolute};
 use super::mounts::{Files, resolv_conf};
 use super::record::{self, MountRecord, Record};
 use crate::sandbox::Pods;
@@ -21,6 +21,7 @@ use crate::stats::{cpu_usage, memory_usage};
 use crate::v1::{
     Container, ContainerAttributes, ContainerConfig, ContainerFilter, ContainerState,
     ContainerStateValue, ContainerStats, ContainerStatsFilter, ContainerStatus, PodSandboxConfig,
+    UpdateContainerResourcesRequest,
 };
 
 /// How often a stopping container is looked at.
@@ -47,6 +48,9 @@ impl std::fmt::Debug for Containers {
 fn backend_status(e: BackendError) -> Status {
     match e {
         BackendError::NotFound(_) | BackendError::NoImage(_) => Status::not_found(e.to_string()),
+        BackendError::Invalid(_) => Status::invalid_argument(e.to_string()),
+        BackendError::NotSupported(_) => Status::unimplemented(e.to_string()),
+        BackendError::Precondition(_) => Status::failed_precondition(e.to_string()),
         BackendError::Failed(_) => Status::internal(e.to_string()),
     }
 }
@@ -473,6 +477,18 @@ impl Containers {
                 })
             })
             .collect()
+    }
+
+    pub async fn update(&self, request: UpdateContainerResourcesRequest) -> Result<(), Status> {
+        let id = self.resolve(&request.container_id)?;
+        let resources = update_resources(&request).map_err(|e| match e {
+            ConvertError::Unsupported(_) => Status::unimplemented(e.to_string()),
+            _ => Status::invalid_argument(e.to_string()),
+        })?;
+        let backend = Arc::clone(&self.backend);
+        // The backend checks state and holds the node table lock through the
+        // update, serializing writes against start, stop and removal.
+        blocking(move || backend.update(&id, &resources).map_err(backend_status)).await
     }
 
     /// Reads one container's cgroup without blocking the async executor.

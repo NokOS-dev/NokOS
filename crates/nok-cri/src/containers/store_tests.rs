@@ -78,6 +78,8 @@ struct Fake {
     signals: Mutex<Vec<(String, i32)>>,
     ignore_term: bool,
     fail_stats: bool,
+    fail_update: bool,
+    updates: Mutex<Vec<(String, nok_runtime::config::Resources)>>,
     vanish_on_stats: Mutex<Option<String>>,
 }
 
@@ -155,6 +157,27 @@ impl Backend for Fake {
 
     fn state(&self, id: &str) -> Option<State> {
         self.states.lock().unwrap().get(id).copied()
+    }
+
+    fn update(
+        &self,
+        id: &str,
+        resources: &nok_runtime::config::Resources,
+    ) -> Result<(), BackendError> {
+        let state = self
+            .state(id)
+            .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
+        if state.status == nok_runtime::Status::Stopped {
+            return Err(BackendError::Precondition("container stopped".into()));
+        }
+        if self.fail_update {
+            return Err(BackendError::Failed("update failed".into()));
+        }
+        self.updates
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), resources.clone()));
+        Ok(())
     }
 
     fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError> {
@@ -1145,4 +1168,101 @@ async fn list_pod_stats_skips_sandbox_removed_during_collection() {
         assert_eq!(response.stats.len(), 1);
         assert_eq!(response.stats[0].attributes.as_ref().unwrap().id, kept);
     }
+}
+
+#[tokio::test]
+async fn update_resources_rpc_checks_id_state_and_backend_errors() {
+    use crate::v1::runtime_service_server::RuntimeService;
+    use crate::v1::{LinuxContainerResources, UpdateContainerResourcesRequest};
+    let s = setup("update", Fake::default()).await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    let record = s.containers.record(&id).unwrap();
+    let request = |id: &str, quota| {
+        tonic::Request::new(UpdateContainerResourcesRequest {
+            container_id: id.into(),
+            linux: Some(LinuxContainerResources {
+                cpu_quota: quota,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    };
+    for (target, quota, code) in [
+        ("", 2000, tonic::Code::InvalidArgument),
+        ("missing", 2000, tonic::Code::NotFound),
+        (id.as_str(), -2, tonic::Code::InvalidArgument),
+    ] {
+        assert_eq!(
+            runtime
+                .update_container_resources(request(target, quota))
+                .await
+                .unwrap_err()
+                .code(),
+            code
+        );
+    }
+    assert!(s.fake.updates.lock().unwrap().is_empty());
+    runtime
+        .update_container_resources(request(&id[..8], 2000))
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+    runtime
+        .update_container_resources(request(&id, -1))
+        .await
+        .unwrap();
+    {
+        let updates = s.fake.updates.lock().unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates[0].0, id);
+        assert_eq!(updates[0].1.cpu.as_ref().unwrap().quota, Some(2000));
+        assert_eq!(updates[1].1.cpu.as_ref().unwrap().quota, Some(-1));
+    }
+    assert_eq!(s.containers.record(&id).unwrap(), record);
+    s.containers.stop(&id, Duration::ZERO).await.unwrap();
+    assert_eq!(
+        runtime
+            .update_container_resources(request(&id, 0))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    s.containers.remove(&id).await.unwrap();
+    assert_eq!(
+        runtime
+            .update_container_resources(request(&id, 0))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::NotFound
+    );
+
+    let s = setup(
+        "update-fail",
+        Fake {
+            fail_update: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    let runtime = crate::runtime::Runtime::new(s.pods.clone(), s.containers.clone());
+    assert_eq!(
+        runtime
+            .update_container_resources(request(&id, 2000))
+            .await
+            .unwrap_err()
+            .code(),
+        tonic::Code::Internal
+    );
 }

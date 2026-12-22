@@ -36,8 +36,8 @@ use crate::v1::{
     RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler, RuntimeHandlerFeatures, RuntimeStatus,
     StartContainerRequest, StartContainerResponse, StatusRequest, StatusResponse,
     StopContainerRequest, StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse,
-    UInt64Value, UpdateRuntimeConfigRequest, UpdateRuntimeConfigResponse, VersionRequest,
-    VersionResponse,
+    UInt64Value, UpdateContainerResourcesRequest, UpdateContainerResourcesResponse,
+    UpdateRuntimeConfigRequest, UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
 };
 
 /// Version of the kubelet runtime API that kubelet itself sends; every CRI
@@ -318,6 +318,14 @@ impl RuntimeService for Runtime {
             .remove(&request.into_inner().container_id)
             .await?;
         Ok(Response::new(RemoveContainerResponse {}))
+    }
+
+    async fn update_container_resources(
+        &self,
+        request: Request<UpdateContainerResourcesRequest>,
+    ) -> Result<Response<UpdateContainerResourcesResponse>, Status> {
+        self.containers.update(request.into_inner()).await?;
+        Ok(Response::new(UpdateContainerResourcesResponse {}))
     }
 
     async fn container_stats(

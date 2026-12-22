@@ -14,7 +14,7 @@
 pub mod parse;
 mod sys;
 
-pub use sys::{apply, children, prepare_parents, read_events, read_stats};
+pub use sys::{apply, children, prepare_parents, read_events, read_stats, update};
 
 use crate::config::{ConfigError, Resources};
 pub use parse::{Pressure, PressureLine};
@@ -46,6 +46,13 @@ fn fail(field: impl Into<String>, reason: impl Into<String>) -> ConfigError {
 /// `unified` can turn that off. `unified` entries come last and replace a file
 /// the other fields set.
 pub fn limit_files(resources: Option<&Resources>) -> Result<Vec<(String, String)>, ConfigError> {
+    resource_files(resources, true)
+}
+
+fn resource_files(
+    resources: Option<&Resources>,
+    creating: bool,
+) -> Result<Vec<(String, String)>, ConfigError> {
     let mut files: Vec<(String, String)> = Vec::new();
     let mut set = |name: &str, value: String| files.push((name.to_owned(), value));
     let empty = Resources::default();
@@ -74,7 +81,9 @@ pub fn limit_files(resources: Option<&Resources>) -> Result<Vec<(String, String)
             set("memory.swap.max", swap_max(swap, memory.limit)?);
         }
     }
-    set("memory.oom.group", "1".to_owned());
+    if creating {
+        set("memory.oom.group", "1".to_owned());
+    }
 
     if let Some(cpu) = &r.cpu {
         if let Some(shares) = cpu.shares
@@ -167,7 +176,17 @@ fn check_list(list: &str) -> Result<(), &'static str> {
         && list.len() <= MAX_VALUE
         && list.split(',').all(|part| {
             let mut ends = part.splitn(2, '-');
-            ends.all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            let number = |n: &str| {
+                if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                n.parse::<u32>().ok()
+            };
+            let Some(first) = ends.next().and_then(number) else {
+                return false;
+            };
+            ends.next()
+                .is_none_or(|n| number(n).is_some_and(|last| last >= first))
         });
     if ok {
         Ok(())
@@ -429,6 +448,8 @@ mod tests {
             list("a"),
             list("0,,1"),
             list("0-1-2"),
+            list("3-1"),
+            list("4294967296"),
         ] {
             assert!(limit_files(Some(&bad)).is_err(), "{bad:?}");
         }
