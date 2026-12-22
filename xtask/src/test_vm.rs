@@ -530,9 +530,9 @@ const CASES: &[Case] = &[
         service: &["nokd started", "CRI server listening on /run/nok/cri.sock"],
         messages: &[
             "cri-stats: ContainerStats ok",
+            "cri-stats: ListPodSandboxStats ok",
             "cri-stats: ListContainerStats ok",
             "cri-stats: PodSandboxStats ok",
-            "cri-stats: ListPodSandboxStats ok",
             "cri-stats: all passed",
         ],
         end: None,
