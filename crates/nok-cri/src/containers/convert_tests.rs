@@ -361,3 +361,34 @@ fn update_resource_conversion_preserves_unlimited_and_omitted_values() {
         .is_err()
     );
 }
+
+#[test]
+fn log_path_stays_strictly_below_its_directory() {
+    let directory = "/var/log/pods/default_web_u1";
+    assert_eq!(
+        log_path(directory, "app/0.log").unwrap(),
+        Some(Path::new(directory).join("app/0.log"))
+    );
+    assert_eq!(log_path(directory, "").unwrap(), None);
+    for path in [".", "./", "../outside", "/absolute"] {
+        assert!(log_path(directory, path).is_err(), "{path}");
+    }
+    assert!(log_path("relative", "app/0.log").is_err());
+}
+
+#[test]
+fn mount_and_security_paths_cannot_alias_the_root() {
+    for path in ["/", "//", "/./"] {
+        let config = ContainerConfig {
+            mounts: vec![crate::v1::Mount {
+                container_path: path.into(),
+                host_path: "/data".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(run(&config, &sandbox(Mode::Pod, Mode::Container)).is_err());
+        let config = security(|s| s.masked_paths = vec![path.into()]);
+        assert!(run(&config, &sandbox(Mode::Pod, Mode::Container)).is_err());
+    }
+}
