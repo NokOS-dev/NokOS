@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tonic::Status;
 
 use super::backend::{Backend, BackendError, State};
-use super::convert::{Context, convert, update_resources};
+use super::convert::{Context, convert, log_path, update_resources};
 use super::error::{ConvertError, clean_absolute};
 use super::mounts::{Files, resolv_conf};
 use super::record::{self, MountRecord, Record};
@@ -271,7 +271,8 @@ impl Containers {
                 old.id, metadata.name, metadata.attempt
             )));
         }
-        let log_path = log_path(&sandbox.log_directory, &config.log_path)?;
+        let log_path = log_path(&sandbox.log_directory, &config.log_path)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let resolv = resolv_conf(sandbox_config.and_then(|c| c.dns_config.as_ref()))
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let id =
@@ -584,21 +585,6 @@ impl Containers {
             .filter_map(|id| self.status(id).ok().map(|(s, _)| s))
             .collect()
     }
-}
-
-/// `<log_directory>/<log_path>`; kubelet's part must stay below the
-/// directory. `None` when kubelet asks for no log.
-fn log_path(directory: &str, path: &str) -> Result<Option<PathBuf>, Status> {
-    if directory.is_empty() || path.is_empty() {
-        return Ok(None);
-    }
-    let inside = !path.starts_with('/') && clean_absolute(&format!("/{path}"));
-    if !clean_absolute(directory) || !inside {
-        return Err(Status::invalid_argument(format!(
-            "log path {directory:?} + {path:?} must stay below the log directory"
-        )));
-    }
-    Ok(Some(Path::new(directory).join(path)))
 }
 
 /// Writes the container's files, makes its root filesystem and the runtime
