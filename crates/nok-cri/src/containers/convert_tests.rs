@@ -392,3 +392,41 @@ fn mount_and_security_paths_cannot_alias_the_root() {
         assert!(run(&config, &sandbox(Mode::Pod, Mode::Container)).is_err());
     }
 }
+
+#[test]
+fn resource_update_keeps_partial_fields_and_maximum_signed_values() {
+    let request = UpdateContainerResourcesRequest {
+        linux: Some(LinuxContainerResources {
+            cpu_shares: i64::MAX,
+            memory_swap_limit_in_bytes: i64::MAX,
+            cpuset_mems: "0".into(),
+            unified: [("memory.high".into(), "max".into())].into(),
+            hugepage_limits: vec![HugepageLimit {
+                page_size: "2MB".into(),
+                limit: 0,
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let resources = update_resources(&request).unwrap();
+    assert_eq!(
+        resources.cpu,
+        Some(Cpu {
+            shares: Some(i64::MAX as u64),
+            mems: Some("0".into()),
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        resources.memory,
+        Some(Memory {
+            swap: Some(i64::MAX),
+            ..Default::default()
+        })
+    );
+    assert_eq!(
+        resources.unified.get("memory.high").map(String::as_str),
+        Some("max")
+    );
+}
