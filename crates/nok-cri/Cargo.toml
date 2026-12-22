@@ -46,6 +46,8 @@ tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt"] }
+# The VM checker connects to the real nokd over its Unix socket.
+tonic = { workspace = true, features = ["channel"] }
 
 [lints]
 workspace = true

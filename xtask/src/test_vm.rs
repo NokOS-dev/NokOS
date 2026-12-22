@@ -523,6 +523,23 @@ const CASES: &[Case] = &[
             "registry settings are not used",
         ],
     },
+    // The real CRI socket and container cgroups (WBS 3.12).
+    Case {
+        name: "cri-stats",
+        var: IN_MEMORY,
+        service: &["nokd started", "CRI server listening on /run/nok/cri.sock"],
+        messages: &[
+            "cri-stats: ContainerStats ok",
+            "cri-stats: ListContainerStats ok",
+            "cri-stats: all passed",
+        ],
+        end: None,
+        outside: None,
+        state: None,
+        image: None,
+        rdinit: Some("/tmpfs-root"),
+        absent: &["cri-stats: FAILED", "registry settings are not used"],
+    },
     // Public images (WBS 2.14, #87): nginx, redis and postgres from the
     // registry of the test, their limits, and nokd killed while they run.
     // nokctl from outside does the rest (`test_apps`).
@@ -814,6 +831,12 @@ struct Drive {
 /// The time server of the test, for boots that check the clock from outside.
 const TEST_TIME: &str = "version: 1\ntime:\n  servers: [\"10.0.2.2:@NTP@\"]\n";
 
+/// The test registry, reachable from an initramfs boot through QEMU's gateway.
+const TEST_REGISTRY: &str = "version: 1\n\
+         time:\n  servers: [\"10.0.2.2:@NTP@\"]\n\
+         registries:\n  mirrors:\n    test.local: [\"http://10.0.2.2:@REG@\"]\n\
+         \x20 insecure: [\"10.0.2.2:@REG@\"]\n";
+
 const DRIVES: &[Drive] = &[
     Drive {
         name: "config",
@@ -835,20 +858,19 @@ const DRIVES: &[Drive] = &[
     },
     Drive {
         name: "ctr",
-        config: "version: 1\n\
-         time:\n  servers: [\"10.0.2.2:@NTP@\"]\n\
-         registries:\n  mirrors:\n    test.local: [\"http://10.0.2.2:@REG@\"]\n\
-         \x20 insecure: [\"10.0.2.2:@REG@\"]\n",
+        config: TEST_REGISTRY,
+        pki: false,
+    },
+    Drive {
+        name: "cri-stats",
+        config: TEST_REGISTRY,
         pki: false,
     },
     // As `ctr`: the public images are asked for under `test.local`, so a
     // failing mirror never leads to Docker Hub.
     Drive {
         name: "apps",
-        config: "version: 1\n\
-         time:\n  servers: [\"10.0.2.2:@NTP@\"]\n\
-         registries:\n  mirrors:\n    test.local: [\"http://10.0.2.2:@REG@\"]\n\
-         \x20 insecure: [\"10.0.2.2:@REG@\"]\n",
+        config: TEST_REGISTRY,
         pki: false,
     },
     Drive {
@@ -930,6 +952,10 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         "nok-net",
         "--example",
         "cni-check",
+        "--package",
+        "nok-cri",
+        "--example",
+        "cri-stats-check",
         "--target",
         Arch::X86_64.musl_target(),
     ]);
@@ -983,6 +1009,11 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             "usr/bin/cni-check",
             0o755,
             read(&examples.join("cni-check"))?,
+        ),
+        (
+            "usr/bin/cri-stats-check",
+            0o755,
+            read(&examples.join("cri-stats-check"))?,
         ),
         (
             "usr/bin/nokd-real",

@@ -19,8 +19,8 @@ use crate::sandbox::Pods;
 use crate::sandbox::record::SandboxState;
 use crate::v1::{
     Container, ContainerAttributes, ContainerConfig, ContainerFilter, ContainerState,
-    ContainerStats, ContainerStatus, CpuUsage, MemoryUsage, PodSandboxConfig, PsiData, PsiStats,
-    UInt64Value,
+    ContainerStateValue, ContainerStats, ContainerStatsFilter, ContainerStatus, CpuUsage,
+    MemoryUsage, PodSandboxConfig, PsiData, PsiStats, UInt64Value,
 };
 
 /// How often a stopping container is looked at.
@@ -522,6 +522,32 @@ impl Containers {
             Ok(container_stats(record, stats, timestamp))
         })
         .await
+    }
+
+    /// Lists statistics of matching running containers.
+    pub async fn list_stats(
+        &self,
+        filter: Option<ContainerStatsFilter>,
+    ) -> Result<Vec<ContainerStats>, Status> {
+        let filter = filter.unwrap_or_default();
+        let filter = ContainerFilter {
+            id: filter.id,
+            pod_sandbox_id: filter.pod_sandbox_id,
+            label_selector: filter.label_selector,
+            state: Some(ContainerStateValue {
+                state: ContainerState::ContainerRunning as i32,
+            }),
+        };
+        let mut stats = Vec::new();
+        for container in self.list(Some(&filter)) {
+            match self.stats(&container.id).await {
+                Ok(value) => stats.push(value),
+                // A container can be removed after the list was taken.
+                Err(e) if e.code() == tonic::Code::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(stats)
     }
 
     /// The status of a container, and its record for the verbose answer.
