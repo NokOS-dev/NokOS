@@ -12,6 +12,10 @@ on:
         description: "Also run the test cluster with a NokOS worker after the boots (takes ~30 minutes)"
         type: boolean
         default: false
+      critest:
+        description: "Also run the full CRI validation suite in one NokOS VM"
+        type: boolean
+        default: false
       fuzz_minutes:
         description: "Also fuzz for this many minutes with fuzz.yml (0 = no); for trying a branch"
         type: number
@@ -89,7 +93,7 @@ jobs:
     needs: builder-image
     if: github.repository == 'NokOS-dev/NokOS'
     runs-on: [self-hosted, linux, x64, kvm]
-    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.cluster) && 110 || 60 }}
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.critest) && 190 || (github.event_name == 'workflow_dispatch' && inputs.cluster) && 110 || 60 }}
     steps:
       - name: Restore workspace ownership (before checkout)
         run: bash -c "$RESTORE_OWNERSHIP"
@@ -160,6 +164,22 @@ jobs:
       - name: "Cluster: down"
         if: always() && github.event_name == 'workflow_dispatch' && inputs.cluster
         run: cargo xtask cluster down
+      # After cluster down: the 3 GB validation VM never overlaps the cluster.
+      - name: Full critest validation (WBS 3.14)
+        if: github.event_name == 'workflow_dispatch' && inputs.critest
+        timeout-minutes: 70
+        run: cargo xtask test critest
+      - name: Upload critest console and reports
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.critest
+        uses: actions/upload-artifact@v4
+        with:
+          name: critest-results
+          path: |
+            target/xtask/test-critest/console.log
+            target/xtask/test-critest/inventory.json
+            target/xtask/test-critest/results.json
+            target/xtask/test-critest/summary.json
+          if-no-files-found: ignore
       - name: Restore workspace ownership
         if: always()
         run: bash -c "$RESTORE_OWNERSHIP"
