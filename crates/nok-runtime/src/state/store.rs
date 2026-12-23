@@ -125,7 +125,8 @@ impl Store {
         for entry in entries {
             let entry = entry.map_err(io_error(format!("read {}", self.dir.display())))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            // write_atomic's temporary files: `.<id>.json.tmp.<pid>`.
+            // write_atomic's temporary files: `.<id>.json.tmp.<pid>.<sequence>`
+            // (also the legacy names without a sequence).
             if name.starts_with('.') && name.contains(".tmp.") {
                 let _ = fs::remove_file(entry.path());
                 continue;
