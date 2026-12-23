@@ -97,18 +97,14 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
     let config = format!(
         "version: 1\nnetwork:\n  ipv4:\n    address: 10.0.2.15/24\n    dns: [127.0.0.1]\ntime:\n  servers: [\"10.0.2.2:{ntp}\"]\nregistries:\n  mirrors:\n    registry.k8s.io: [\"http://10.0.2.2:{registry}\"]\n    k8s.gcr.io: [\"http://10.0.2.2:{registry}\"]\n    gcr.io: [\"http://10.0.2.2:{registry}\"]\n  insecure: [\"10.0.2.2:{registry}\"]\n"
     );
+    let config_drive = test_vm::config_drive(work, "critest", &config, None)?;
     let drive = work.join("test.img");
-    let config_path = work.join("config.yaml");
-    fs::write(&config_path, config)?;
     let mut mkfs = Command::new("mkfs.fat");
-    mkfs.args(["-C", "-n", "NOKCONFIG"])
-        .arg(&drive)
-        .arg("131072");
+    mkfs.args(["-C", "-n", "NOKTEST"]).arg(&drive).arg("131072");
     util::run(mkfs)?;
     let mut copy = Command::new("mcopy");
     copy.arg("-i")
         .arg(&drive)
-        .arg(&config_path)
         .arg(work.join("critest"))
         .arg(ginkgo)
         .arg("::/");
@@ -119,20 +115,25 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
     let initrd = initramfs(work)?;
     let kernel = test_vm::built_kernel(&util::target_dir())?;
     let log = work.join("console.log");
+    let append = format!("rdinit=/tmpfs-root quiet nok.test=critest nok.test.ntp={ntp}");
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
         kernel: Some(&kernel),
         firmware: None,
         initrd: Some(&initrd),
         disk: Some(&state),
-        config_drive: Some(&drive),
-        append: "rdinit=/tmpfs-root quiet nok.test=critest",
+        config_drive: Some(&config_drive),
+        append: &append,
         memory_mb: 3072,
         serial_log: Some(log.clone()),
         forward: None,
         ipv4_only: true,
         reboot: false,
     });
+    // The third disk is only for the test service. nokd reads NOKCONFIG
+    // read-only on a different device, even while reports are being written.
+    cmd.arg("-drive")
+        .arg(format!("if=virtio,format=raw,file={}", drive.display()));
     cmd.stdin(Stdio::null());
     eprintln!("+ {}", util::render(&cmd));
     let mut child = cmd.spawn().context("start critest VM")?;

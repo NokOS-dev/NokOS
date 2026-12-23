@@ -196,7 +196,12 @@ fn main() {
         .map(|port| format!("--ntp-server=10.0.2.2:{port}"))
         .unwrap_or_default();
     if words.contains(&"nok.test=critest") {
-        become_nokd((run == 1).then_some("critest"), &[]);
+        // Keep the same isolated network even if the configuration drive
+        // could not be read. There must never be a DHCP default route here.
+        become_nokd(
+            (run == 1).then_some("critest"),
+            &["--net-address=10.0.2.15/24", "--net-dns=127.0.0.1", &ntp],
+        );
     } else if words.contains(&"nok.test=cri-stats") {
         become_nokd((run == 1).then_some("cri-stats-check"), &[]);
     } else if words.contains(&"nok.test=net-dhcp") {

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use nok_common::boot::{self, Timeline, stage};
 use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 
 const DRIVE: &str = "/run/critest-drive";
@@ -30,7 +31,7 @@ pub fn run() {
 fn run_suite() -> io::Result<i32> {
     fs::create_dir_all(DRIVE)?;
     mount(
-        "/dev/vdb",
+        "/dev/vdc",
         DRIVE,
         "vfat",
         MountFlags::NOSUID | MountFlags::NODEV | MountFlags::NOEXEC,
@@ -59,11 +60,23 @@ fn run_mounted() -> io::Result<i32> {
         }
     }
     let start = Instant::now();
-    while UnixStream::connect(SOCKET).is_err() || !Path::new("/run/nok/resolv.conf").is_file() {
+    let timeline = Path::new(boot::DIR).join(boot::NOKD_FILE);
+    while UnixStream::connect(SOCKET).is_err()
+        || !Timeline::load(&timeline).is_ok_and(|stages| stages.get(stage::TIME_SYNC).is_some())
+    {
         if start.elapsed() > Duration::from_secs(120) {
-            return Err(io::Error::other("CRI socket or host network not ready"));
+            return Err(io::Error::other(
+                "CRI socket, network or time synchronization not ready",
+            ));
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+    if !Path::new("/var/lib/nok/config.yaml").is_file()
+        || Path::new("/run/nok/var-in-memory").exists()
+    {
+        return Err(io::Error::other(
+            "test configuration or STATE disk not loaded",
+        ));
     }
     println!("critest-test: starting full validation on {SOCKET}");
     let status = invoke("results.json")?;
