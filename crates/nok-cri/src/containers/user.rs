@@ -24,6 +24,8 @@ pub enum UserError {
     NoUser(String),
     #[error("group {0:?} is not in the image's /etc/group")]
     NoGroup(String),
+    #[error("run_as_group requires run_as_user or run_as_username")]
+    GroupWithoutUser,
     #[error("{0} is not a valid user or group ID")]
     Id(i64),
 }
@@ -106,6 +108,9 @@ pub fn resolve(
     passwd_file: &[u8],
     group_file: &[u8],
 ) -> Result<Resolved, UserError> {
+    if wanted.gid.is_some() && wanted.uid.is_none() && wanted.username.is_empty() {
+        return Err(UserError::GroupWithoutUser);
+    }
     let image_user = image_user.unwrap_or_default();
     let (user_part, group_part) = match image_user.split_once(':') {
         Some((user, group)) => (user, Some(group)),
@@ -255,6 +260,24 @@ mod tests {
             resolve(&wanted, None, PASSWD, GROUP),
             Err(UserError::Id(-1))
         );
+    }
+
+    #[test]
+    fn run_as_group_requires_an_explicit_user() {
+        let wanted = Wanted {
+            gid: Some(2000),
+            ..Wanted::default()
+        };
+        assert_eq!(
+            resolve(&wanted, Some("app"), PASSWD, GROUP),
+            Err(UserError::GroupWithoutUser)
+        );
+        let wanted = Wanted {
+            username: "app",
+            ..wanted
+        };
+        let user = resolve(&wanted, None, PASSWD, GROUP).unwrap();
+        assert_eq!((user.uid, user.gid), (1000, 2000));
     }
 
     #[test]
