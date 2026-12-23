@@ -156,7 +156,7 @@ fn a_leftover_without_done_is_unpacked_again() {
     let (_dir, store, layers) = setup("leftover");
     let tar = Tar::new().file("whole", b"yes").finish();
     let (layer, diff_id) = put_layer(&store, TAR, &tar);
-    // As if a crash came between the rename and `done`.
+    // A crash between the rename and `done` in an older writer.
     let half = layers.path(&diff_id);
     fs::create_dir_all(&half).unwrap();
     fs::write(half.join("half"), b"").unwrap();
@@ -168,6 +168,33 @@ fn a_leftover_without_done_is_unpacked_again() {
     // Unpacked already: nothing is read again, even with the blob gone.
     fs::remove_file(store.blob_path(&layer.digest)).unwrap();
     assert_eq!(layers.unpack(&store, &layer, &diff_id).unwrap(), path);
+}
+
+#[test]
+fn concurrent_pulls_publish_one_complete_layer() {
+    let (_dir, store, layers) = setup("concurrent");
+    let tar = Tar::new().file("whole", b"yes").finish();
+    let (layer, diff_id) = put_layer(&store, GZIP, &tar);
+    let half = layers.path(&diff_id);
+    fs::create_dir_all(&half).unwrap();
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let opened = Layers::open(&store, Options { owners: false }).unwrap();
+                barrier.wait();
+                let path = opened.unpack(&store, &layer, &diff_id).unwrap();
+                assert_eq!(fs::read(path.join("whole")).unwrap(), b"yes");
+            });
+        }
+    });
+    assert!(layers.contains(&diff_id));
+    assert_eq!(
+        fs::read_dir(store.root().join("layers/tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[test]
