@@ -1,5 +1,6 @@
 //! Full upstream CRI validation against nokd in one NokOS test VM (WBS 3.14).
 
+mod ginkgo;
 mod host_tools;
 mod images;
 
@@ -75,6 +76,7 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
         ))
         .stdout(Stdio::null());
     util::run(inventory)?;
+    let ginkgo = ginkgo::build(work)?;
     let cache = util::cache_dir()?.join("test-images");
     let mut images = test_images::prepare_pinned(&cache, "registry.k8s.io", images::KUBERNETES)?;
     images.extend(test_images::prepare_pinned(
@@ -100,6 +102,7 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
         .arg(&drive)
         .arg(&config_path)
         .arg(work.join("critest"))
+        .arg(ginkgo)
         .arg("::/");
     util::run(copy)?;
 
