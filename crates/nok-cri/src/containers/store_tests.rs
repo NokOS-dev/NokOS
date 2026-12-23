@@ -448,6 +448,15 @@ async fn reports_the_exit_only_after_the_watcher_records_it() {
 }
 
 #[tokio::test]
+async fn stop_missing_container_is_idempotent() {
+    let s = setup("stop-missing", Fake::default()).await;
+    s.containers.stop("missing", Duration::ZERO).await.unwrap();
+    let error = s.containers.stop("", Duration::ZERO).await.unwrap_err();
+    assert_eq!(error.code(), Code::InvalidArgument);
+    assert!(s.fake.signals.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn sigkill_after_the_timeout() {
     let fake = Fake {
         ignore_term: true,
