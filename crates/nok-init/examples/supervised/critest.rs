@@ -18,7 +18,7 @@ const CNI: &str = r#"{"name":"critest","cniVersion":"1.0.0","plugins":[
     {"type":"bridge","bridge":"cni0","isGateway":true,"hairpinMode":true,"ipMasq":false,
      "ipam":{"type":"host-local","ranges":[[{"subnet":"10.88.0.0/16"}]],
              "routes":[{"dst":"0.0.0.0/0"}]}},
-    {"type":"portmap","capabilities":{"portMappings":true}}]}"#;
+    {"type":"portmap","backend":"nftables","capabilities":{"portMappings":true}}]}"#;
 
 pub fn run() {
     match run_suite() {

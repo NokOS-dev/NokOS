@@ -1,5 +1,6 @@
 //! Full upstream CRI validation against nokd in one NokOS test VM (WBS 3.14).
 
+mod host_tools;
 mod images;
 
 use std::fs;
@@ -199,10 +200,12 @@ fn initramfs(work: &Path) -> Result<PathBuf> {
         .filter(|(name, _)| *name != cni::LICENSE)
         .map(|(name, data)| (format!("usr/libexec/cni/{name}"), data))
         .collect();
+    let host_tools = host_tools::files(work)?;
     files.extend(
         tools
             .iter()
             .chain(&plugins)
+            .chain(&host_tools)
             .map(|(name, data)| (name.as_str(), 0o755, data.clone())),
     );
     let initrd = work.join("initramfs.cpio");
