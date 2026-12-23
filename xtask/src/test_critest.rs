@@ -1,0 +1,245 @@
+//! Full upstream CRI validation against nokd in one NokOS test VM (WBS 3.14).
+
+mod images;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::util::{self, Pinned};
+use crate::vm::{self, Arch, DirectBoot};
+use crate::{cni, e2fsprogs, test_images, test_ntp, test_registry, test_vm};
+
+const CRITEST: Pinned = Pinned {
+    url: "https://github.com/kubernetes-sigs/cri-tools/releases/download/v1.37.0/critest-v1.37.0-linux-amd64.tar.gz",
+    sha256: "e39780b83deac72e3d70599a6641f4db7661b63ebe15aa6d9f6d46dde06a4c05",
+    file: "critest-v1.37.0-linux-amd64.tar.gz",
+};
+
+pub fn run(timeout: Duration) -> Result<()> {
+    util::require_kvm("cargo xtask test critest")?;
+    let work = util::target_dir().join("xtask/test-critest");
+    fs::create_dir_all(&work)?;
+    for name in [
+        "console.log",
+        "inventory.json",
+        "results.json",
+        "summary.json",
+        "test.img",
+    ] {
+        let _ = fs::remove_file(work.join(name));
+    }
+    let result = run_vm(&work, timeout);
+    // Extract whatever the guest has finished even after an interrupted run.
+    let drive = work.join("test.img");
+    if drive.is_file() {
+        let mut copy = Command::new("mcopy");
+        copy.arg("-i")
+            .arg(&drive)
+            .arg("::results.json")
+            .arg(work.join("results.json"));
+        if let Err(error) = util::run(copy) {
+            eprintln!("critest: results unavailable: {error}");
+        }
+    }
+    let summary = summarize(&work);
+    result?;
+    summary
+}
+
+fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
+    let archive = util::fetch(&CRITEST)?;
+    let mut tar = Command::new("tar");
+    tar.arg("-xzf")
+        .arg(archive)
+        .arg("-C")
+        .arg(work)
+        .arg("critest");
+    util::run(tar)?;
+    ensure!(
+        cni::is_static_elf(&fs::read(work.join("critest"))?)?,
+        "critest must be static"
+    );
+    // The dry run discovers every spec on the runner without a CRI server.
+    // Keep its inventory even if the VM cannot start or an image fetch fails.
+    let mut inventory = Command::new(work.join("critest"));
+    inventory
+        .args(["--ginkgo.dry-run", "--ginkgo.no-color"])
+        .arg(format!(
+            "--ginkgo.json-report={}",
+            work.join("inventory.json").display()
+        ))
+        .stdout(Stdio::null());
+    util::run(inventory)?;
+    let cache = util::cache_dir()?.join("test-images");
+    let mut images = test_images::prepare_pinned(&cache, "registry.k8s.io", images::KUBERNETES)?;
+    images.extend(test_images::prepare_pinned(
+        &cache,
+        "gcr.io",
+        images::CRI_TOOLS,
+    )?);
+    let registry = test_registry::start_cached(&images)?;
+    let ntp = test_ntp::start()?;
+    let config = format!(
+        "version: 1\nnetwork:\n  ipv4:\n    address: 10.0.2.15/24\n    dns: [127.0.0.1]\ntime:\n  servers: [\"10.0.2.2:{ntp}\"]\nregistries:\n  mirrors:\n    registry.k8s.io: [\"http://10.0.2.2:{registry}\"]\n    k8s.gcr.io: [\"http://10.0.2.2:{registry}\"]\n    gcr.io: [\"http://10.0.2.2:{registry}\"]\n  insecure: [\"10.0.2.2:{registry}\"]\n"
+    );
+    let drive = work.join("test.img");
+    let config_path = work.join("config.yaml");
+    fs::write(&config_path, config)?;
+    let mut mkfs = Command::new("mkfs.fat");
+    mkfs.args(["-C", "-n", "NOKCONFIG"])
+        .arg(&drive)
+        .arg("131072");
+    util::run(mkfs)?;
+    let mut copy = Command::new("mcopy");
+    copy.arg("-i")
+        .arg(&drive)
+        .arg(&config_path)
+        .arg(work.join("critest"))
+        .arg("::/");
+    util::run(copy)?;
+
+    let state = work.join("state.img");
+    test_vm::state_disk_with_size(&state, 4096)?;
+    let initrd = initramfs(work)?;
+    let kernel = test_vm::built_kernel(&util::target_dir())?;
+    let log = work.join("console.log");
+    let mut cmd = vm::direct_boot_command(&DirectBoot {
+        arch: Arch::X86_64,
+        kernel: Some(&kernel),
+        firmware: None,
+        initrd: Some(&initrd),
+        disk: Some(&state),
+        config_drive: Some(&drive),
+        append: "rdinit=/tmpfs-root quiet nok.test=critest",
+        memory_mb: 3072,
+        serial_log: Some(log.clone()),
+        forward: None,
+        reboot: false,
+    });
+    cmd.stdin(Stdio::null());
+    eprintln!("+ {}", util::render(&cmd));
+    let mut child = cmd.spawn().context("start critest VM")?;
+    let start = Instant::now();
+    let outcome = loop {
+        let console = test_vm::read_lossy(&log);
+        if console.contains("critest-test: complete exit=") {
+            break Ok(());
+        }
+        if console.contains("critest-test: environment failure:") {
+            break Err(anyhow::anyhow!("guest test environment failed"));
+        }
+        if child.try_wait()?.is_some() || console.contains("Kernel panic") {
+            break Err(anyhow::anyhow!("critest VM stopped unexpectedly"));
+        }
+        if start.elapsed() > timeout {
+            break Err(anyhow::anyhow!("critest VM timed out after {timeout:?}"));
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    let _ = child.kill();
+    child.wait()?;
+    let console = test_vm::read_lossy(&log);
+    for line in console
+        .lines()
+        .rev()
+        .take(60)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        println!("{line}");
+    }
+    println!(
+        "critest console: {} ({:.1}s)",
+        log.display(),
+        start.elapsed().as_secs_f64()
+    );
+    outcome
+}
+
+fn initramfs(work: &Path) -> Result<PathBuf> {
+    crate::build(Arch::X86_64, false)?;
+    let mut cargo = Command::new(util::env_or("CARGO", "cargo"));
+    cargo.current_dir(util::workspace_root()).args([
+        "build",
+        "--release",
+        "--package",
+        "nok-init",
+        "--example",
+        "supervised",
+        "--example",
+        "tmpfs-root",
+        "--target",
+        Arch::X86_64.musl_target(),
+    ]);
+    util::run(cargo)?;
+    let release = util::target_dir()
+        .join(Arch::X86_64.musl_target())
+        .join("release");
+    let read = |name: &str| fs::read(release.join(name)).with_context(|| format!("read {name}"));
+    let mut files = vec![
+        ("init", 0o755, read("nok-init")?),
+        ("tmpfs-root", 0o755, read("examples/tmpfs-root")?),
+        ("usr/bin/nokd", 0o755, read("examples/supervised")?),
+        ("usr/bin/nokd-real", 0o755, read("nokd")?),
+        ("usr/bin/nok-state", 0o755, read("nok-state")?),
+        ("usr/bin/mount", 0o755, read("nok-mount")?),
+        ("usr/bin/umount", 0o755, read("nok-mount")?),
+    ];
+    let tools: Vec<_> = e2fsprogs::programs("x86_64")?
+        .into_iter()
+        .map(|(name, data)| (format!("usr/sbin/{name}"), data))
+        .collect();
+    let plugins: Vec<_> = cni::files("x86_64")?
+        .into_iter()
+        .filter(|(name, _)| *name != cni::LICENSE)
+        .map(|(name, data)| (format!("usr/libexec/cni/{name}"), data))
+        .collect();
+    files.extend(
+        tools
+            .iter()
+            .chain(&plugins)
+            .map(|(name, data)| (name.as_str(), 0o755, data.clone())),
+    );
+    let initrd = work.join("initramfs.cpio");
+    fs::write(&initrd, test_vm::initramfs(&files)?)?;
+    Ok(initrd)
+}
+
+fn summarize(work: &Path) -> Result<()> {
+    let inventory = work.join("inventory.json");
+    let actual = work.join("results.json");
+    ensure!(
+        inventory.is_file(),
+        "critest inventory unavailable: environment failure, denominator unknown"
+    );
+    // jq is installed by scripts/provision-ci-host.sh. The inventory includes
+    // every registered It; actual states only count for the scheduled specs.
+    let empty = work.join("empty.json");
+    fs::write(&empty, "[]")?;
+    let mut jq = Command::new("jq");
+    jq.args(["-n", "--slurpfile", "inventory"])
+        .arg(inventory)
+        .arg("--slurpfile")
+        .arg("actual")
+        .arg(if actual.is_file() { &actual } else { &empty })
+        .arg(include_str!("test_critest/summary.jq"));
+    let summary = util::output(jq)?;
+    fs::write(work.join("summary.json"), &summary)?;
+    println!("{summary}");
+    ensure!(
+        actual.is_file(),
+        "critest results unavailable: environment failure"
+    );
+    let mut jq = Command::new("jq");
+    jq.args(["-e", ".complete and .goal_met"])
+        .arg(work.join("summary.json"));
+    if util::run(jq).is_err() {
+        bail!("critest validation incomplete or below the 95% goal (see summary.json)");
+    }
+    Ok(())
+}

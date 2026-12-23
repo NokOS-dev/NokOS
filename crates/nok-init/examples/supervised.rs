@@ -52,6 +52,10 @@
 //! DHCP, kills nokd once to test a restart. The test reboots the machine from
 //! outside.
 
+#[cfg(target_os = "linux")]
+#[path = "supervised/critest.rs"]
+mod critest;
+
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::os::unix::process::CommandExt;
@@ -111,6 +115,11 @@ fn main() {
             let hostname = fs::read_to_string("/proc/sys/kernel/hostname").expect("host name");
             println!("supervised: host name {}", hostname.trim());
             clock.show_jump();
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        Some("critest") => {
+            critest::run();
             return;
         }
         Some("cri-stats-check") => {
@@ -186,7 +195,9 @@ fn main() {
         .find_map(|w| w.strip_prefix("nok.test.ntp="))
         .map(|port| format!("--ntp-server=10.0.2.2:{port}"))
         .unwrap_or_default();
-    if words.contains(&"nok.test=cri-stats") {
+    if words.contains(&"nok.test=critest") {
+        become_nokd((run == 1).then_some("critest"), &[]);
+    } else if words.contains(&"nok.test=cri-stats") {
         become_nokd((run == 1).then_some("cri-stats-check"), &[]);
     } else if words.contains(&"nok.test=net-dhcp") {
         become_nokd((run == 1).then_some("show-network-and-kill"), &[&ntp]);
