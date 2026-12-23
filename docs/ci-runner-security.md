@@ -142,6 +142,22 @@ rootfs의 `/usr/bin/kubelet`은 `cargo xtask kubelet`이 러너(빌더 밖)에�
 | 네트워크 | NokOS 워커는 클러스터망(10.77.0.0/24)에만 있고, 컨트롤 플레인이 masquerade로 QEMU NAT에 넘겨 줌. VM은 HTTPS 말고 DNS(QEMU `10.0.2.3`)와 SNTP(UDP 123, 노드 기본값 `time.cloudflare.com`)도 씀. 들어오는 포트는 컨트롤 플레인 SSH·API 포워딩(`127.0.0.1`)뿐 |
 | 비밀값 | 부트스트랩 토큰과 클러스터 CA 키는 실행마다 새로 만들고 `target/cluster/`에만 둠. artifact에는 시리얼 콘솔만 올림(nokd는 토큰을 로그에 남기지 않음, ADR-021). 끝나면 `cluster down`이 지움 |
 
+### 4.5 CRI 전체 호환성 시험 (WBS 3.14, #132)
+
+`critest=true` 수동 실행에서 클러스터와 순차적으로 NokOS 시험 VM 한 대(2 vCPU, 3 GiB)를 띄웁니다. `cargo xtask test critest`는 다음 입력을 러너에서 검증한 뒤 시험에 씁니다.
+
+| 항목 | 출처와 검사 |
+|---|---|
+| critest 실행 파일 | cri-tools v1.37.0 linux/amd64 공식 릴리스 tarball. `xtask/src/test_critest.rs`에 SHA-256 고정, 매 실행 검증 및 정적 ELF 확인 |
+| Ginkgo CLI | 같은 v1.37.0 공식 소스 tarball(해시 고정) 안의 vendor v2.32.1. ADR-019의 Go 1.26.11(해시 고정)로 CGO 없이 빌드. GOPROXY·GOSUMDB·GOTOOLCHAIN 자동 다운로드 비활성화 |
+| 시험 워크로드 이미지 | `registry.k8s.io`, `gcr.io/k8s-staging-cri-tools`의 원래 이미지 이름과 태그에 대응하는 인덱스 또는 매니페스트 SHA-256을 `xtask/src/test_critest/images.rs`에 고정합니다. `k8s.gcr.io/pause:3.9`는 같은 pause 이미지의 미러로 제공합니다. 캐시 위치 및 매 blob 검증은 4.1과 같습니다. |
+| 시험 호스트 도구 | `registry.k8s.io/kube-proxy:v1.37.4`의 amd64 Debian bookworm 기반 레이어에서 `nft`, `sleep` 및 필요한 라이브러리만 추출합니다. `ipcmk`는 Debian util-linux 2.38.1-5+deb12u3 패키지에서 추출합니다. 두 파일의 SHA-256은 `xtask/src/test_critest/host_tools.rs`에 고정합니다. 러너에 설치하거나 운영 rootfs에 넣지 않습니다. |
+| 다운로드 | 모든 아카이브는 `$NOK_CACHE_DIR`에 캐시하며 HTTPS로만 받고 해시가 일치할 때만 사용합니다. 자격 증명이나 시크릿을 사용하지 않습니다. |
+
+- VM의 IPv4는 게이트웨이 없이 고정하며 DNS는 루프백으로, QEMU의 IPv6 외부 연결은 끕니다. 시험용 이미지와 시간 서버는 QEMU 게이트웨이 `10.0.2.2`의 러너 루프백 포트로 접근합니다. 이미지의 원본 이름은 미러 설정으로 보존합니다. 호스트 포워딩을 열지 않습니다.
+- 4 GiB STATE 디스크와 별도 FAT 시험 드라이브를 실행마다 새로 만듭니다. `nok.test=critest` 시험 예제가 FAT에서 바이너리를 읽고 실제 nokd 소켓에 연결합니다. 시험 결과 JSON을 드라이브에 기록하고 내린 뒤 러너가 가져갑니다. 시험 initramfs의 도구 및 라이브러리는 운영 이미지와 배포물에 포함되지 않습니다.
+- 결과 artifact에는 콘솔, 시험 목록과 결과 JSON, 집계 및 환경 오류만 넣습니다. 원시 디스크, 시험 바이너리, 설정 파일은 올리지 않습니다.
+
 ## 5. 나중에 검토할 것
 
 - **일회용(ephemeral) 러너**: `config.sh --ephemeral`로 작업 하나마다 러너를 새로 등록합니다. 작업 사이에 남는 상태를 없앨 수 있지만, 재등록 자동화(토큰 발급)가 필요합니다. 외부 기여자를 받기 시작하면 도입을 검토합니다.

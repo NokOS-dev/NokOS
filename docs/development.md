@@ -763,6 +763,29 @@ nokd를 강제로 끝내고 다시 띄워도 컨테이너는 계속 돌고, 새 
 - **이미지 바꾸기:** `test_images.rs`의 태그와 인덱스 다이제스트를 고칩니다. 다이제스트는 `docker buildx imagetools inspect <이미지>:<태그>`의 `Digest`(인덱스)입니다. 다음 서버 실행이 한 번 받습니다. 노트북에서는 이미지를 받지 않습니다.
 - **시간:** `apps` 부팅은 약 40초입니다(첫 실행 KVM 49779945727에서 37초). 이미지를 처음 받는 시간은 따로 듭니다.
 
+### CRI 전체 호환성 시험 (WBS 3.14)
+
+#94 결정 7에 따라 클러스터 없이 시험 VM 한 대에서 업스트림 cri-tools v1.37.0의 Linux 검증 시험을 실행합니다. KVM이 필요한 작업이므로 승인된 브랜치에서 수동 워크플로를 실행합니다.
+
+```sh
+gh workflow run kvm.yml --ref <branch> -f critest=true -f cluster=true
+gh run watch <run-id>
+```
+
+`cluster=true`는 기존 클러스터 합류 및 smoke 시험도 순차 실행하며 선택 사항입니다. 러너에서는 커널, e2fsprogs, CNI 플러그인 및 정적 OS 바이너리를 준비한 뒤 `cargo xtask test critest`를 실행합니다. 3 GiB 메모리, 2 vCPU, 4 GiB STATE 디스크의 새 VM에서 실제 nok-init과 nokd를 부팅합니다. `nok.test=critest` 시험 서비스가 `/run/nok/cri.sock`으로 연결해 Ginkgo 프로세스 두 개로 전체 검증을 수행합니다. 시험 드라이브와 initramfs의 도구만 사용하며 운영 rootfs에 쉘이나 SSH를 추가하지 않습니다. 이미지·도구의 해시 및 캐시 경로는 [러너 보안 4.5절](ci-runner-security.md#45-cri-전체-호환성-시험-wbs-314-132)을 참고합니다.
+
+실행마다 다음 파일을 `target/xtask/test-critest/`에 남기며, Actions의 `critest-results` artifact에서 받을 수 있습니다.
+
+| 파일 | 내용 |
+|---|---|
+| `console.log` | 커널, nok-init, nokd 및 critest의 직렬 콘솔 원문 |
+| `inventory.json` | 동일한 고정 바이너리의 dry-run 전체 시험 목록. 업스트림 기본 검증 선택을 기록 |
+| `results.json` | 실제 CRI 호출의 Ginkgo 결과, 개별 실패 및 skip 사유 |
+| `summary.json` | 위 두 JSON을 시험 이름과 소스 위치로 대조한 집계 |
+| `environment-error.txt` | VM 시작·시험 실행·보고서 확보 이전의 환경 실패가 있으면 사유 기록 |
+
+G2 통과율 분모는 dry-run에서 업스트림이 선택한 검증 항목 전체입니다. 업스트림 자체가 기본 검증에서 제외한 벤치마크 수와 이름을 함께 표시합니다. 선택된 항목은 성공, 실패, 명시적 skip, 미실행을 모두 셉니다. 통과율은 `성공 / 검증 전체`로 계산하고 `성공 / (성공 + 실패)`도 참고 수치로 표시합니다. 실행하지 못한 항목과 skip은 G2 통과로 인정하지 않습니다. 95% 미달, 불완전한 시험, 환경 실패는 xtask가 실패를 반환합니다. 개별 원인은 콘솔과 원본 보고서를 대조해 판단합니다.
+
 ### 퍼징 (WBS 2.7, 3.13)
 
 외부 입력을 읽는 해석기를 cargo-fuzz(libFuzzer)로 퍼징합니다(#77).
