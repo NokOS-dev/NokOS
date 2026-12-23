@@ -30,9 +30,14 @@ pub fn run(timeout: Duration) -> Result<()> {
         "inventory.json",
         "results.json",
         "summary.json",
+        "environment-error.txt",
         "test.img",
     ] {
-        let _ = fs::remove_file(work.join(name));
+        if let Err(error) = fs::remove_file(work.join(name))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
     }
     let result = run_vm(&work, timeout);
     // Extract whatever the guest has finished even after an interrupted run.
@@ -48,6 +53,9 @@ pub fn run(timeout: Duration) -> Result<()> {
         }
     }
     let summary = summarize(&work);
+    if let Err(error) = &result {
+        fs::write(work.join("environment-error.txt"), format!("{error:#}\n"))?;
+    }
     result?;
     summary
 }
@@ -122,6 +130,7 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
         memory_mb: 3072,
         serial_log: Some(log.clone()),
         forward: None,
+        ipv4_only: true,
         reboot: false,
     });
     cmd.stdin(Stdio::null());
@@ -136,8 +145,10 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
         if console.contains("critest-test: environment failure:") {
             break Err(anyhow::anyhow!("guest test environment failed"));
         }
-        if child.try_wait()?.is_some() || console.contains("Kernel panic") {
-            break Err(anyhow::anyhow!("critest VM stopped unexpectedly"));
+        match child.try_wait() {
+            Ok(None) if !console.contains("Kernel panic") => {}
+            Ok(_) => break Err(anyhow::anyhow!("critest VM stopped unexpectedly")),
+            Err(error) => break Err(error.into()),
         }
         if start.elapsed() > timeout {
             break Err(anyhow::anyhow!("critest VM timed out after {timeout:?}"));

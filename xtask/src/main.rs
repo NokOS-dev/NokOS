@@ -297,6 +297,7 @@ fn main() -> Result<()> {
                 memory_mb,
                 serial_log: None,
                 forward: api_port.map(vm::Forward::api),
+                ipv4_only: false,
                 reboot: false,
             });
             if dry_run {

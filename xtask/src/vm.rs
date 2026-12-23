@@ -46,6 +46,8 @@ pub struct DirectBoot<'a> {
     /// Write the serial console to this file instead of stdio.
     pub serial_log: Option<PathBuf>,
     pub forward: Option<Forward<'a>>,
+    /// Disable IPv6 router advertisements from QEMU user networking.
+    pub ipv4_only: bool,
     /// Restart the VM when the guest reboots, instead of exiting QEMU.
     pub reboot: bool,
 }
@@ -154,9 +156,10 @@ pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
     let forward = opts.forward.map_or_else(String::new, |f| {
         format!(",hostfwd=tcp:127.0.0.1:{}-{}", f.host_port, f.guest)
     });
+    let ipv6 = if opts.ipv4_only { ",ipv6=off" } else { "" };
     cmd.args([
         "-netdev",
-        &format!("user,id=n0{forward}"),
+        &format!("user,id=n0{ipv6}{forward}"),
         "-device",
         "virtio-net-pci,netdev=n0",
     ]);
@@ -190,6 +193,7 @@ mod tests {
             memory_mb: 1024,
             serial_log: None,
             forward: None,
+            ipv4_only: false,
             reboot: false,
         };
         let line = render(&direct_boot_command(&opts));
@@ -216,6 +220,7 @@ mod tests {
                 host_port: 1234,
                 guest: "10.0.2.15:50443",
             }),
+            ipv4_only: false,
             reboot: true,
         };
         let line = render(&direct_boot_command(&opts));
@@ -239,6 +244,7 @@ mod tests {
             memory_mb: 512,
             serial_log: None,
             forward: None,
+            ipv4_only: false,
             reboot: false,
         };
         let line = render(&direct_boot_command(&opts));
@@ -265,6 +271,7 @@ mod tests {
             memory_mb: 512,
             serial_log: None,
             forward: None,
+            ipv4_only: false,
             reboot: false,
         };
         let line = render(&direct_boot_command(&opts));
@@ -293,6 +300,7 @@ mod tests {
             memory_mb: 512,
             serial_log: None,
             forward: None,
+            ipv4_only: false,
             reboot: true,
         };
         let line = render(&direct_boot_command(&opts));
@@ -314,6 +322,7 @@ mod tests {
             memory_mb: 512,
             serial_log: None,
             forward: Some(Forward::api(50999)),
+            ipv4_only: false,
             reboot: false,
         };
         let line = render(&direct_boot_command(&opts));

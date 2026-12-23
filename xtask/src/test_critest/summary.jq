@@ -7,7 +7,7 @@ def key: [.ContainerHierarchyTexts, .LeafNodeText, .LeafNodeLocation] | tojson;
 [ $selected[] | . as $spec | ($results[($spec | key)] // {}) as $result |
   {name: ([$spec.ContainerHierarchyTexts[], $spec.LeafNodeText] | join(" ")),
    state: (if $result.State == "passed" then "passed"
-           elif $result.State == "skipped" and ($result.Failure.Message // "") != "" then "skipped"
+           elif $result.State == "skipped" and ($result.Failure.Message // "") != "" and (($result.Failure.Message | startswith("Spec skipped because an earlier spec") or startswith("Spec skipped because a BeforeAll")) | not) then "skipped"
            elif ["failed", "panicked", "timedout", "aborted", "interrupted"] | index($result.State) then "failed"
            else "not_run" end),
    reason: ($result.Failure.Message // "")} ] as $cases |
@@ -19,7 +19,9 @@ def key: [.ContainerHierarchyTexts, .LeafNodeText, .LeafNodeLocation] | tojson;
 {registered: ($all | length), upstream_not_selected: (($all | length) - $total),
  validation_total: $total, passed: $passed, failed: $failed, skipped: $skipped, not_run: $not_run,
  pass_percent: (if $total > 0 then 100 * $passed / $total else 0 end),
- complete: ($total > 0 and $not_run == 0 and ($actual[0][0].SpecialSuiteFailureReasons // [] | length) == 0),
+ executed_pass_percent: (if $passed + $failed > 0 then 100 * $passed / ($passed + $failed) else 0 end),
+ complete: ($total > 0 and $not_run == 0 and ($inventory[0][0].PreRunStats.SpecsThatWillRun == $total) and ($actual[0][0].PreRunStats.SpecsThatWillRun == $total) and ($actual[0][0].SpecialSuiteFailureReasons // [] | length) == 0),
  goal_met: ($total > 0 and 100 * $passed >= 95 * $total),
+ upstream_excluded: [$all[] | select(.State != "passed") | {name: ([.ContainerHierarchyTexts[], .LeafNodeText] | join(" ")), state: .State}],
  suite_failure_reasons: ($actual[0][0].SpecialSuiteFailureReasons // []),
  nonpassing: [$cases[] | select(.state != "passed")]}

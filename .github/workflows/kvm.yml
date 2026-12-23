@@ -118,6 +118,7 @@ jobs:
         timeout-minutes: 20
         run: cargo xtask kubelet
       - name: Root filesystem, disk image (built twice, must match) and OVMF (WBS 1.9)
+        id: disk
         run: |
           cargo xtask builder run cargo xtask rootfs
           cargo xtask builder run cargo xtask disk --check
@@ -162,11 +163,14 @@ jobs:
           path: target/cluster/*/console.log
           if-no-files-found: ignore
       - name: "Cluster: down"
+        id: cluster-down
         if: always() && github.event_name == 'workflow_dispatch' && inputs.cluster
         run: cargo xtask cluster down
       # After cluster down: the 3 GB validation VM never overlaps the cluster.
       - name: Full critest validation (WBS 3.14)
-        if: github.event_name == 'workflow_dispatch' && inputs.critest
+        if: >-
+          always() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.critest &&
+          steps.disk.outcome == 'success' && steps.cluster-down.outcome != 'failure'
         timeout-minutes: 70
         run: cargo xtask test critest
       - name: Upload critest console and reports
@@ -179,6 +183,7 @@ jobs:
             target/xtask/test-critest/inventory.json
             target/xtask/test-critest/results.json
             target/xtask/test-critest/summary.json
+            target/xtask/test-critest/environment-error.txt
           if-no-files-found: ignore
       - name: Restore workspace ownership
         if: always()

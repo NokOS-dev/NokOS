@@ -1205,6 +1205,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             host_port: outside.port,
             guest,
         }),
+        ipv4_only: false,
         reboot: case.state == Some(StateDisk::Grow) || case.image == Some(DiskImage::Grown),
     });
     cmd.args(["-qmp", "stdio"])
