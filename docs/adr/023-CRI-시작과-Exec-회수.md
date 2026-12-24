@@ -12,13 +12,23 @@ Exec 도우미는 호출자 또는 자신이 만든 프로세스 그룹에서 �
 
 ### 실제 NokOS KVM 재현
 
-조사 head `1de47b6`의 전체 critest에서 idempotence의 첫 Stop과 기본 stopping container 모두 실패했다. 두 컨테이너는 Start 응답에서 1.3ms 또는 0.5ms 뒤에 SIGTERM을 보낼 시점에서 PID namespace의 PID 1이었다. 당시 `Name=exe`, `SigCgt=0x440`였으며 TERM 비트 `0x4000`은 없었다. 첫 사례는 같은 호스트 PID 1591과 시작 ticks 4966에서 grace 종료 무렵 `Name=top`, `SigCgt=0x3807a27`로 관측됐다. 요청이 60초에 취소된 뒤 SIGKILL로 종료됐다. 이는 exec 및 TERM 핸들러 설치 전 첫 신호의 경합을 뒷받침한다. 핸들러가 없는 PID namespace init의 기본 TERM 처리와 외부 SIGKILL의 차이는 커널 문서와 일치한다. [계측 콘솔 783–917행](https://github.com/NokOS-dev/NokOS/actions/runs/51507896876/artifacts/17737957566), [pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)
+조사 head `1de47b6`의 전체 critest에서 idempotence의 첫 Stop과 기본 stopping container 모두 실패했다. 두 컨테이너는 Start 완료 로그에서 약 1.3ms 또는 0.5ms 뒤에 SIGTERM을 보낼 시점에서 PID namespace의 PID 1이었다. 당시 `Name=exe`, `SigCgt=0x440`였으며 TERM 비트 `0x4000`은 없었다. 첫 사례는 같은 호스트 PID 1591과 시작 ticks 4966에서 grace 종료 무렵 `Name=top`, `SigCgt=0x3807a27`로 관측됐다. 요청이 60초에 취소된 뒤 SIGKILL로 종료됐다. 이는 exec 및 TERM 핸들러 설치 전 첫 신호의 경합을 뒷받침한다. 핸들러가 없는 PID namespace init의 기본 TERM 처리와 외부 SIGKILL의 차이는 커널 문서와 일치한다. [계측 콘솔 783–917행](https://github.com/NokOS-dev/NokOS/actions/runs/51507896876/artifacts/17737957566), [pid_namespaces(7)](https://man7.org/linux/man-pages/man7/pid_namespaces.7.html)
 
 그 첫 사례에서 60초 유예에 98.429ms의 상태 확인 초과 대기가 있었다. 현 구현의 100ms 폴링 간격이 남은 시간보다 길어질 수 있기 때문이다. 폴링 수정을 하더라도 60초 grace를 모두 쓰는 상황에선 같은 60초 상한의 업스트림 요청이 SIGKILL 및 상태 확인보다 먼저 끝날 수 있다.
 
 같은 KVM에서 ExecSync의 도우미 2022는 그룹 SIGKILL 후 signal 9로 회수됐다. 후속 CRI ExecSync에서 `pgrep sleep`이 namespace PID 2를 반환했다. StopPodSandbox가 컨테이너 init 2021에 SIGKILL한 뒤 10초가 지나도 init은 `State=I`, `wchan=zap_pid_ns_processes`에 있었다. 첫 계측의 부모별 자식 인터페이스는 PID 2의 호스트 PID를 제공하지 않아, cgroup 멤버와 시작 ticks를 신호 전후에 비교하는 재검증을 추가했다. Linux 6.18.66의 이 종료 경로는 namespace 외부의 부모를 둔 좀비가 회수되기를 기다린다. [계측 콘솔 949–1068행](https://github.com/NokOS-dev/NokOS/actions/runs/51507896876/artifacts/17737957566), [Linux v6.18.66 pid_namespace.c](https://github.com/gregkh/linux/blob/v6.18.66/kernel/pid_namespace.c#L248-L275)
 
 같은 실행의 runtime VM 시험은 신호 이전에 고정한 pidfd로 SIGKILL된 명령을 직접 wait하고 컨테이너 종료를 검증했다. 실제 nokd에서 이 소유권을 부여하려면 동시 Exec과 재시작/OOM 경계를 포함한 설계 결정이 필요하다. [runtime VM 콘솔](https://github.com/NokOS-dev/NokOS/actions/runs/51507896876/artifacts/17738110591)
+
+### 폴링 수정 후 관측
+
+`f4008bb`는 다음 상태 확인을 남은 grace 또는 기존 폴링 간격 중 짧은 시간까지만 예약한다. 조사 head `b77e48f`에서 idempotence의 첫 Stop은 여전히 exec 전 PID 1의 핸들러가 없는 상태에 걸렸다. 60초 유예 대기의 실측은 처음 조사에서 60.098429초, 수정 뒤 60.001006초였다. client의 60초 만료와 그 뒤 SIGKILL은 남았다.
+
+같은 재검증의 ExecSync는 그룹 신호 직전 `sleep` 호스트 PID 838, namespace PID 2, 시작 ticks 2004, 부모 837을 포착했다. 도우미 837을 signal 9로 wait한 뒤 두 PID가 procfs에서 사라졌고 시험은 통과했다. 조사는 기존 종료 및 회수 구현을 그대로 썼으므로 첫 조사에서 관측한 회수 문제가 해소됐다는 근거는 없다. [재검증 계측 콘솔](https://github.com/NokOS-dev/NokOS/actions/runs/51513079967/artifacts/17740163032)
+
+같은 head의 별도 KVM 반복에서도 호스트 PID 1168, namespace PID 2, 부모 1167을 신호 전에 확인했다. 그룹 SIGKILL 및 도우미 wait 직후 도우미와 명령 모두 procfs에서 사라졌고 ExecSync는 통과했다. 첫 조사에서는 실제 CRI 실패와 init의 namespace 종료 대기를 확인했으나, 두 후속 시험에서 실패가 재현되지 않아 실패한 CRI 요청의 자식 Z 상태와 재부모화 대상은 직접 관측하지 못했다. 기존 runtime VM의 특정 pidfd 회수와 커널의 대기 경로를 설계 검증의 기준으로 삼는다.
+
+반복의 기본 Stop은 Start 완료 로그 약 0.5ms 뒤 SIGTERM 직전에 TERM 핸들러가 없는 PID 1에서 실패했고, grace 경과는 60.001055초였다. removing stopped container의 첫 Stop도 동일한 초기 상태로 실패했다. 이 사례에서는 실측 대기 60.065589초가 남았다. 수정은 예약하는 폴링 지연을 제한하며 실행 시점의 최대 지연을 보장하지 않는다. [동일 head 반복 계측](https://github.com/NokOS-dev/NokOS/actions/runs/51517927604/artifacts/17740304587)
 
 ## 고려한 선택지
 
