@@ -108,8 +108,8 @@ const REBOOTS: &[&str] = &[
 /// The disk of a boot with a STATE partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StateDisk {
-    /// A new shared disk with an empty STATE partition filling it.
-    New,
+    /// A new disk with an empty STATE partition filling it.
+    New(&'static str),
     /// The shared disk as the last boot left it.
     Same,
     /// The shared disk, grown.
@@ -434,15 +434,15 @@ const CASES: &[Case] = &[
         rdinit: Some("/tmpfs-root"),
         absent: &["runtime-check: FAILED"],
     },
-    // Layers unpacked as root, overlayfs and a container on it (WBS 2.6).
-    // The tmpfs root takes trusted xattrs and whiteout devices.
+    // Layers unpacked as root on ext4, overlayfs and a container on it (WBS 2.6).
     Case {
         name: "unpack",
-        var: IN_MEMORY,
+        var: &["/var is on the STATE partition"],
         service: &[],
         messages: &[
             "unpack-check: unpack ok",
             "unpack-check: owners and modes ok",
+            "unpack-check: ext4 file capability ok",
             "unpack-check: whiteouts ok",
             "unpack-check: overlay mount ok",
             "unpack-check: merged view ok",
@@ -452,7 +452,7 @@ const CASES: &[Case] = &[
         ],
         end: None,
         outside: None,
-        state: None,
+        state: Some(StateDisk::New("unpack-state.img")),
         image: None,
         rdinit: Some("/tmpfs-root"),
         absent: &["unpack-check: FAILED"],
@@ -612,7 +612,7 @@ const CASES: &[Case] = &[
         messages: REBOOTS,
         end: Some("guest-reset"),
         outside: None,
-        state: Some(StateDisk::New),
+        state: Some(StateDisk::New(STATE_IMAGE)),
         image: None,
         rdinit: None,
         absent: &[],
@@ -1423,15 +1423,16 @@ const GROWN_MIB: u64 = 128;
 const STATE_IMAGE: &str = "state.img";
 const FOREIGN_IMAGE: &str = "state-foreign.img";
 
-/// Gets the disk for a `state-*` boot ready: raw images with a GPT made by
+/// Gets a STATE disk fixture ready: raw images with a GPT made by
 /// nok-state's own code, which the kernel in the VM reads on its own.
 fn state_disk(work: &Path, step: StateDisk) -> Result<PathBuf> {
     let shared = work.join(STATE_IMAGE);
     match step {
-        StateDisk::New => {
-            let _ = fs::remove_file(&shared);
-            new_state_disk(&shared)?;
-            Ok(shared)
+        StateDisk::New(name) => {
+            let path = work.join(name);
+            let _ = fs::remove_file(&path);
+            new_state_disk(&path)?;
+            Ok(path)
         }
         StateDisk::Same | StateDisk::Grow => {
             let file = fs::OpenOptions::new()
@@ -1699,7 +1700,8 @@ mod tests {
         assert_eq!(
             steps,
             [
-                StateDisk::New,
+                StateDisk::New("unpack-state.img"),
+                StateDisk::New(STATE_IMAGE),
                 StateDisk::Same,
                 StateDisk::Grow,
                 StateDisk::Foreign
