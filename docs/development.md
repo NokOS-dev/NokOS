@@ -790,7 +790,9 @@ gh run watch <run-id>
 
 `cluster=true`는 기존 클러스터 합류 및 smoke 시험도 순차 실행하며 선택 사항입니다. 러너에서는 커널, e2fsprogs, CNI 플러그인 및 정적 OS 바이너리를 준비한 뒤 `cargo xtask test critest`를 실행합니다. 3 GiB 메모리, 2 vCPU, 4 GiB STATE 디스크의 새 VM에서 실제 nok-init과 nokd를 부팅합니다. `nok.test=critest` 시험 서비스가 `/run/nok/cri.sock`으로 연결해 Ginkgo 프로세스 두 개로 전체 검증을 수행합니다. 시험 드라이브와 initramfs의 도구만 사용하며 운영 rootfs에 쉘이나 SSH를 추가하지 않습니다. 이미지·도구의 해시 및 캐시 경로는 [러너 보안 4.5절](ci-runner-security.md#45-cri-전체-호환성-시험-wbs-314-132)을 참고합니다.
 
-`critest=true`는 이 게스트에서만 NRI와 AppArmor를 켭니다. NRI는 NOKCONFIG가 허용한 `critest-00`, `critest-10`을 게스트 Unix 소켓에서 받습니다. cri-tools v1.37.0 고정 소스로 시험 바이너리를 빌드할 때 실제 vendored Stub이 등록하는 이름만 인덱스별 고정 이름으로 바꿉니다. 원본 릴리스로 얻은 142개 등록 목록 및 137개 기본 선택을 시험 빌드의 이름·라벨·소스 위치·선택 상태와 대조합니다. AppArmor는 별도 VM 사례에서 쓰는 고정 parser와 정책 번들을 재사용합니다. nokd가 정책을 적재한 뒤 enforcing 상태와 parser의 정상 정책 수락 및 변조 입력 거절을 확인합니다. 두 Ginkgo worker의 프로필 교체는 기존 시험 진입점이 직렬화합니다.
+`critest=true`는 이 게스트에서만 NRI와 AppArmor를 켭니다. NRI는 NOKCONFIG가 허용한 `critest-00`, `critest-10`을 게스트 Unix 소켓에서 받습니다. cri-tools v1.37.0 고정 소스로 시험 바이너리를 빌드할 때 실제 vendored Stub이 등록하는 이름만 인덱스별 고정 이름으로 바꿉니다. 원본 릴리스로 얻은 142개 등록 목록 및 137개 기본 선택을 시험 빌드의 이름·라벨·소스 위치·선택 상태와 대조합니다. 시험 바이너리의 Go 빌드 정보에 NRI 모듈 `v0.12.2`가 있는지 확인합니다. AppArmor는 별도 VM 사례에서 쓰는 고정 parser와 정책 번들을 재사용합니다. nokd가 정책을 적재한 뒤 enforcing 상태와 parser의 정상 정책 수락 및 변조 입력 거절을 확인합니다. 두 Ginkgo worker의 프로필 교체는 기존 시험 진입점이 직렬화합니다.
+
+GitHub 기본 러너에서는 `cargo xtask test critest --inventory-only`로 VM 없이 같은 빌드 정보와 두 목록을 검사합니다. 원본은 일반 CI의 `critest-inventory` artifact에 남습니다.
 
 실행마다 다음 파일을 `target/xtask/test-critest/`에 남기며, Actions의 `critest-results` artifact에서 받을 수 있습니다.
 
@@ -799,6 +801,7 @@ gh run watch <run-id>
 | `console.log` | 커널, nok-init, nokd 및 critest의 직렬 콘솔 원문 |
 | `release-inventory.json` | 공식 릴리스 바이너리의 dry-run 목록과 기본 선택 |
 | `inventory.json` | 게스트에 넣은 바이너리의 dry-run 목록과 기본 선택 |
+| `nri-build-info.txt` | 게스트 critest의 `go version -m` 출력과 NRI 모듈 버전 |
 | `results.json` | 실제 CRI 호출의 Ginkgo 결과, 개별 실패 및 skip 사유 |
 | `summary.json` | `inventory.json`과 `results.json`을 시험 이름과 소스 위치로 대조한 집계 |
 | `environment-error.txt` | VM 기동·게스트 준비 또는 AppArmor 정책 적재에서 환경 실패가 있으면 사유 기록 |

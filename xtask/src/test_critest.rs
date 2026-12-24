@@ -27,8 +27,6 @@ pub fn run(timeout: Duration) -> Result<()> {
     fs::create_dir_all(&work)?;
     for name in [
         "console.log",
-        "inventory.json",
-        "release-inventory.json",
         "results.json",
         "summary.json",
         "environment-error.txt",
@@ -61,7 +59,26 @@ pub fn run(timeout: Duration) -> Result<()> {
     summary
 }
 
-fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
+pub fn inventory() -> Result<()> {
+    ensure!(
+        cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        "the pinned critest inventory requires Linux x86_64"
+    );
+    prepare_inventory(&util::target_dir().join("xtask/test-critest-inventory"))
+}
+
+fn prepare_inventory(work: &Path) -> Result<()> {
+    for name in [
+        "release-inventory.json",
+        "inventory.json",
+        "nri-build-info.txt",
+    ] {
+        if let Err(error) = fs::remove_file(work.join(name))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+    }
     let release = work.join("release");
     fs::create_dir_all(&release)?;
     let archive = util::fetch(&CRITEST)?;
@@ -79,6 +96,12 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
     let inventory = work.join("inventory.json");
     dry_run(&work.join("critest"), &inventory)?;
     verify_inventory(&release_inventory, &inventory)?;
+    println!("critest inventories match: 142 registered, 137 selected");
+    Ok(())
+}
+
+fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
+    prepare_inventory(work)?;
     let cache = util::cache_dir()?.join("test-images");
     let mut images = test_images::prepare_pinned(&cache, "registry.k8s.io", images::KUBERNETES)?;
     images.extend(test_images::prepare_pinned(

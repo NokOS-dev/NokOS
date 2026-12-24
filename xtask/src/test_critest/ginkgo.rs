@@ -42,18 +42,39 @@ pub fn build(work: &Path) -> Result<()> {
             path,
             original.replace(option, r#"stub.WithPluginName("critest-" + pluginIdx)"#),
         )?;
+        // go test -c omits dependency metadata for a package with only test
+        // files. Give the main package an ordinary import so the pinned Stub
+        // can discover its module version through debug.ReadBuildInfo.
+        fs::write(
+            build.join("cri-tools-1.37.0/cmd/critest/nok_nri_buildinfo.go"),
+            "package main\n\nimport _ \"github.com/containerd/nri/pkg/version\"\n",
+        )?;
         build_binary(
             &build,
             &work.join("ginkgo"),
             &["build"],
             "github.com/onsi/ginkgo/v2/ginkgo",
         )?;
-        build_binary(
-            &build,
-            &work.join("critest"),
-            &["test", "-c"],
-            "./cmd/critest",
-        )
+        let critest = work.join("critest");
+        build_binary(&build, &critest, &["test", "-c"], "./cmd/critest")?;
+        let mut go = Command::new(build.join("go/bin/go"));
+        go.args(["version", "-m"])
+            .arg(critest)
+            .env("GOENV", "off")
+            .env("GOTOOLCHAIN", "local");
+        let build_info = util::output(go)?;
+        fs::write(work.join("nri-build-info.txt"), &build_info)?;
+        ensure!(
+            build_info.lines().any(|line| {
+                let mut fields = line.split_whitespace();
+                fields.next() == Some("dep")
+                    && fields.next() == Some("github.com/containerd/nri")
+                    && fields.next() == Some("v0.12.2")
+            }),
+            "critest build information lacks the pinned NRI v0.12.2 dependency"
+        );
+        println!("critest build information: github.com/containerd/nri v0.12.2");
+        Ok(())
     })();
     fs::remove_dir_all(&build)?;
     result

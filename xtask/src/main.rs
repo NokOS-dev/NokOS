@@ -225,6 +225,9 @@ enum TestCmd {
     Critest {
         #[arg(long, default_value_t = 3300)]
         timeout_secs: u64,
+        /// Compare the pinned Linux x86_64 test inventories without starting a VM.
+        #[arg(long)]
+        inventory_only: bool,
     },
     /// Check the enabled NRI socket and lifecycle inside an isolated KVM guest.
     Nri,
@@ -333,7 +336,14 @@ fn main() -> Result<()> {
         }),
         Cmd::Test { what: TestCmd::Cri } => test_cri::run(),
         Cmd::Test {
-            what: TestCmd::Critest { timeout_secs },
+            what:
+                TestCmd::Critest {
+                    inventory_only: true,
+                    ..
+                },
+        } => test_critest::inventory(),
+        Cmd::Test {
+            what: TestCmd::Critest { timeout_secs, .. },
         } => test_critest::run(Duration::from_secs(timeout_secs)),
         Cmd::Test { what: TestCmd::Nri } => test_nri::run(),
         Cmd::Builder {
