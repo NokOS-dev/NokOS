@@ -42,6 +42,8 @@ pub fn files(work: &Path) -> Result<Vec<(String, u32, Vec<u8>)>> {
     let mut tar = Command::new("tar");
     tar.arg("-xJf").arg(data).arg("-C").arg(&unpack).args([
         "./sbin/apparmor_parser",
+        "./etc/apparmor/parser.conf",
+        "./usr/share/apparmor-features/features",
         "./etc/apparmor.d/abi",
         "./etc/apparmor.d/abstractions",
         "./etc/apparmor.d/tunables",
@@ -71,6 +73,13 @@ pub fn files(work: &Path) -> Result<Vec<(String, u32, Vec<u8>)>> {
             fs::read(unpack.join(source))?,
         ));
     }
+    // Keep the package's default feature ABI and its parser configuration.
+    for path in [
+        "etc/apparmor/parser.conf",
+        "usr/share/apparmor-features/features",
+    ] {
+        files.push((path.to_owned(), 0o644, fs::read(unpack.join(path))?));
+    }
     let includes = unpack.join("etc/apparmor.d");
     include_tree(&includes, &includes, &mut files)?;
     Ok(files)
@@ -83,6 +92,12 @@ fn include_tree(root: &Path, dir: &Path, files: &mut Vec<(String, u32, Vec<u8>)>
         let path = entry.path();
         let kind = entry.file_type()?;
         if kind.is_dir() {
+            let name = path.strip_prefix(root)?;
+            files.push((
+                format!("{TOOL_DIR}/include/{}", name.display()),
+                0o040755,
+                Vec::new(),
+            ));
             include_tree(root, &path, files)?;
         } else {
             ensure!(

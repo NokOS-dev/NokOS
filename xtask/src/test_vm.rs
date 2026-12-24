@@ -1611,7 +1611,13 @@ pub fn initramfs(files: &[(&str, u32, Vec<u8>)]) -> Result<Vec<u8>> {
                 entry(&path[..end], 0o040755, (0, 0), &[])?;
             }
         }
-        entry(path, 0o100000 | mode, (0, 0), data)?;
+        if mode & 0o170000 == 0o040000 {
+            if dirs.insert(path) {
+                entry(path, *mode, (0, 0), &[])?;
+            }
+        } else {
+            entry(path, 0o100000 | mode, (0, 0), data)?;
+        }
     }
     entry("TRAILER!!!", 0, (0, 0), &[])?;
     Ok(out)
@@ -1771,6 +1777,7 @@ mod tests {
             ("init", 0o755, b"#!fake".to_vec()),
             ("usr/bin/nokd", 0o755, b"#!service".to_vec()),
             ("usr/bin/key", 0o600, b"key".to_vec()),
+            ("etc/include.d", 0o040755, Vec::new()),
         ];
         let archive = initramfs(&files).unwrap();
         assert!(archive.starts_with(b"070701"));
@@ -1783,12 +1790,15 @@ mod tests {
             "usr\0",
             "usr/bin\0",
             "usr/bin/nokd\0",
+            "etc/include.d\0",
             "TRAILER!!!\0",
         ] {
             assert_eq!(text.matches(name).count(), 1, "{name:?}");
         }
         let pos = text.find("usr/bin/key").unwrap();
         assert_eq!(&text[pos - 110..pos][14..22], "00008180"); // mode 100600
+        let pos = text.find("etc/include.d").unwrap();
+        assert_eq!(&text[pos - 110..pos][14..22], "000041ed"); // mode 040755
         // dev/console is a character device 5:1.
         let pos = text.find("dev/console").unwrap();
         let header = &text[pos - 110..pos];
