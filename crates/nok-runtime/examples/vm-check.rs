@@ -36,6 +36,10 @@ mod sandbox;
 mod exec;
 
 #[cfg(target_os = "linux")]
+#[path = "vm-check/pod_pid.rs"]
+mod pod_pid;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
     use std::io::{self, BufRead, Read, Write};
@@ -90,13 +94,34 @@ mod linux {
         let args: Vec<String> = std::env::args().collect();
         match args.get(1).map(String::as_str) {
             Some("runtime-init") => std::process::exit(nok_runtime::helper_main(&args[2..])),
+            Some("pod-pid") => {
+                let code = super::pod_pid::subprocess(&args[2..]).unwrap_or_else(|e| {
+                    eprintln!(
+                        "runtime-check: FAILED pod PID subprocess {:?}: {e}",
+                        &args[2..]
+                    );
+                    1
+                });
+                std::process::exit(code);
+            }
             Some("payload") => std::process::exit(payload(args.get(2).map_or("", String::as_str))),
             _ => {}
         }
         // The second run, after the first killed itself (WBS 2.3).
         if let Ok(text) = fs::read_to_string(PHASE) {
             let earlier: usize = text.trim().parse().unwrap_or(1);
-            conclude(earlier + report("vault after restart", vault_after_restart()));
+            let mut client = match VaultClient::from_env() {
+                Ok(Some(client)) => client,
+                other => {
+                    conclude(earlier + report("vault", Err(format!("no vault socket: {other:?}"))))
+                }
+            };
+            let vault = report("vault after restart", vault_after_restart(&mut client));
+            let pid = report(
+                "pod PID after restart",
+                super::pod_pid::after_restart(&mut client).map_err(|e| e.to_string()),
+            );
+            conclude(earlier + vault + pid);
         }
         let mut failed = scenario();
         // Taken only now: the containers above were made while this process
@@ -106,6 +131,10 @@ mod linux {
             other => conclude(failed + report("vault", Err(format!("no vault socket: {other:?}")))),
         };
         failed += report("vault misuse", vault_misuse(&mut client));
+        failed += report(
+            "pod PID before restart",
+            super::pod_pid::before_restart().map_err(|e| e.to_string()),
+        );
         match vault_before_kill(&runtime(), &mut client, failed) {
             // Killed itself; never here.
             Ok(()) => conclude(failed),
@@ -643,11 +672,7 @@ mod linux {
 
     /// Gets back the exit code and the pipe of the container the first run
     /// left behind, with what it wrote while no one read.
-    fn vault_after_restart() -> Result<(), String> {
-        let mut client = match VaultClient::from_env() {
-            Ok(Some(client)) => client,
-            other => return Err(format!("no vault socket: {other:?}")),
-        };
+    fn vault_after_restart(client: &mut VaultClient) -> Result<(), String> {
         let kept = fs::read_to_string(KEPT).map_err(|e| e.to_string())?;
         let mut words = kept.split_whitespace().map(str::parse::<u64>);
         let (Some(Ok(pid)), Some(Ok(start_time))) = (words.next(), words.next()) else {

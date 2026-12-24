@@ -422,10 +422,15 @@ const CASES: &[Case] = &[
             // The vault of nok-init (WBS 2.3): the checker kills itself and
             // gets the container's pipe and exit code back after the restart.
             "runtime-check: vault misuse ok",
+            "runtime-check: pod PID init and pins ok",
+            "runtime-check: pod PID join and isolation ok",
+            "runtime-check: pod PID orphan reaped ok",
             "runtime-check: vault before kill ok",
             "vault: holding 1 keys (1 descriptors) and ",
             "nokd was killed by signal 9, restarting in 200 ms",
             "runtime-check: vault after restart ok",
+            "runtime-check: pod PID restart identity ok",
+            "runtime-check: pod PID exit and cleanup ok",
             "runtime-check: all passed",
         ],
         end: None,
