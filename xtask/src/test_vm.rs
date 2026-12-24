@@ -417,6 +417,7 @@ const CASES: &[Case] = &[
             // Exec into a running container, a port in a Pod's network
             // (WBS 3.11).
             "runtime-check: exec ok",
+            "runtime-check: exec owned reaping ok",
             "runtime-check: sandbox connect ok",
             // The vault of nok-init (WBS 2.3): the checker kills itself and
             // gets the container's pipe and exit code back after the restart.
