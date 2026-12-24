@@ -461,6 +461,7 @@ Phase 4와 Phase 5는 일부 겹쳐 진행하고, Phase 6 후반부터 Phase 7�
 - **작업**: 스트리밍 프로토콜 기술 검증, CRI P0·P1 RPC, pause 없는 샌드박스, CNI 실행기, kubelet 감독·설정 생성·TLS 부트스트랩, 통계 RPC, 적합성 테스트 환경
 - **산출물**: 표준 클러스터에 합류하는 워커 노드 이미지
 - **완료 기준 (G2)**: 노드 Ready, critest 95% 이상 통과(나머지는 사유 기록), kubectl logs·exec·port-forward 동작, Deployment·Service·DaemonSet·Job 샘플 정상, 적합성 테스트 통과율 측정
+- **critest 판정 범위**: v1.37.0 기본 검증 137개에서 최소 131개 성공으로 판정합니다. 업스트림 기본 제외 벤치마크 5개는 별도로 집계하고, 실패·건너뜀·미실행을 모두 보고합니다. 기존 계획의 범위 밖 기능은 실제 시험에 필요한 경우 Phase 3에 추가하고 기능별 설계를 승인합니다([ADR-022](adr/022-G2-CRI-적합성-범위.md)).
 - **시험 클러스터**: Ubuntu kubeadm 컨트롤 플레인(3GB) + NokOS 워커 1대(2GB), 쿠버네티스 1.37.4, CNI는 flannel(Talos 기본값과 같음), kube-proxy는 nftables 모드입니다. critest는 클러스터 없이 시험 VM 한 대에서, 적합성 테스트는 hydrophone으로 수동 실행합니다(#94 결정 6·7).
 - **Talos 기준값**: 부팅, 합류 시간, 유휴 메모리, Pod 100개 메모리를 Phase 3 끝의 선택 작업(3.17)으로 미리 10회씩 잽니다. 30회 측정과 결론은 Phase 5에서 합니다(#94 결정 11).
 
