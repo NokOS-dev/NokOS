@@ -315,13 +315,17 @@ impl NodeStart {
             });
         let found = self.found;
         let started = tokio::task::spawn_blocking(move || {
+            let policy = nokd::apparmor::Policy::load();
+            if let nokd::apparmor::Policy::Failed(error) = &policy {
+                tracing::error!("AppArmor policy unavailable: {error}");
+            }
             let parts = ImageParts::open(settings)?;
-            let node = Node::start(runtime, found, parts.clone())?;
-            Ok::<_, nokd::containers::ContainerError>((node, parts))
+            let node = Node::start(runtime, found, parts.clone(), &policy)?;
+            Ok::<_, nokd::containers::ContainerError>((node, parts, policy))
         })
         .await;
         match started {
-            Ok(Ok((node, parts))) => {
+            Ok(Ok((node, parts, policy))) => {
                 let images = nok_cri::images::Images::new(
                     parts.store,
                     parts.layers,
@@ -330,7 +334,10 @@ impl NodeStart {
                 );
                 let cri = CriParts {
                     images: Some(images),
-                    containers: Arc::new(nokd::containers::cri::Cri(Arc::clone(&node))),
+                    containers: Arc::new(nokd::containers::cri::Cri::new(
+                        Arc::clone(&node),
+                        policy,
+                    )),
                 };
                 (Arc::new(Shared(node)), cri)
             }

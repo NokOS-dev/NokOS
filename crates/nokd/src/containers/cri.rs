@@ -10,16 +10,20 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use nok_cri::containers::apparmor::Profile;
 use nok_cri::containers::convert::Prepared;
 use nok_cri::containers::user::MAX_FILE;
 use nok_cri::containers::{Backend, BackendError, State};
 use nok_image::config::parse_config;
 use nok_image::snapshot::Snapshotter;
 use nok_image::store::read_blob;
+use nok_runtime::apparmor::AppArmor;
 use nok_runtime::config::{Config, Resources};
-use nok_runtime::{Error as RunError, Status, Stdio};
+use nok_runtime::{Container, Error as RunError, Runtime, Status, Stdio};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::process::Signal;
+
+use crate::apparmor::Policy;
 
 use super::logs;
 use super::node::{Entry, Node, lock};
@@ -28,8 +32,8 @@ use super::node::{Entry, Node, lock};
 const REAP_WAIT: Duration = Duration::from_secs(10);
 
 /// The node, as nok-cri's backend.
-#[derive(Debug, Clone)]
-pub struct Cri(pub Arc<Node>);
+#[derive(Debug)]
+pub struct Cri(Arc<Node>, Policy);
 
 fn failed(context: &str) -> impl FnOnce(String) -> BackendError + '_ {
     move |e| BackendError::Failed(format!("{context}: {e}"))
@@ -71,6 +75,10 @@ fn read_in_root(root: &Path, path: &str, max: u64) -> Result<Vec<u8>, String> {
 }
 
 impl Cri {
+    pub fn new(node: Arc<Node>, policy: Policy) -> Self {
+        Self(node, policy)
+    }
+
     /// Waits until the watch thread has reaped `id`.
     fn wait_stopped(&self, id: &str) -> bool {
         let started = Instant::now();
@@ -87,7 +95,30 @@ impl Cri {
     }
 }
 
+pub(super) fn verify_apparmor(
+    runtime: &Runtime,
+    container: &Container,
+    policy: &Policy,
+) -> Result<(), BackendError> {
+    let profile = runtime
+        .apparmor(container)
+        .map_err(|e| run_error(container.id(), e))?;
+    policy.verify(profile.as_ref())?;
+    if let Some(AppArmor::Profile { name, .. }) = profile
+        && runtime.status(container) == Status::Running
+    {
+        runtime
+            .verify_apparmor(container, &name)
+            .map_err(|e| BackendError::Precondition(e.to_string()))?;
+    }
+    Ok(())
+}
+
 impl Backend for Cri {
+    fn apparmor(&self, profile: Profile) -> Result<Option<AppArmor>, BackendError> {
+        self.1.select(profile)
+    }
+
     fn prepare(&self, id: &str, image: &str) -> Result<Prepared, BackendError> {
         let node = &self.0;
         // Until the root filesystem records its layers.
@@ -320,6 +351,7 @@ impl Backend for Cri {
             .get(id)
             .filter(|e| e.cri)
             .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
+        verify_apparmor(&node.runtime, &entry.container, &self.1)?;
         node.runtime
             .exec_command(&entry.container, cmd, tty)
             .map_err(|e| run_error(id, e))
