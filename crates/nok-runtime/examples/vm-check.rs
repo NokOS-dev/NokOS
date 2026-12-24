@@ -987,6 +987,30 @@ mod linux {
                 0
             }
             "exec-inspect" => super::exec::inspect(),
+            "apparmor-probe" | "apparmor-wait" => {
+                let label = fs::read_to_string("/proc/self/attr/apparmor/current")
+                    .expect("probe AppArmor label");
+                let path = Path::new("/tmp/nok-aa-probe");
+                let access = match fs::write(path, b"nok-aa") {
+                    Ok(()) if fs::read(path).as_deref().ok() == Some(b"nok-aa") => "allowed",
+                    Err(error)
+                        if error.kind() == io::ErrorKind::PermissionDenied && !path.exists() =>
+                    {
+                        "denied"
+                    }
+                    result => panic!("unexpected AppArmor probe write result: {result:?}"),
+                };
+                assert!(!Path::new("/sys/kernel/security/apparmor/.load").exists());
+                assert!(!Path::new("/host-kernel/security/apparmor/.load").exists());
+                println!(
+                    "apparmor-probe: {} {access} securityfs-hidden",
+                    label.trim()
+                );
+                if mode == "apparmor-wait" {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+                if access == "denied" { 3 } else { 0 }
+            }
             "exit7" => 7,
             "echo" => {
                 let mut line = String::new();

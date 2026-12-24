@@ -15,6 +15,7 @@ mod kubelet;
 mod ovmf;
 mod proto;
 mod rootfs;
+mod test_apparmor;
 mod test_apps;
 mod test_cri;
 #[cfg(target_os = "linux")]

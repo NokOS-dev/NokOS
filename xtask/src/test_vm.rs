@@ -38,7 +38,8 @@ use nok_state::gpt::{self, Guid, NewPartition};
 use crate::kernel::Profile;
 use crate::vm::{self, Arch, DirectBoot, Forward};
 use crate::{
-    cni, disk, e2fsprogs, ovmf, rootfs, test_images, test_net, test_ntp, test_registry, util,
+    cni, disk, e2fsprogs, ovmf, rootfs, test_apparmor, test_images, test_net, test_ntp,
+    test_registry, util,
 };
 
 /// Messages nok-init prints on startup, in order.
@@ -526,6 +527,25 @@ const CASES: &[Case] = &[
     },
     // The real CRI socket, Pod and container cgroups and log rotation (WBS 3.12).
     Case {
+        name: "cri-apparmor",
+        var: IN_MEMORY,
+        service: &[
+            "cri-apparmor: compiled test policy",
+            "AppArmor policy bundle loaded",
+            "cri-apparmor: profile requests and kernel enforcement ok",
+            "AppArmor policy bundle recovered",
+            "cri-apparmor: recovery, exec and policy loss ok",
+            "cri-apparmor: all passed",
+        ],
+        messages: &[],
+        end: None,
+        outside: None,
+        state: None,
+        image: None,
+        rdinit: None,
+        absent: &["cri-apparmor: FAILED", "AppArmor policy unavailable"],
+    },
+    Case {
         name: "cri-stats",
         var: IN_MEMORY,
         service: &["nokd started", "CRI server listening on /run/nok/cri.sock"],
@@ -868,6 +888,11 @@ const DRIVES: &[Drive] = &[
         pki: false,
     },
     Drive {
+        name: "cri-apparmor",
+        config: TEST_REGISTRY,
+        pki: false,
+    },
+    Drive {
         name: "cri-stats",
         config: TEST_REGISTRY,
         pki: false,
@@ -962,6 +987,8 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         "nok-cri",
         "--example",
         "cri-stats-check",
+        "--example",
+        "cri-apparmor-check",
         "--target",
         Arch::X86_64.musl_target(),
     ]);
@@ -1017,6 +1044,16 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             read(&examples.join("cni-check"))?,
         ),
         (
+            "usr/bin/cri-apparmor-check",
+            0o755,
+            read(&examples.join("cri-apparmor-check"))?,
+        ),
+        (
+            "usr/libexec/nok-test/apparmor/sudo",
+            0o755,
+            read(&examples.join("cri-apparmor-check"))?,
+        ),
+        (
             "usr/bin/cri-stats-check",
             0o755,
             read(&examples.join("cri-stats-check"))?,
@@ -1053,6 +1090,10 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         .collect();
     for (path, data) in &plugins {
         files.push((path, 0o755, data.clone()));
+    }
+    let tools = test_apparmor::files(&work)?;
+    for (path, mode, data) in &tools {
+        files.push((path.as_str(), *mode, data.clone()));
     }
     fs::write(&initrd, initramfs(&files)?)?;
 

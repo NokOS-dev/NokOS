@@ -113,6 +113,10 @@ fn main() {
             clock.show_jump();
             return;
         }
+        Some("cri-apparmor-check") => {
+            let error = Command::new("/usr/bin/cri-apparmor-check").exec();
+            panic!("cannot run cri-apparmor-check: {error}");
+        }
         Some("cri-stats-check") => {
             let error = Command::new("/usr/bin/cri-stats-check").exec();
             panic!("cannot run cri-stats-check: {error}");
@@ -186,7 +190,16 @@ fn main() {
         .find_map(|w| w.strip_prefix("nok.test.ntp="))
         .map(|port| format!("--ntp-server=10.0.2.2:{port}"))
         .unwrap_or_default();
-    if words.contains(&"nok.test=cri-stats") {
+    if words.contains(&"nok.test=cri-apparmor") {
+        if run == 1 {
+            let status = Command::new("/usr/bin/cri-apparmor-check")
+                .arg("prepare")
+                .status()
+                .expect("prepare AppArmor test policy");
+            assert!(status.success(), "AppArmor policy preparation failed");
+        }
+        become_nokd((run == 1).then_some("cri-apparmor-check"), &[]);
+    } else if words.contains(&"nok.test=cri-stats") {
         become_nokd((run == 1).then_some("cri-stats-check"), &[]);
     } else if words.contains(&"nok.test=net-dhcp") {
         become_nokd((run == 1).then_some("show-network-and-kill"), &[&ntp]);
