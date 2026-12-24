@@ -307,7 +307,11 @@ impl RuntimeService for Runtime {
     ) -> Result<Response<StopContainerResponse>, Status> {
         let request = request.into_inner();
         let timeout = Duration::from_secs(u64::try_from(request.timeout).unwrap_or(0));
-        self.containers.stop(&request.container_id, timeout).await?;
+        let containers = Arc::clone(&self.containers);
+        // The grace period and forced kill must finish even if the RPC is cancelled.
+        tokio::spawn(async move { containers.stop(&request.container_id, timeout).await })
+            .await
+            .map_err(|error| Status::internal(format!("stop container task: {error}")))??;
         Ok(Response::new(StopContainerResponse {}))
     }
 
