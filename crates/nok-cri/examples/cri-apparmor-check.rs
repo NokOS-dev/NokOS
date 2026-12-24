@@ -33,7 +33,7 @@ fn main() {
 mod linux {
     use std::collections::VecDeque;
     use std::fs;
-    use std::io::{self, Read};
+    use std::io::{self, Read, Seek, SeekFrom};
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -230,26 +230,54 @@ mod linux {
         .await
     }
 
-    async fn verify_audit() -> Result<()> {
+    fn audit_log() -> Result<fs::File> {
         let mut file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
             .open("/dev/kmsg")?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(file)
+    }
+
+    async fn verify_audit(mut file: fs::File) -> Result<()> {
         let mut buffer = [0; 4096];
         let deadline = Instant::now() + Duration::from_secs(2);
+        let profile = format!(" profile=\"{AUDIT}\"");
         let mut recent = VecDeque::new();
-        loop {
+        while Instant::now() < deadline {
             match file.read(&mut buffer) {
                 Ok(n) => {
                     let entry = String::from_utf8_lossy(&buffer[..n]);
-                    if entry.contains("apparmor=\"AUDIT\"")
-                        && entry.contains(&format!("profile=\"{AUDIT}\""))
-                        && entry.contains("name=\"/tmp/nok-aa-probe\"")
+                    let Some((header, message)) = entry.split_once(';') else {
+                        continue;
+                    };
+                    // /dev/kmsg encodes facility and priority in the first field.
+                    // Only kernel records have facility LOG_KERN (priority < 8).
+                    let kernel = header
+                        .split(',')
+                        .next()
+                        .and_then(|priority| priority.parse::<u8>().ok())
+                        .is_some_and(|priority| priority < 8);
+                    // The audit printk fallback prefixes common LSM records (AUDIT_AVC).
+                    let write = message.split_ascii_whitespace().any(|field| {
+                        field
+                            .strip_prefix("requested_mask=\"")
+                            .and_then(|mask| mask.strip_suffix('"'))
+                            .is_some_and(|mask| mask.contains('w'))
+                    });
+                    if kernel
+                        && message.starts_with("audit: type=1400 audit(")
+                        && message.contains(" apparmor=\"AUDIT\"")
+                        && message.contains(" operation=\"open\"")
+                        && message.contains(" class=\"file\"")
+                        && message.contains(&profile)
+                        && message.contains(" name=\"/tmp/nok-aa-probe\"")
+                        && write
                     {
                         println!("cri-apparmor: audit write recorded: {}", entry.trim_end());
                         return Ok(());
                     }
-                    if entry.contains("apparmor=\"") {
+                    if message.contains(" apparmor=\"") {
                         if recent.len() == 12 {
                             recent.pop_front();
                         }
@@ -257,17 +285,15 @@ mod linux {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "audit profile write was not recorded; recent audit entries: {recent:?}"
-                        )
-                        .into());
-                    }
                     tokio::time::sleep(POLL).await;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(format!("read /dev/kmsg: {error}").into()),
             }
         }
+        Err(
+            format!("audit profile write was not recorded; recent AppArmor entries: {recent:?}")
+                .into(),
+        )
     }
 
     async fn fixture(client: &mut Grpc<Channel>) -> Result<Pod> {
@@ -398,6 +424,7 @@ mod linux {
             "direct policy bind"
         );
 
+        let audit = audit_log()?;
         let mut number = 0;
         for (target, expected) in [(DENY, "denied"), (AUDIT, "allowed")] {
             let legacy = format!("localhost/{target}");
@@ -442,7 +469,7 @@ mod linux {
                 remove(&mut client, &id).await?;
             }
         }
-        verify_audit().await?;
+        verify_audit(audit).await?;
 
         for (name, requested, privileged) in [
             (
