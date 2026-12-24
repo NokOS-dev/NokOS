@@ -24,6 +24,7 @@
 //! The other boots get the same kernel with QEMU's -append, and their
 //! initramfs must win over the built-in `root=`.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
@@ -1297,7 +1298,10 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
                 let _ = child.kill();
             }
         }
-        let up = case.end.is_none() && missing(case, &read_lossy(&log)).is_none();
+        let up = case.end.is_none() && {
+            let console = read_lossy(&log);
+            missing(case, &console_for_markers(case, &console)).is_none()
+        };
         if up || start.elapsed() > timeout {
             if up {
                 std::thread::sleep(SETTLE);
@@ -1359,11 +1363,15 @@ fn boot_stages(console: &str) -> Vec<&str> {
 
 /// `ended`: `None` if QEMU was still running, else the reason it reported.
 fn judge(case: &Case, console: &str, ended: Option<Option<&str>>) -> Result<()> {
+    let markers = console_for_markers(case, console);
     let forbidden = FORBIDDEN.iter().chain(case.absent);
-    if let Some(text) = forbidden.into_iter().find(|t| console.contains(**t)) {
+    if let Some(text) = forbidden
+        .into_iter()
+        .find(|t| console.contains(**t) || markers.contains(**t))
+    {
         bail!("console contains {text:?}");
     }
-    if let Some(message) = missing(case, console) {
+    if let Some(message) = missing(case, &markers) {
         bail!("missing or out of order: {message:?} (QEMU ended: {ended:?})");
     }
     if ended != case.end.map(Some) {
@@ -1550,6 +1558,38 @@ pub(crate) fn read_lossy(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Repair printk interruptions only in the AppArmor marker view (#150).
+fn console_for_markers<'a>(case: &Case, console: &'a str) -> Cow<'a, str> {
+    const OVERFLOW: &str = "] audit: kauditd hold queue overflow";
+    if case.name != "cri-apparmor" || !console.contains(OVERFLOW) {
+        return Cow::Borrowed(console);
+    }
+
+    let without_interruption = |line: &'a str| -> Option<&'a str> {
+        let body = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))?;
+        let (before, stamp) = body.strip_suffix(OVERFLOW)?.rsplit_once('[')?;
+        let (padded_seconds, micros) = stamp.split_once('.')?;
+        let seconds = padded_seconds.trim_start_matches(' ');
+        // printk uses [%5lu.%06lu]. Keep standalone records and line breaks.
+        (!before.is_empty()
+            && !seconds.is_empty()
+            && padded_seconds.len() == seconds.len().max(5)
+            && seconds.bytes().all(|b| b.is_ascii_digit())
+            && micros.len() == 6
+            && micros.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(before)
+    };
+
+    Cow::Owned(
+        console
+            .split_inclusive('\n')
+            .map(|line| without_interruption(line).unwrap_or(line))
+            .collect(),
+    )
+}
+
 /// First expected message that is not on the console after the ones before it.
 fn missing(case: &Case, console: &str) -> Option<&'static str> {
     missing_of(
@@ -1676,6 +1716,84 @@ mod tests {
         assert_eq!(missing(case, &good), None);
         let reversed: Vec<_> = good.lines().rev().collect();
         assert!(missing(case, &reversed.join("\n")).is_some());
+    }
+
+    const APPARMOR_ENFORCEMENT: &str = "cri-apparmor: profile requests and kernel enforcement ok";
+    // The split marker from console.log lines 768–769 in #150.
+    const INTERRUPTED_ENFORCEMENT: &str = "cri-apparmor: pr[    4.520089] audit: kauditd hold queue overflow\r\n\
+         ofile requests and kernel enforcement ok";
+
+    #[test]
+    fn apparmor_accepts_the_marker_interrupted_by_audit_printk() {
+        let case = case("cri-apparmor");
+        let console = good_console(case).replace(APPARMOR_ENFORCEMENT, INTERRUPTED_ENFORCEMENT);
+        judge(case, &console, None).unwrap();
+    }
+
+    #[test]
+    fn apparmor_audit_noise_does_not_supply_a_missing_marker() {
+        let case = case("cri-apparmor");
+        for fragment in [
+            "[    4.520089] audit: kauditd hold queue overflow",
+            "cri-apparmor: pr\r\nofile requests and kernel enforcement ok",
+            "cri-apparmor: pr\r\n[    4.520089] audit: kauditd hold queue overflow\r\n\
+             ofile requests and kernel enforcement ok",
+            "cri-apparmor: pr[    x.520089] audit: kauditd hold queue overflow\r\n\
+             ofile requests and kernel enforcement ok",
+            "cri-apparmor: pr[    4.520089] audit: kauditd hold queue overflow extra\r\n\
+             ofile requests and kernel enforcement ok",
+            "cri-apparmor: pr[    4.520089] audit: another message\r\n\
+             ofile requests and kernel enforcement ok",
+        ] {
+            let console = good_console(case).replace(APPARMOR_ENFORCEMENT, fragment);
+            let error = judge(case, &console, None).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("missing or out of order: {APPARMOR_ENFORCEMENT:?} (QEMU ended: None)"),
+                "{fragment:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn apparmor_repaired_marker_still_has_to_precede_recovery() {
+        let case = case("cri-apparmor");
+        let recovered = "AppArmor policy bundle recovered";
+        let console = good_console(case)
+            .replace(APPARMOR_ENFORCEMENT, "")
+            .replace(
+                recovered,
+                &format!("{recovered}\n{INTERRUPTED_ENFORCEMENT}"),
+            );
+        let error = judge(case, &console, None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("missing or out of order: {recovered:?}"))
+        );
+    }
+
+    #[test]
+    fn apparmor_rejects_raw_and_interrupted_failures() {
+        let case = case("cri-apparmor");
+        let good = good_console(case);
+        let repaired = good.replace(APPARMOR_ENFORCEMENT, INTERRUPTED_ENFORCEMENT);
+        for (console, failure) in [
+            (
+                format!("{repaired}\ncri-apparmor: FAILED"),
+                "cri-apparmor: FAILED",
+            ),
+            (format!("{repaired}\nKernel panic"), "Kernel panic"),
+            (
+                format!(
+                    "{good}\ncri-apparmor: FA[    4.520089] audit: kauditd hold queue overflow\r\nILED"
+                ),
+                "cri-apparmor: FAILED",
+            ),
+        ] {
+            let error = judge(case, &console, None).unwrap_err();
+            assert_eq!(error.to_string(), format!("console contains {failure:?}"));
+        }
     }
 
     #[test]
