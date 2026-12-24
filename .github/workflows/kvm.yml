@@ -194,6 +194,7 @@ jobs:
           path: |
             target/xtask/test-critest/console.log
             target/xtask/test-critest/inventory.json
+            target/xtask/test-critest/release-inventory.json
             target/xtask/test-critest/results.json
             target/xtask/test-critest/summary.json
             target/xtask/test-critest/environment-error.txt

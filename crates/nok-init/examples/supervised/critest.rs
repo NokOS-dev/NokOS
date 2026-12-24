@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::Command;
@@ -15,6 +15,7 @@ use rustix::mount::{MountFlags, UnmountFlags, mount, unmount};
 const DRIVE: &str = "/run/critest-drive";
 const BIN: &str = "/run/critest-bin";
 const SOCKET: &str = "/run/nok/cri.sock";
+const NRI_SOCKET: &str = "/run/nok/nri/nri.sock";
 const CNI: &str = r#"{"name":"critest","cniVersion":"1.0.0","plugins":[
     {"type":"bridge","bridge":"cni0","isGateway":true,"hairpinMode":true,"ipMasq":false,
      "ipam":{"type":"host-local","ranges":[[{"subnet":"10.88.0.0/16"}]],
@@ -62,11 +63,12 @@ fn run_mounted() -> io::Result<i32> {
     let start = Instant::now();
     let timeline = Path::new(boot::DIR).join(boot::NOKD_FILE);
     while UnixStream::connect(SOCKET).is_err()
+        || !Path::new(NRI_SOCKET).exists()
         || !Timeline::load(&timeline).is_ok_and(|stages| stages.get(stage::TIME_SYNC).is_some())
     {
         if start.elapsed() > Duration::from_secs(120) {
             return Err(io::Error::other(
-                "CRI socket, network or time synchronization not ready",
+                "CRI or NRI socket, network or time synchronization not ready",
             ));
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -78,7 +80,13 @@ fn run_mounted() -> io::Result<i32> {
             "test configuration or STATE disk not loaded",
         ));
     }
-    println!("critest-test: starting full validation on {SOCKET}");
+    let socket = fs::symlink_metadata(NRI_SOCKET)?;
+    if !socket.file_type().is_socket() || socket.uid() != 0 || socket.mode() & 0o777 != 0o600 {
+        return Err(io::Error::other(
+            "NRI socket must be root-owned and private",
+        ));
+    }
+    println!("critest-test: starting full validation on {SOCKET} with NRI at {NRI_SOCKET}");
     let status = invoke("results.json")?;
     let code = status
         .code()
@@ -92,6 +100,7 @@ fn invoke(report: &str) -> io::Result<std::process::ExitStatus> {
     command.args([
         "--runtime-endpoint=unix:///run/nok/cri.sock",
         "--image-endpoint=unix:///run/nok/cri.sock",
+        &format!("--nri-socket={NRI_SOCKET}"),
         "--parallel=2",
         "--ginkgo.no-color",
         "--ginkgo.timeout=50m",

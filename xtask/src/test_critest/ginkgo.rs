@@ -1,8 +1,8 @@
 //! critest's upstream parallel mode invokes the Ginkgo CLI as a separate
-//! binary. Build the exact vendored CLI from the pinned cri-tools release.
+//! binary. Build it and the guest critest from the same pinned sources.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Result, ensure};
@@ -15,7 +15,7 @@ const SOURCE: Pinned = Pinned {
     file: "cri-tools-v1.37.0-source.tar.gz",
 };
 
-pub fn build(work: &Path) -> Result<PathBuf> {
+pub fn build(work: &Path) -> Result<()> {
     let source = util::fetch(&SOURCE)?;
     let go = util::fetch(&crate::kubelet::GO)?;
     let build = std::path::absolute(work.join("ginkgo-build"))?;
@@ -28,11 +28,43 @@ pub fn build(work: &Path) -> Result<PathBuf> {
         tar.arg("-xzf").arg(archive).arg("-C").arg(&build);
         util::run(tar)?;
     }
-    let output = std::path::absolute(work.join("ginkgo"))?;
+    let result = (|| {
+        // The guest allowlist accepts exactly one identity per index. Change
+        // only the registered name, keeping the original indices and Stub.
+        let path = build.join("cri-tools-1.37.0/pkg/validate/nri_util_linux.go");
+        let original = fs::read_to_string(&path)?;
+        let option = "stub.WithPluginName(pluginName)";
+        ensure!(
+            original.matches(option).count() == 1,
+            "unexpected cri-tools NRI plugin registration source"
+        );
+        fs::write(
+            path,
+            original.replace(option, r#"stub.WithPluginName("critest-" + pluginIdx)"#),
+        )?;
+        build_binary(
+            &build,
+            &work.join("ginkgo"),
+            &["build"],
+            "github.com/onsi/ginkgo/v2/ginkgo",
+        )?;
+        build_binary(
+            &build,
+            &work.join("critest"),
+            &["test", "-c"],
+            "./cmd/critest",
+        )
+    })();
+    fs::remove_dir_all(&build)?;
+    result
+}
+
+fn build_binary(build: &Path, output: &Path, action: &[&str], package: &str) -> Result<()> {
+    let output = std::path::absolute(output)?;
     let mut go = Command::new(build.join("go/bin/go"));
     go.current_dir(build.join("cri-tools-1.37.0"))
+        .args(action)
         .args([
-            "build",
             "-p=2",
             "-trimpath",
             "-buildvcs=false",
@@ -40,7 +72,7 @@ pub fn build(work: &Path) -> Result<PathBuf> {
             "-o",
         ])
         .arg(&output)
-        .arg("github.com/onsi/ginkgo/v2/ginkgo")
+        .arg(package)
         .env_remove("GOROOT")
         .env("GOENV", "off")
         .env("GOTOOLCHAIN", "local")
@@ -53,13 +85,12 @@ pub fn build(work: &Path) -> Result<PathBuf> {
         .env("CGO_ENABLED", "0")
         .env("GOOS", "linux")
         .env("GOARCH", "amd64");
-    let result = util::run(go);
-    fs::remove_dir_all(&build)?;
-    result?;
+    util::run(go)?;
     ensure!(
         crate::cni::is_static_elf(&fs::read(&output)?)?,
-        "Ginkgo must be static"
+        "{} must be static",
+        output.display()
     );
-    println!("Ginkgo v2.32.1 SHA-256 {}", util::sha256(&output)?);
-    Ok(output)
+    println!("{} SHA-256 {}", output.display(), util::sha256(&output)?);
+    Ok(())
 }

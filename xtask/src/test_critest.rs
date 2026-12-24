@@ -28,6 +28,7 @@ pub fn run(timeout: Duration) -> Result<()> {
     for name in [
         "console.log",
         "inventory.json",
+        "release-inventory.json",
         "results.json",
         "summary.json",
         "environment-error.txt",
@@ -61,30 +62,23 @@ pub fn run(timeout: Duration) -> Result<()> {
 }
 
 fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
+    let release = work.join("release");
+    fs::create_dir_all(&release)?;
     let archive = util::fetch(&CRITEST)?;
     let mut tar = Command::new("tar");
     tar.arg("-xzf")
         .arg(archive)
         .arg("-C")
-        .arg(work)
+        .arg(&release)
         .arg("critest");
     util::run(tar)?;
-    ensure!(
-        cni::is_static_elf(&fs::read(work.join("critest"))?)?,
-        "critest must be static"
-    );
-    // The dry run discovers every spec on the runner without a CRI server.
-    // Keep its inventory even if the VM cannot start or an image fetch fails.
-    let mut inventory = Command::new(work.join("critest"));
-    inventory
-        .args(["--ginkgo.dry-run", "--ginkgo.no-color"])
-        .arg(format!(
-            "--ginkgo.json-report={}",
-            work.join("inventory.json").display()
-        ))
-        .stdout(Stdio::null());
-    util::run(inventory)?;
-    let ginkgo = ginkgo::build(work)?;
+    // Preserve the official inventory even if the guest binary cannot be built.
+    let release_inventory = work.join("release-inventory.json");
+    dry_run(&release.join("critest"), &release_inventory)?;
+    ginkgo::build(work)?;
+    let inventory = work.join("inventory.json");
+    dry_run(&work.join("critest"), &inventory)?;
+    verify_inventory(&release_inventory, &inventory)?;
     let cache = util::cache_dir()?.join("test-images");
     let mut images = test_images::prepare_pinned(&cache, "registry.k8s.io", images::KUBERNETES)?;
     images.extend(test_images::prepare_pinned(
@@ -94,8 +88,13 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
     )?);
     let registry = test_registry::start_cached(&images)?;
     let ntp = test_ntp::start()?;
-    let config = format!(
+    let mut config = format!(
         "version: 1\nnetwork:\n  ipv4:\n    address: 10.0.2.15/24\n    dns: [127.0.0.1]\ntime:\n  servers: [\"10.0.2.2:{ntp}\"]\nregistries:\n  mirrors:\n    registry.k8s.io: [\"http://10.0.2.2:{registry}\"]\n    k8s.gcr.io: [\"http://10.0.2.2:{registry}\"]\n    gcr.io: [\"http://10.0.2.2:{registry}\"]\n  insecure: [\"10.0.2.2:{registry}\"]\n"
+    );
+    // The Serial specs register and tear down the Stubs themselves. Outside
+    // their lifetime the full suite must still be able to admit workloads.
+    config.push_str(
+        "nri:\n  plugins:\n    - {name: critest-00, index: '00'}\n    - {name: critest-10, index: '10'}\n",
     );
     let config_drive = test_vm::config_drive(work, "critest", &config, None)?;
     let drive = work.join("test.img");
@@ -106,7 +105,7 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
     copy.arg("-i")
         .arg(&drive)
         .arg(work.join("critest"))
-        .arg(ginkgo)
+        .arg(work.join("ginkgo"))
         .arg("::/");
     util::run(copy)?;
 
@@ -175,6 +174,38 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
         start.elapsed().as_secs_f64()
     );
     outcome
+}
+
+fn dry_run(binary: &Path, report: &Path) -> Result<()> {
+    let mut command = Command::new(binary);
+    command
+        .args(["--ginkgo.dry-run", "--ginkgo.no-color"])
+        .arg(format!("--ginkgo.json-report={}", report.display()))
+        .stdout(Stdio::null());
+    util::run(command)
+}
+
+fn verify_inventory(release: &Path, guest: &Path) -> Result<()> {
+    let mut jq = Command::new("jq");
+    jq.args(["-ne", "--slurpfile", "release"])
+        .arg(release)
+        .arg("--slurpfile")
+        .arg("guest")
+        .arg(guest)
+        .arg(
+            r#"
+            def specs: [.SpecReports[] | select(.LeafNodeType == "It") |
+                [.ContainerHierarchyTexts, .ContainerHierarchyLabels, .LeafNodeText,
+                 .LeafNodeLabels, (.LeafNodeLocation.FileName | split("/") | last),
+                 .LeafNodeLocation.LineNumber, .State]] | sort;
+            ($release[0][0] | specs) as $official |
+            ($guest[0][0] | specs) as $rebuilt |
+            ($official | length) == 142 and
+            ($official | map(select(.[-1] == "passed")) | length) == 137 and
+            $official == $rebuilt
+            "#,
+        );
+    util::run(jq).context("guest critest inventory differs from the pinned release or G2 scope")
 }
 
 fn initramfs(work: &Path) -> Result<PathBuf> {
