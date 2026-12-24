@@ -18,7 +18,8 @@ use prost::Message;
 use schema::*;
 use tokio::net::UnixListener;
 use tokio::process::Command;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
 use ttrpc::asynchronous::transport::{Listener, Socket};
 use ttrpc::asynchronous::{Client, MethodHandler, Server, Service, TtrpcContext};
 use ttrpc::{Code, Request, Response};
@@ -100,8 +101,13 @@ async fn check(go: &Path, socket: &Path) -> Result<()> {
         "RegisterPlugin".to_owned(),
         Box::new(Registration(Mutex::new(Some(registered)))),
     );
+    // The listener stays open until explicit shutdown, even after accepting
+    // the only test connection. A finite stream can end the library's
+    // accept task before Server::shutdown sends its stop request.
+    let (listener_open, incoming) = mpsc::channel(1);
+    listener_open.send(Ok(runtime)).await?;
     let mut server = Server::new()
-        .add_listener(Listener::new(tokio_stream::once(Ok(runtime))))
+        .add_listener(Listener::new(ReceiverStream::new(incoming)))
         .register_service(HashMap::from([(
             RUNTIME.to_owned(),
             Service {
@@ -188,6 +194,7 @@ async fn check(go: &Path, socket: &Path) -> Result<()> {
     drop(oracle.stdin.take());
     ensure!(oracle.wait().await?.success(), "Go Stub failed");
     server.shutdown().await?;
+    drop(listener_open);
     println!("NRI wire probe passed");
     Ok(())
 }
