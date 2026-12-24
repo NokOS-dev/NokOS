@@ -23,6 +23,7 @@ mod init;
 mod input;
 mod logs;
 mod loopback;
+mod pod_init;
 mod recovery;
 mod sandbox;
 mod supervise;

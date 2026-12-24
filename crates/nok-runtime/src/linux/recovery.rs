@@ -17,7 +17,7 @@ use crate::recover::{Decision, Probe, decide};
 use crate::state::{Broken, ContainerState, Exit, Status};
 
 /// The cgroup parent of containers without a `cgroupsPath`.
-const DEFAULT_PARENT: &str = "nok";
+pub(super) const DEFAULT_PARENT: &str = "nok";
 
 /// A container found again.
 #[derive(Debug)]

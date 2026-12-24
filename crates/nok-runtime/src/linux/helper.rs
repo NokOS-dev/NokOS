@@ -17,6 +17,14 @@ use crate::config::{Config, NamespaceType};
 /// Must be called first thing in a fresh process, before any thread starts:
 /// it forks and the child runs Rust code.
 pub fn helper_main(args: &[String]) -> i32 {
+    if let [mode, rest @ ..] = args
+        && matches!(
+            mode.as_str(),
+            "pod-init" | "pod-init-launch" | "pod-init-child"
+        )
+    {
+        return super::pod_init::helper_main(mode, rest);
+    }
     if let [mode, dir] = args
         && mode == "sandbox"
     {

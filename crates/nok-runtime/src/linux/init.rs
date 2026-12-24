@@ -146,10 +146,7 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
     }
 
     rustix::process::fchdir(&root_fd).map_err(|e| format!("chdir to the root: {e}"))?;
-    rustix::process::pivot_root(".", ".").map_err(|e| format!("pivot_root: {e}"))?;
-    rustix::mount::unmount(".", UnmountFlags::DETACH)
-        .map_err(|e| format!("detach the host root: {e}"))?;
-    rustix::process::chdir("/").map_err(|e| format!("chdir /: {e}"))?;
+    pivot_to_cwd()?;
     if config.root.readonly {
         rustix::mount::mount_remount("/", MountFlags::BIND | MountFlags::RDONLY, "")
             .map_err(|e| format!("make the root read-only: {e}"))?;
@@ -185,6 +182,15 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
         Ok(1) => Ok(executable),
         _ => Err("never started".to_owned()),
     }
+}
+
+/// Changes to the mounted root at cwd and detaches the entire old tree.
+pub(super) fn pivot_to_cwd() -> Result<(), String> {
+    rustix::process::pivot_root(".", ".").map_err(|e| format!("pivot_root: {e}"))?;
+    rustix::mount::unmount(".", UnmountFlags::DETACH)
+        .map_err(|e| format!("detach the host root: {e}"))?;
+    rustix::process::chdir("/").map_err(|e| format!("chdir /: {e}"))?;
+    Ok(())
 }
 
 fn is_executable(path: &str) -> bool {
@@ -420,23 +426,7 @@ pub(super) fn lock_down(config: &Config) -> Result<(), String> {
             .map(CapabilitySet::from_bits_retain)
             .map_err(|name| format!("unknown capability {name}"))
     };
-    // Needs CAP_SETPCAP, so before anything else is dropped. Numbers past
-    // the kernel's last capability fail with EINVAL; there is nothing to drop.
-    let bounding = set(&caps.bounding)?;
-    for number in 0..64 {
-        let cap = CapabilitySet::from_bits_retain(1u64 << number);
-        if bounding.contains(cap) {
-            continue;
-        }
-        match rustix::thread::remove_capability_from_bounding_set(cap) {
-            Ok(()) | Err(rustix::io::Errno::INVAL) => {}
-            Err(e) => {
-                return Err(format!(
-                    "drop capability {number} from the bounding set: {e}"
-                ));
-            }
-        }
-    }
+    drop_bounding_except(set(&caps.bounding)?)?;
     // Keep the permitted set across setuid, then cut it to what is asked.
     rustix::thread::set_keep_capabilities(true).map_err(|e| format!("keepcaps: {e}"))?;
     switch_user(config)?;
@@ -457,6 +447,27 @@ pub(super) fn lock_down(config: &Config) -> Result<(), String> {
     }
     // Last: from here on only the calls the profile allows, up to exec.
     seccomp::install(&filters)?;
+    Ok(())
+}
+
+pub(super) fn drop_bounding_except(bounding: rustix::thread::CapabilitySet) -> Result<(), String> {
+    use rustix::thread::CapabilitySet;
+    // Needs CAP_SETPCAP, so before anything else is dropped. Numbers past
+    // the kernel's last capability fail with EINVAL; there is nothing to drop.
+    for number in 0..64 {
+        let cap = CapabilitySet::from_bits_retain(1u64 << number);
+        if bounding.contains(cap) {
+            continue;
+        }
+        match rustix::thread::remove_capability_from_bounding_set(cap) {
+            Ok(()) | Err(rustix::io::Errno::INVAL) => {}
+            Err(e) => {
+                return Err(format!(
+                    "drop capability {number} from the bounding set: {e}"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
