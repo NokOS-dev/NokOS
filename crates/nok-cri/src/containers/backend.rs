@@ -45,6 +45,22 @@ pub trait Backend: Send + Sync + 'static {
     /// root filesystem of container `id`. Also reads the image's
     /// `/etc/passwd` and `/etc/group`, without leaving the root.
     fn prepare(&self, id: &str, image: &str) -> Result<Prepared, BackendError>;
+    /// Resolves a CRI request against the node's approved policy.
+    fn apparmor(
+        &self,
+        profile: super::apparmor::Profile,
+    ) -> Result<Option<nok_runtime::apparmor::AppArmor>, BackendError> {
+        use super::apparmor::Profile;
+        use nok_runtime::apparmor::AppArmor;
+        match profile {
+            Profile::Unspecified => Ok(None),
+            Profile::Unconfined => Ok(Some(AppArmor::Unconfined)),
+            _ => Err(BackendError::Precondition(
+                "AppArmor policy is not configured".to_owned(),
+            )),
+        }
+    }
+
     /// Creates the container, not started; its output goes to the CRI log
     /// at `log`, or nowhere. With `stdin`, its standard input is a pipe
     /// that [`Backend::stdin`] writes (WBS 3.11).

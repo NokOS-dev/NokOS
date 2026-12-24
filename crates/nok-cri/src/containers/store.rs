@@ -633,8 +633,11 @@ fn make(
         sandbox_dir,
         files: &files,
     };
-    let converted =
+    let mut converted =
         convert(context, &prepared).map_err(|e| Status::invalid_argument(e.to_string()))?;
+    converted.config.process.apparmor = backend
+        .apparmor(converted.apparmor)
+        .map_err(backend_status)?;
     record.image_id = prepared.image_id;
     record.uid = converted.user.uid;
     record.gid = converted.user.gid;

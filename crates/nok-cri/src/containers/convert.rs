@@ -53,6 +53,7 @@ pub struct Context<'a> {
 /// The runtime configuration and what the record keeps of it.
 #[derive(Debug, Clone)]
 pub struct Converted {
+    pub apparmor: super::apparmor::Profile,
     pub config: Config,
     pub user: Resolved,
     /// The signal that stops the container.
@@ -442,12 +443,6 @@ pub fn convert(context: Context<'_>, prepared: &Prepared) -> Result<Converted, C
         caps.map_or(&[], |c| c.add_capabilities.as_slice()),
         caps.map_or(&[], |c| c.drop_capabilities.as_slice()),
     )?;
-    if security
-        .and_then(|s| s.apparmor.as_ref())
-        .is_some_and(|p| p.profile_type() == ProfileType::Localhost)
-    {
-        return Err(ConvertError::Unsupported("AppArmor profiles".to_owned()));
-    }
     // No profile at all, as a missing one in older kubelets, is unconfined.
     let profile = security
         .and_then(|s| s.seccomp.as_ref())
@@ -507,6 +502,7 @@ pub fn convert(context: Context<'_>, prepared: &Prepared) -> Result<Converted, C
         .validate()
         .map_err(|e| ConvertError::Invalid(e.to_string()))?;
     Ok(Converted {
+        apparmor: super::apparmor::Profile::container(security)?,
         config: runtime_config,
         user,
         stop_signal: stop_signal(config, &prepared.image)?,
