@@ -326,7 +326,11 @@ pub async fn run_sync(
                 tracing::debug!(target: "cri_lifecycle", ?limit, ?waited, "exec helper wait");
                 #[cfg(target_os = "linux")]
                 if let Some(diagnostic) = diagnostic {
-                    diagnostic.after_wait();
+                    diagnostic.snapshot("after helper wait");
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        diagnostic.snapshot("after helper wait + 100 ms");
+                    });
                 }
                 return Err(SyncError::Timeout(limit));
             }
