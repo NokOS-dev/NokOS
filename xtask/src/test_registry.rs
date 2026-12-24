@@ -120,6 +120,27 @@ fn check_image(work: &Path, check: &[u8]) -> Result<Repository> {
     })
 }
 
+/// The same test image, served within a guest with no network device.
+pub(crate) fn guest_files(work: &Path, check: &[u8]) -> Result<Vec<(String, u32, Vec<u8>)>> {
+    let image = check_image(work, check)?;
+    let mut files = Vec::new();
+    for blob in image.blobs {
+        let kind = if blob.is_manifest() {
+            "manifests"
+        } else {
+            "blobs"
+        };
+        let base = format!("usr/share/nri-registry/v2/{REPOSITORY}/{kind}");
+        if let Content::Bytes(bytes) = blob.content {
+            if kind == "manifests" {
+                files.push((format!("{base}/{TAG}"), 0o644, bytes.clone()));
+            }
+            files.push((format!("{base}/{}", blob.digest), 0o644, bytes));
+        }
+    }
+    Ok(files)
+}
+
 /// A public image of the cache, by its pinned tag and index digest.
 fn cached(image: &CachedImage) -> Repository {
     let pinned = image.pinned;
