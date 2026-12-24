@@ -14,7 +14,7 @@ use nok_runtime::{Container, Exit, Runtime, Sandboxes, Status, Stdio};
 use rustix::io::Errno;
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitIdStatus, getpgid, getpid, kill_process,
-    kill_process_group, pidfd_open, waitid,
+    kill_process_group, pidfd_open, pidfd_send_signal, waitid,
 };
 use rustix::thread::LinkNameSpaceType;
 
@@ -149,9 +149,9 @@ fn checks(runtime: &Runtime, container: &Container) -> Result<(), String> {
     }
 
     println!("runtime-check: exec tty checked");
-    terminated(runtime, container, None)?;
+    terminated(runtime, container, Termination::Group(None))?;
     for failure in [PrepareFailure::StopHelper, PrepareFailure::OpenPidfd] {
-        let result = terminated(runtime, container, Some(failure));
+        let result = terminated(runtime, container, Termination::Group(Some(failure)));
         if result != Err(failure.message().to_owned()) {
             return Err(format!(
                 "expected {} with successful cleanup, got {result:?}",
@@ -163,6 +163,7 @@ fn checks(runtime: &Runtime, container: &Container) -> Result<(), String> {
             failure.message()
         );
     }
+    terminated(runtime, container, Termination::HelperFirst)?;
     Ok(())
 }
 
@@ -234,14 +235,18 @@ impl PrepareFailure {
     }
 }
 
-/// SIGKILL to the helper's process group ends the command too. Stop the
-/// helper first so it cannot reap its command before dying: the subreaper
-/// must adopt and reap the command before the container's PID namespace exits.
-/// Inject preparation failures too, so cleanup is checked by the VM itself.
+enum Termination {
+    Group(Option<PrepareFailure>),
+    HelperFirst,
+}
+
+/// Compare the existing group kill with killing just the helper. Stop the
+/// helper while pinning its command, so it cannot reap it before dying.
+/// The subreaper must reap the command before the PID namespace can exit.
 fn terminated(
     runtime: &Runtime,
     container: &Container,
-    failure: Option<PrepareFailure>,
+    termination: Termination,
 ) -> Result<(), String> {
     let args = ["check", "payload", "sleep"].map(str::to_owned);
     let mut child = runtime
@@ -285,11 +290,11 @@ fn terminated(
         }
     });
     let prepared = command.as_ref().map_err(Clone::clone).and_then(|&command| {
-        if failure == Some(PrepareFailure::StopHelper) {
+        if matches!(termination, Termination::Group(Some(PrepareFailure::StopHelper))) {
             return Err(PrepareFailure::StopHelper.message().to_owned());
         }
         stop_helper(pid)?;
-        if failure == Some(PrepareFailure::OpenPidfd) {
+        if matches!(termination, Termination::Group(Some(PrepareFailure::OpenPidfd))) {
             return Err(PrepareFailure::OpenPidfd.message().to_owned());
         }
         let command_pidfd = pidfd_open(command, PidfdFlags::empty())
@@ -300,12 +305,29 @@ fn terminated(
                 "exec command {command} is no longer a child in group {pid}"
             ));
         }
+        if matches!(termination, Termination::HelperFirst) {
+            let observed = waitid(
+                WaitId::PidFd(command_pidfd.as_fd()),
+                WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+            );
+            if !matches!(observed, Err(Errno::CHILD)) {
+                return Err(format!("command {command} wait before adoption: {observed:?}"));
+            }
+            println!(
+                "runtime-check: exec reaping helper death before kill: command={command} parent={pid} wait=ECHILD"
+            );
+        }
         Ok((command, command_pidfd))
     });
     // Keep the helper waitable until all adopted commands are reaped. Its
     // unreaped PID reserves the process group ID throughout failure cleanup.
-    println!("runtime-check: exec killing group {}", pid.as_raw_nonzero());
-    let killed = kill_process_group(pid, Signal::KILL).map_err(|e| format!("kill: {e}"));
+    let killed = if matches!(termination, Termination::HelperFirst) && prepared.is_ok() {
+        println!("runtime-check: exec killing only helper {pid}");
+        child.kill().map_err(|e| format!("kill helper: {e}"))
+    } else {
+        println!("runtime-check: exec killing group {pid}");
+        kill_process_group(pid, Signal::KILL).map_err(|e| format!("kill group: {e}"))
+    };
     if killed.is_err() {
         let _ = child.kill();
     }
@@ -333,7 +355,11 @@ fn terminated(
     println!("runtime-check: exec helper exited: {helper_status:?}");
     let checked = checked_and_cleaned(
         prepared.and_then(|(command, command_pidfd)| {
-            check_adopted_command(command, command_pidfd.as_fd())
+            let fd = command_pidfd.as_fd();
+            if matches!(termination, Termination::HelperFirst) {
+                kill_after_adoption(command, fd)?;
+            }
+            check_adopted_command(command, fd)
         }),
         killed,
     )
@@ -365,7 +391,37 @@ fn terminated(
             Err(format!("unexpected processes left in the cgroup: {left:?}"))
         }
     });
-    checked_and_cleaned(checked, remaining)
+    checked_and_cleaned(checked, remaining)?;
+    if matches!(termination, Termination::HelperFirst) {
+        println!(
+            "runtime-check: exec reaping helper death: exact child reaped; only init in cgroup"
+        );
+    }
+    Ok(())
+}
+
+fn kill_after_adoption(command: Pid, pidfd: BorrowedFd<'_>) -> Result<(), String> {
+    let parent = parent_pid(command).map_err(|e| format!("read adopted command status: {e}"))?;
+    let subreaper = getpid();
+    if parent != Some(subreaper) {
+        return Err(format!(
+            "command {command} parent after helper death: {parent:?}"
+        ));
+    }
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    wait_for(
+        "pidfd to name a live child after adoption",
+        || match waitid(WaitId::PidFd(pidfd), options) {
+            Ok(None) => Ok(Some(())),
+            Err(Errno::INTR) => Ok(None),
+            other => Err(format!("command {command} wait after adoption: {other:?}")),
+        },
+    )?;
+    println!(
+        "runtime-check: exec reaping helper death adopted: command={command} parent={subreaper} wait=live"
+    );
+    pidfd_send_signal(pidfd, Signal::KILL)
+        .map_err(|e| format!("kill adopted exec command {command} by pidfd: {e}"))
 }
 
 fn parent_pid(pid: Pid) -> io::Result<Option<Pid>> {
@@ -403,7 +459,7 @@ fn check_adopted_command(command: Pid, pidfd: BorrowedFd<'_>) -> Result<(), Stri
             )),
         },
     )?;
-    println!("runtime-check: exec adopted command {command} reaped");
+    println!("runtime-check: exec adopted command {command} reaped: wait=ECHILD");
     if adopted.terminating_signal() != Some(Signal::KILL.as_raw())
         || reaped.terminating_signal() != Some(Signal::KILL.as_raw())
     {
