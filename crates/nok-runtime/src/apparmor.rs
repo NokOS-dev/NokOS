@@ -39,6 +39,7 @@ impl AppArmor {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn name(&self) -> Option<&str> {
         match self {
             Self::Unconfined => None,
