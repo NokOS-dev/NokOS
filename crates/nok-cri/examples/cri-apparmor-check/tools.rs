@@ -116,6 +116,23 @@ pub fn sudo(args: &[String]) -> Result<i32> {
     Ok(output.status.code().unwrap_or(1))
 }
 
+pub fn check_suite() -> Result<()> {
+    let enabled = fs::read("/sys/module/apparmor/parameters/enabled")?;
+    if enabled.len() < 2 || enabled[0] != b'Y' {
+        return Err("the guest kernel did not enable AppArmor".into());
+    }
+    let loaded = fs::read_to_string("/sys/kernel/security/apparmor/profiles")?;
+    for name in [AUDIT, DENY] {
+        let expected = format!("{name} (enforce)");
+        if !loaded.lines().any(|line| line == expected) {
+            return Err(format!("nokd did not load the enforced profile {name}").into());
+        }
+    }
+    check_sudo()?;
+    println!("critest-test: AppArmor profiles and pinned parser ready");
+    Ok(())
+}
+
 pub fn check_sudo() -> Result<()> {
     let input = "/tmp/apparmor654321";
     let mut file = OpenOptions::new()

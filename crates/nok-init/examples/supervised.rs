@@ -196,6 +196,22 @@ fn main() {
         .map(|port| format!("--ntp-server=10.0.2.2:{port}"))
         .unwrap_or_default();
     if words.contains(&"nok.test=critest") {
+        if run == 1 {
+            let prepared = Command::new("/usr/bin/cri-apparmor-check")
+                .arg("prepare")
+                .status();
+            match prepared {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    println!("critest-test: environment failure: AppArmor preparation: {status}");
+                    return;
+                }
+                Err(error) => {
+                    println!("critest-test: environment failure: AppArmor preparation: {error}");
+                    return;
+                }
+            }
+        }
         // Keep the same isolated network even if the configuration drive
         // could not be read. There must never be a DHCP default route here.
         become_nokd(

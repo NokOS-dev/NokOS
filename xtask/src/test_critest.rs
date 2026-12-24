@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::util::{self, Pinned};
 use crate::vm::{self, Arch, DirectBoot};
-use crate::{cni, e2fsprogs, test_images, test_ntp, test_registry, test_vm};
+use crate::{cni, e2fsprogs, test_apparmor, test_images, test_ntp, test_registry, test_vm};
 
 const CRITEST: Pinned = Pinned {
     url: "https://github.com/kubernetes-sigs/cri-tools/releases/download/v1.37.0/critest-v1.37.0-linux-amd64.tar.gz",
@@ -114,7 +114,7 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
     let initrd = initramfs(work)?;
     let kernel = test_vm::built_kernel(&util::target_dir())?;
     let log = work.join("console.log");
-    let append = format!("rdinit=/tmpfs-root quiet nok.test=critest nok.test.ntp={ntp}");
+    let append = format!("rdinit=/tmpfs-root quiet audit=1 nok.test=critest nok.test.ntp={ntp}");
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
         kernel: Some(&kernel),
@@ -142,8 +142,11 @@ fn run_vm(work: &Path, timeout: Duration) -> Result<()> {
         if console.contains("critest-test: complete exit=") {
             break Ok(());
         }
-        if console.contains("critest-test: environment failure:") {
-            break Err(anyhow::anyhow!("guest test environment failed"));
+        if let Some(error) = console
+            .lines()
+            .find_map(|line| line.strip_prefix("critest-test: environment failure: "))
+        {
+            break Err(anyhow::anyhow!("guest test environment failed: {error}"));
         }
         match child.try_wait() {
             Ok(None) if !console.contains("Kernel panic") => {}
@@ -220,6 +223,10 @@ fn initramfs(work: &Path) -> Result<PathBuf> {
         "supervised",
         "--example",
         "tmpfs-root",
+        "--package",
+        "nok-cri",
+        "--example",
+        "cri-apparmor-check",
         "--target",
         Arch::X86_64.musl_target(),
     ]);
@@ -228,11 +235,14 @@ fn initramfs(work: &Path) -> Result<PathBuf> {
         .join(Arch::X86_64.musl_target())
         .join("release");
     let read = |name: &str| fs::read(release.join(name)).with_context(|| format!("read {name}"));
+    let apparmor = read("examples/cri-apparmor-check")?;
     let mut files = vec![
         ("init", 0o755, read("nok-init")?),
         ("tmpfs-root", 0o755, read("examples/tmpfs-root")?),
         ("usr/bin/nokd", 0o755, read("examples/supervised")?),
         ("usr/bin/nokd-real", 0o755, read("nokd")?),
+        ("usr/bin/cri-apparmor-check", 0o755, apparmor.clone()),
+        ("usr/libexec/nok-test/apparmor/sudo", 0o755, apparmor),
         ("usr/bin/nok-state", 0o755, read("nok-state")?),
         ("usr/bin/mount", 0o755, read("nok-mount")?),
         ("usr/bin/umount", 0o755, read("nok-mount")?),
@@ -253,6 +263,12 @@ fn initramfs(work: &Path) -> Result<PathBuf> {
             .chain(&plugins)
             .chain(&host_tools)
             .map(|(name, data)| (name.as_str(), 0o755, data.clone())),
+    );
+    let apparmor_tools = test_apparmor::files(work)?;
+    files.extend(
+        apparmor_tools
+            .iter()
+            .map(|(path, mode, data)| (path.as_str(), *mode, data.clone())),
     );
     let initrd = work.join("initramfs.cpio");
     fs::write(&initrd, test_vm::initramfs(&files)?)?;
@@ -284,6 +300,19 @@ fn summarize(work: &Path) -> Result<()> {
         actual.is_file(),
         "critest results unavailable: environment failure"
     );
+    let mut jq = Command::new("jq");
+    jq.args(["-r", r#"
+        .nonpassing[] |
+        select((.name | contains("AppArmor")) and
+            (.reason | test("load profiles:|find sudo binary:|open temp file:|AppArmor is disabled on this host"))) |
+        "\(.name): \(.reason)"
+    "#])
+    .arg(work.join("summary.json"));
+    let setup_errors = util::output(jq)?;
+    if !setup_errors.is_empty() {
+        fs::write(work.join("environment-error.txt"), &setup_errors)?;
+        bail!("AppArmor setup failed during critest (see environment-error.txt)");
+    }
     let mut jq = Command::new("jq");
     jq.args(["-e", ".complete and .goal_met"])
         .arg(work.join("summary.json"));

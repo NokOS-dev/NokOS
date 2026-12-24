@@ -16,6 +16,7 @@ const DRIVE: &str = "/run/critest-drive";
 const BIN: &str = "/run/critest-bin";
 const SOCKET: &str = "/run/nok/cri.sock";
 const NRI_SOCKET: &str = "/run/nok/nri/nri.sock";
+const APPARMOR_TOOLS: &str = "/usr/libexec/nok-test/apparmor";
 const CNI: &str = r#"{"name":"critest","cniVersion":"1.0.0","plugins":[
     {"type":"bridge","bridge":"cni0","isGateway":true,"hairpinMode":true,"ipMasq":false,
      "ipam":{"type":"host-local","ranges":[[{"subnet":"10.88.0.0/16"}]],
@@ -86,6 +87,15 @@ fn run_mounted() -> io::Result<i32> {
             "NRI socket must be root-owned and private",
         ));
     }
+    // The real nokd loads its boot bundle before serving CRI. Only then
+    // may the pinned sudo entry point exercise policy replacement.
+    let apparmor = Command::new("/usr/bin/cri-apparmor-check")
+        .arg("check-suite")
+        .status()
+        .map_err(|error| io::Error::other(format!("AppArmor preflight: {error}")))?;
+    if !apparmor.success() {
+        return Err(io::Error::other(format!("AppArmor preflight: {apparmor}")));
+    }
     println!("critest-test: starting full validation on {SOCKET} with NRI at {NRI_SOCKET}");
     let status = invoke("results.json")?;
     let code = status
@@ -96,7 +106,7 @@ fn run_mounted() -> io::Result<i32> {
 
 fn invoke(report: &str) -> io::Result<std::process::ExitStatus> {
     let mut command = Command::new(Path::new(BIN).join("critest"));
-    command.env("PATH", format!("{BIN}:/usr/bin:/usr/sbin"));
+    command.env("PATH", format!("{BIN}:{APPARMOR_TOOLS}:/usr/bin:/usr/sbin"));
     command.args([
         "--runtime-endpoint=unix:///run/nok/cri.sock",
         "--image-endpoint=unix:///run/nok/cri.sock",
