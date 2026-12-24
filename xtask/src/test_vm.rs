@@ -525,7 +525,7 @@ const CASES: &[Case] = &[
             "registry settings are not used",
         ],
     },
-    // The real CRI socket, Pod and container cgroups and log rotation (WBS 3.12).
+    // Like the other CRI container boots, pivot_root needs the tmpfs root.
     Case {
         name: "cri-apparmor",
         var: IN_MEMORY,
@@ -542,9 +542,10 @@ const CASES: &[Case] = &[
         outside: None,
         state: None,
         image: None,
-        rdinit: None,
+        rdinit: Some("/tmpfs-root"),
         absent: &["cri-apparmor: FAILED", "AppArmor policy unavailable"],
     },
+    // The real CRI socket, Pod and container cgroups and log rotation (WBS 3.12).
     Case {
         name: "cri-stats",
         var: IN_MEMORY,
