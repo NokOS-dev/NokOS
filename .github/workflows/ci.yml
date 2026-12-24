@@ -98,3 +98,24 @@ jobs:
         with:
           key: ${{ matrix.arch }}
       - run: cargo xtask build --arch ${{ matrix.arch }}
+
+  # Temporary transport probe. Its dependency is isolated from the OS workspace.
+  nri-wire:
+    if: github.event_name == 'pull_request' && github.head_ref == 'test/g2-nri-wire'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - run: cargo fmt --manifest-path tests/nri-wire/Cargo.toml --check
+      - name: Ensure protoc is available
+        run: |
+          if ! command -v protoc >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: tests/nri-wire/Cargo.toml
+          command: check --config deny.toml all
+      - run: cargo xtask test nri-wire
