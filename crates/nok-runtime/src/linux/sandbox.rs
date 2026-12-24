@@ -156,6 +156,13 @@ impl Sandboxes {
     pub fn remove(&self, id: &str) -> Result<(), Error> {
         check_id(id)?;
         let dir = self.root.join(id);
+        let Some(_lock) = super::pod_init::lock_sandbox(&dir).map_err(io_error("lock sandbox"))?
+        else {
+            return Ok(());
+        };
+        if super::pod_init::has_state(&dir).map_err(io_error("check pod-init state"))? {
+            return Err(Error::Setup(format!("sandbox {id}: remove pod-init first")));
+        }
         for kind in NsKind::ALL {
             let path = self.ns_path(id, kind);
             match rustix::mount::unmount(&path, UnmountFlags::DETACH) {
