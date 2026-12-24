@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_saphyr::{Budget, Options};
 
 use crate::cluster::{self, Cluster, RawCluster};
+use crate::nri::{Nri, RawNri};
 use crate::registries::{self, RawRegistries, Registries};
 
 /// Configuration files are a few hundred bytes.
@@ -60,6 +61,7 @@ pub struct MachineConfig {
     pub registries: Option<Registries>,
     /// Joining a cluster (ADR-021); without it kubelet does not run.
     pub cluster: Option<Cluster>,
+    pub nri: Option<Nri>,
 }
 
 /// A host name of one or more labels: lower case letters, digits and hyphens.
@@ -107,6 +109,7 @@ struct RawConfig {
     time: Option<RawTime>,
     registries: Option<RawRegistries>,
     cluster: Option<RawCluster>,
+    nri: Option<RawNri>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -215,6 +218,7 @@ fn check(raw: RawConfig) -> Result<MachineConfig, ConfigError> {
         time_servers,
         registries,
         cluster,
+        nri: raw.nri.map(RawNri::check).transpose()?,
     })
 }
 
@@ -325,6 +329,7 @@ time:
                 time_servers: None,
                 registries: None,
                 cluster: None,
+                nri: None,
             }
         );
         let config = parse_str("version: 1\nnetwork: {ipv4: dhcp}\n").unwrap();

@@ -72,6 +72,10 @@ pub trait Backend: Send + Sync + 'static {
         stdin: bool,
     ) -> Result<(), BackendError>;
     fn start(&self, id: &str) -> Result<(), BackendError>;
+
+    /// Connects the existing pidfd watcher to the enabled NRI lifecycle.
+    fn watch_exits(&self, _store: std::sync::Weak<super::Containers>) {}
+
     /// Sends `signal`; a container that has ended is not an error.
     fn signal(&self, id: &str, signal: i32) -> Result<(), BackendError>;
     /// `None` when the runtime does not know `id`.

@@ -15,6 +15,7 @@ use tonic::Status;
 use super::convert::convert;
 use super::record::{self, Mode, Record, SandboxState};
 use crate::network::{NoNetwork, PodAttachment, PodNetwork};
+use crate::nri::{Event, Hook, Nri, attempt::Attempt};
 use crate::streaming::portforward::Connect;
 use crate::v1::{PodSandbox, PodSandboxConfig, PodSandboxFilter};
 
@@ -84,6 +85,7 @@ pub struct Pods {
     /// What the last readiness check found, to log only changes.
     network_ready: AtomicBool,
     records: Mutex<BTreeMap<String, Record>>,
+    pending: Vec<Record>,
 }
 
 impl std::fmt::Debug for Pods {
@@ -118,6 +120,7 @@ impl Pods {
             network: Arc::new(NoNetwork),
             network_ready: AtomicBool::new(false),
             records: Mutex::new(records),
+            pending: found.pending,
         })
     }
 
@@ -125,6 +128,18 @@ impl Pods {
     pub fn with_network(mut self, network: Arc<dyn PodNetwork>) -> Self {
         self.network = network;
         self
+    }
+
+    /// Cleans interrupted NRI admissions after the CNI backend is attached.
+    pub async fn recover_pending(&self) {
+        for record in &self.pending {
+            self.undo_run(
+                &record.attachment(&self.root),
+                record.network == Mode::Pod,
+                true,
+            )
+            .await;
+        }
     }
 
     /// Whether Pods can get a network now. Changes are logged.
@@ -145,6 +160,15 @@ impl Pods {
     }
 
     pub async fn run(&self, config: &PodSandboxConfig, handler: &str) -> Result<String, Status> {
+        self.run_attempt(config, handler, None).await
+    }
+
+    pub(crate) async fn run_attempt(
+        &self,
+        config: &PodSandboxConfig,
+        handler: &str,
+        attempt: Option<&Attempt>,
+    ) -> Result<String, Status> {
         let (spec, mut record) =
             convert(config, handler).map_err(|e| Status::invalid_argument(e.to_string()))?;
         if let Some(old) = self.records().values().find(|r| r.same_pod(&record)) {
@@ -155,16 +179,29 @@ impl Pods {
         }
         record.id = new_id().map_err(|e| Status::internal(format!("sandbox ID: {e}")))?;
         record.created_at = now();
+        if let Some(attempt) = attempt {
+            attempt.check(Event::pod(Hook::RunPod, &record)).await?;
+        }
         let backend = Arc::clone(&self.backend);
         let id = record.id.clone();
         blocking(move || backend.create(&id, &spec)).await?;
         let attachment = record.attachment(&self.root);
+        if let Some(attempt) = attempt
+            && let Err(error) = attempt.check_cancelled().and_then(|()| {
+                record
+                    .stage(&self.root)
+                    .map_err(|error| Status::internal(format!("stage sandbox: {error}")))
+            })
+        {
+            self.undo_run(&attachment, false, true).await;
+            return Err(error);
+        }
         if record.network == Mode::Pod {
             match self.network.set_up(&attachment).await {
                 Ok(ips) => record.ips = ips.iter().map(ToString::to_string).collect(),
                 Err(e) => {
                     // A failed ADD may leave parts behind; DEL removes them.
-                    self.undo_run(&attachment, true).await;
+                    self.undo_run(&attachment, true, attempt.is_some()).await;
                     return Err(Status::internal(format!(
                         "network of sandbox {}: {e}",
                         record.id
@@ -172,10 +209,20 @@ impl Pods {
                 }
             }
         }
-        if let Err(e) = record.save(&self.root) {
-            self.undo_run(&attachment, record.network == Mode::Pod)
+        let save_error = |error| Status::internal(format!("save sandbox {}: {error}", record.id));
+        let saved = if let Some(attempt) = attempt {
+            record
+                .stage(&self.root)
+                .map_err(save_error)
+                .and_then(|()| attempt.commit())
+                .and_then(|()| record.publish(&self.root).map_err(save_error))
+        } else {
+            record.save(&self.root).map_err(save_error)
+        };
+        if let Err(error) = saved {
+            self.undo_run(&attachment, record.network == Mode::Pod, attempt.is_some())
                 .await;
-            return Err(Status::internal(format!("save sandbox {}: {e}", record.id)));
+            return Err(error);
         }
         tracing::info!(
             id = %record.id,
@@ -190,9 +237,13 @@ impl Pods {
 
     /// Takes back what a failed `run` made: the network, then the
     /// namespaces. Errors are only logged.
-    async fn undo_run(&self, attachment: &PodAttachment, network: bool) {
+    async fn undo_run(&self, attachment: &PodAttachment, network: bool, staged: bool) {
         if network && let Err(e) = self.network.tear_down(attachment).await {
             tracing::warn!(id = %attachment.sandbox_id, "network not torn down: {e}");
+            if staged {
+                // Keep the namespace and pending attachment for the next recovery.
+                return;
+            }
         }
         let backend = Arc::clone(&self.backend);
         let id = attachment.sandbox_id.clone();
@@ -240,6 +291,10 @@ impl Pods {
     /// Stops the sandbox if it still runs, unpins the namespaces and forgets
     /// the sandbox. A missing sandbox is not an error.
     pub async fn remove(&self, id: &str) -> Result<(), Status> {
+        self.remove_with_nri(id, None).await
+    }
+
+    pub(crate) async fn remove_with_nri(&self, id: &str, nri: Option<&Nri>) -> Result<(), Status> {
         let Ok(id) = resolve(&self.records(), id) else {
             return Ok(());
         };
@@ -247,7 +302,17 @@ impl Pods {
         let backend = Arc::clone(&self.backend);
         let target = id.clone();
         blocking(move || backend.remove(&target)).await?;
-        self.records().remove(&id);
+        if let Some(nri) = nri {
+            if let Some(replies) = nri.publish(|| {
+                self.records()
+                    .remove(&id)
+                    .map(|record| Event::pod(Hook::RemovePod, &record))
+            }) {
+                let _ = replies.finish(false).await;
+            }
+        } else {
+            self.records().remove(&id);
+        }
         tracing::info!(%id, "sandbox removed");
         Ok(())
     }

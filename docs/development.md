@@ -900,3 +900,19 @@ docs/           # 계획서, ADR, 가이드
 - 설계 결정은 [ADR](adr/)로 남깁니다.
 - 커밋 메시지는 [Conventional Commits](https://www.conventionalcommits.org/) 형식입니다. 예: `feat(nok-init): mount cgroup2`
 - 로그 수준은 `NOK_LOG` 환경 변수로 조정합니다(`RUST_LOG`와 같은 문법). 예: `NOK_LOG=debug`
+
+### NRI 수명주기 연동 시험
+
+NRI는 기본 비활성입니다. 머신 설정의 `nri.plugins`에 허용할 이름과 두 자리 문자열 인덱스를 명시하면 nokd가 `/run/nok/nri/nri.sock`을 엽니다. 예시의 `gate`가 등록·동기화를 끝낼 때까지 새 Pod와 컨테이너 생성은 실패합니다.
+
+```yaml
+version: 1
+nri:
+  plugins:
+    - {name: gate, index: "00", required: true}
+    - {name: audit, index: "10"}
+```
+
+소켓은 root 소유 0700 디렉터리 안에 0600으로 생성합니다. 승인된 root 플러그인이 직접 연결하며 재시작 후에는 새로 등록하고 동기화합니다. NRI 디렉터리나 상위 경로를 바인드하는 CRI 마운트는 거부합니다. 복구된 컨테이너에 해당 마운트가 있으면 NRI 리스너를 열지 않습니다. 리소스 변경 응답과 `UpdateContainers`는 거부합니다. [ADR-024](adr/024-NRI-수명주기-연동.md)
+
+`cargo xtask test nri`는 KVM 워크플로 수동 실행에서 고정 cri-tools v1.37.0 소스의 Go Stub을 사용합니다. 2 vCPU·2 GiB 시험 VM은 네트워크 장치 없이 부팅하며 시험 이미지는 게스트 루프백에서만 제공합니다. 소켓은 게스트 안에서 접근합니다. 일반 부팅과 클러스터 smoke는 같은 커밋에서 별도로 실행합니다.

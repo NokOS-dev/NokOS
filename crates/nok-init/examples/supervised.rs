@@ -113,13 +113,9 @@ fn main() {
             clock.show_jump();
             return;
         }
-        Some("cri-apparmor-check") => {
-            let error = Command::new("/usr/bin/cri-apparmor-check").exec();
-            panic!("cannot run cri-apparmor-check: {error}");
-        }
-        Some("cri-stats-check") => {
-            let error = Command::new("/usr/bin/cri-stats-check").exec();
-            panic!("cannot run cri-stats-check: {error}");
+        Some(helper @ ("cri-apparmor-check" | "cri-stats-check" | "nri-check")) => {
+            let error = Command::new(format!("/usr/bin/{helper}")).exec();
+            panic!("cannot run {helper}: {error}");
         }
         Some("show-network-and-kill") => {
             let clock = Clock::now();
@@ -201,6 +197,8 @@ fn main() {
         become_nokd((run == 1).then_some("cri-apparmor-check"), &[]);
     } else if words.contains(&"nok.test=cri-stats") {
         become_nokd((run == 1).then_some("cri-stats-check"), &[]);
+    } else if words.contains(&"nok.test=nri") {
+        become_nokd((run == 1).then_some("nri-check"), &[]);
     } else if words.contains(&"nok.test=net-dhcp") {
         become_nokd((run == 1).then_some("show-network-and-kill"), &[&ntp]);
     } else if words.contains(&"nok.test=apps") {

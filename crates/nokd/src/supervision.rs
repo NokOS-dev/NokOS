@@ -161,10 +161,9 @@ fn report(recovery: Recovery) -> Vec<Recovered> {
 /// Whether a container found after a restart is kubelet's: nok-cri wrote
 /// its record before creating it.
 fn is_cri(id: &str) -> bool {
-    Path::new(nok_cri::containers::record::ROOT)
-        .join(id)
-        .join(nok_cri::containers::record::FILE)
-        .is_file()
+    use nok_cri::containers::record::{FILE, PENDING, ROOT};
+    let dir = Path::new(ROOT).join(id);
+    dir.join(FILE).is_file() || dir.join(PENDING).is_file()
 }
 
 /// Opens the writer before publishing its handle and starts the single

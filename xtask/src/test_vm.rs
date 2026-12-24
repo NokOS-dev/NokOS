@@ -1529,7 +1529,7 @@ pub(crate) fn disk_image(work: &Path, image: &Path, step: DiskImage) -> Result<P
 
 /// Most recently built NokOS kernel: built directly, or in the builder
 /// container, which has its own target directory.
-fn built_kernel(target: &Path) -> Result<PathBuf> {
+pub(crate) fn built_kernel(target: &Path) -> Result<PathBuf> {
     [target.to_path_buf(), target.join("builder")]
         .iter()
         .map(|dir| Profile::VirtX86_64.built_image(dir))

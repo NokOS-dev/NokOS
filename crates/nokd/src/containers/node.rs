@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use nok_image::config::{ImageConfig, parse_config};
@@ -104,6 +104,7 @@ pub struct Node {
     records: Records,
     pub(super) table: Table,
     pub(super) watcher: Watcher,
+    pub(super) cri_exits: Arc<OnceLock<Weak<nok_cri::containers::Containers>>>,
     pulls: Semaphore,
 }
 
@@ -138,8 +139,15 @@ impl Node {
         let table: Table = Arc::default();
         let watched = Arc::clone(&table);
         let watching = runtime.clone();
-        let watcher = Watcher::start(move |id| ended(&watching, &watched, id))
-            .map_err(|e| failed("watch thread")(e.to_string()))?;
+        let cri_exits = Arc::<OnceLock<Weak<nok_cri::containers::Containers>>>::default();
+        let report = Arc::clone(&cri_exits);
+        let watcher = Watcher::start(move |id| {
+            ended(&watching, &watched, id);
+            if let Some(store) = report.get().and_then(Weak::upgrade) {
+                store.container_exited(id);
+            }
+        })
+        .map_err(|e| failed("watch thread")(e.to_string()))?;
         let node = Arc::new(Self {
             runtime,
             store,
@@ -149,6 +157,7 @@ impl Node {
             records: Records::new(super::record::DIR),
             table,
             watcher,
+            cri_exits,
             pulls: Semaphore::new(MAX_PULLS),
         });
         node.take(found, policy);

@@ -1,0 +1,18 @@
+name: Set up pinned protoc
+description: Provide protoc for ttrpc's Prost backend on Linux x86-64 without sudo
+runs:
+  using: composite
+  steps:
+    - name: Download and verify protoc
+      shell: bash
+      run: |
+        set -euo pipefail
+        dest="$(mktemp -d "$RUNNER_TEMP/nokos-protoc.XXXXXX")"
+        curl --proto "=https" --fail --silent --show-error --location --retry 3 \
+          https://github.com/protocolbuffers/protobuf/releases/download/v33.5/protoc-33.5-linux-x86_64.zip \
+          --output "$dest/protoc.zip"
+        echo "24e58fb231d50306ee28491f33a170301e99540f7e29ca461e0e80fd1239f8d1  $dest/protoc.zip" | sha256sum --check
+        python3 -m zipfile -e "$dest/protoc.zip" "$dest"
+        chmod 0755 "$dest/bin/protoc"
+        "$dest/bin/protoc" --version
+        echo "$dest/bin" >> "$GITHUB_PATH"

@@ -25,6 +25,7 @@ struct Target {
     /// The CRI server answers `Unimplemented` for every RPC it does not
     /// implement, and needs no client.
     server_only: bool,
+    messages_only: bool,
 }
 
 const TARGETS: &[Target] = &[
@@ -33,12 +34,21 @@ const TARGETS: &[Target] = &[
         proto: "nok/management/v1/management.proto",
         output: "nok.management.v1.rs",
         server_only: false,
+        messages_only: false,
     },
     Target {
         krate: "crates/nok-cri",
         proto: "runtime/v1/api.proto",
         output: "runtime.v1.rs",
         server_only: true,
+        messages_only: false,
+    },
+    Target {
+        krate: "crates/nok-cri",
+        proto: "nri/api.proto",
+        output: "nri.pkg.api.v1alpha1.rs",
+        server_only: false,
+        messages_only: true,
     },
 ];
 
@@ -69,7 +79,9 @@ fn generate(target: &Target, check: bool) -> Result<()> {
         .build_transport(false)
         .emit_rerun_if_changed(false)
         .out_dir(&work);
-    if target.server_only {
+    if target.messages_only {
+        builder = builder.build_client(false).build_server(false);
+    } else if target.server_only {
         builder = builder.build_client(false).generate_default_stubs(true);
     }
     builder.compile_protos(&[protos.join(target.proto)], &[protos])?;

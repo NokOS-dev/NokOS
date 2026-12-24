@@ -122,6 +122,7 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
     }
     let registries = config.as_ref().and_then(|c| c.registries.clone());
     let (containers, cri_parts) = node.open(registries).await;
+    let nri = config.as_ref().and_then(|config| config.nri.clone());
 
     let (stop, stopping) = watch::channel(false);
     let network = tokio::spawn(network(
@@ -130,7 +131,7 @@ async fn run(args: Args, logs: LogBuffer, vault: VaultStart) -> anyhow::Result<(
         boot.clone(),
         stopping.clone(),
     ));
-    let cri = tokio::spawn(cri(cri_parts, stopping.clone()));
+    let cri = tokio::spawn(cri(cri_parts, nri, stopping.clone()));
     let api = tokio::spawn(management_api(
         args.listen,
         pki_paths,
@@ -482,7 +483,7 @@ async fn management_api(
 
 /// The CRI server kubelet talks to (docs/plan.md §5.6). It logs "CRI server
 /// stopped" only after serving, which the boot test checks.
-async fn cri(parts: CriParts, stopping: watch::Receiver<bool>) {
+async fn cri(parts: CriParts, nri: Option<nok_config::nri::Nri>, stopping: watch::Receiver<bool>) {
     let CriParts {
         images,
         containers: backend,
@@ -505,8 +506,21 @@ async fn cri(parts: CriParts, stopping: watch::Receiver<bool>) {
             return;
         }
     };
+    pods.recover_pending().await;
     let path = std::path::Path::new(nok_cri::SOCKET);
     let mut runtime = nok_cri::Runtime::new(Arc::clone(&pods), Arc::clone(&containers));
+    let nri_task = if let Some(settings) = nri {
+        let nri = nok_cri::nri::Nri::new(settings);
+        runtime = runtime.with_nri(Arc::clone(&nri));
+        Some(tokio::spawn(nok_cri::nri::serve(
+            nri,
+            Arc::clone(&pods),
+            Arc::clone(&containers),
+            stopping.clone(),
+        )))
+    } else {
+        None
+    };
     // Exec, Attach and PortForward (WBS 3.11, ADR-018): 127.0.0.1 only.
     match nok_cri::streaming::Streaming::bind(containers, pods).await {
         Ok((streaming, listener)) => {
@@ -531,6 +545,13 @@ async fn cri(parts: CriParts, stopping: watch::Receiver<bool>) {
     };
     if let Err(e) = served {
         tracing::error!("CRI server failed: {e}");
+    }
+    if let Some(listener) = nri_task {
+        match listener.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "NRI listener failed"),
+            Err(error) => tracing::error!(%error, "NRI listener task failed"),
+        }
     }
 }
 
