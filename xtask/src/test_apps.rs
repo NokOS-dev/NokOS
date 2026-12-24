@@ -96,8 +96,16 @@ impl Outside<'_> {
         for id in ["web", "cache", "db", "counter"] {
             self.expect_exit("admin", &["rm", id], 0)?;
         }
-        // nokd may have died before it recorded this one; `ps` tells below.
-        let _ = self.nokctl("admin", &["rm", "kill-nokd"]);
+        // nokd can die before starting the trigger container. If it was
+        // adopted, stop it before removing it, even if it never ran.
+        let ps = self.expect_exit("reader", &["ps"], 0)?;
+        if ps
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("kill-nokd"))
+        {
+            self.expect_exit("admin", &["stop", "--timeout", "1", "kill-nokd"], 0)?;
+            self.expect_exit("admin", &["rm", "kill-nokd"], 0)?;
+        }
         let ps = self.expect_exit("reader", &["ps"], 0)?;
         ensure!(ps.lines().count() == 1, "containers left:\n{ps}");
         println!(
