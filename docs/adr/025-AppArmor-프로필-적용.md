@@ -1,8 +1,8 @@
 # ADR-025: AppArmor 프로필 적용
 
-- 상태: 제안됨
+- 상태: 승인됨
 - 날짜: 2026-12-24
-- 결정자: 저장소 관리자 승인 대기
+- 결정자: hp657
 
 ## 배경
 
@@ -40,9 +40,9 @@ Debian bookworm `apparmor_3.0.8-3_amd64.deb`를 임시 디렉터리에 내려받
 2. **운영에도 parser/프로필 관리 서비스 추가.** 동적 정책은 쉬워지지만 실행기·공유 라이브러리·정책 채널 및 장애 표면을 확대한다. 별도 운영 ADR이 필요하다.
 3. **AppArmor 보류.** 운영 변화는 없으나 User namespace도 보류하면 전체 상한 122/137이다. 커널 또는 소켓과 무관하게 프로필 적용 경로가 필요하다.
 
-## 결정 제안
+## 결정
 
-선택지 1을 우선 승인받는다. 커널의 AppArmor 활성 순서는 실제 유효 `CONFIG_LSM`과 securityfs의 `/sys/kernel/security/lsm`에서 확인한다. 예컨대 `DEFAULT_SECURITY_DAC` 분기에서는 CONFIG_LSM 기본 문자열에 AppArmor가 없을 수 있다. 기존 Landlock·lockdown·BPF LSM을 보존하고 AppArmor의 exclusive major LSM 성격 때문에 SELinux·Smack 동시 활성화를 가정하지 않는다. 커널 설정, guest 및 운영 부팅 변경의 적용 여부는 이 ADR과 확인 실험 뒤 결정한다. [Linux LSM 문서](https://docs.kernel.org/admin-guide/LSM/apparmor.html) · [v6.18.66 LSM 순서](https://github.com/gregkh/linux/blob/v6.18.66/security/Kconfig#L270-L283) · [v6.18.66 AppArmor 등록](https://github.com/gregkh/linux/blob/v6.18.66/security/apparmor/lsm.c#L2590-L2596)
+선택지 1을 채택한다. 커널의 AppArmor 활성 순서는 실제 유효 `CONFIG_LSM`과 securityfs의 `/sys/kernel/security/lsm`에서 확인한다. 예컨대 `DEFAULT_SECURITY_DAC` 분기에서는 CONFIG_LSM 기본 문자열에 AppArmor가 없을 수 있다. 기존 Landlock·lockdown·BPF LSM을 보존하고 AppArmor의 exclusive major LSM 성격 때문에 SELinux·Smack 동시 활성화를 가정하지 않는다. 커널 설정과 guest 부팅 전제를 먼저 검증하고 그 결과에 따라 운영 부팅 적용 여부를 결정한다. [Linux LSM 문서](https://docs.kernel.org/admin-guide/LSM/apparmor.html) · [v6.18.66 LSM 순서](https://github.com/gregkh/linux/blob/v6.18.66/security/Kconfig#L270-L283) · [v6.18.66 AppArmor 등록](https://github.com/gregkh/linux/blob/v6.18.66/security/apparmor/lsm.c#L2590-L2596)
 
 - **운영 기본값과 프로필 공급.** opt-in 전에는 누락된 AppArmor 필드의 기존 동작을 유지하며 명시된 보호 요청을 무시해 성공시킬 수 없다. opt-in 시 관리자 승인 bundle로 적재한 runtime 기본 프로필을 기본값으로 사용하고, `RuntimeDefault`에 진짜 설정된 정책이 없으면 fail closed한다. 부팅 시 정책 manifest의 커널 ABI와 내용 해시를 확인하고 신뢰된 적재 경로에서만 securityfs를 쓴다. 초기 운영 버전은 검증된 버전명 프로필을 사용하며 실행 중 교체·제거를 피하고 승인된 OS 갱신 및 drain으로 전환한다. 컨테이너에 policy 제어 mount/파일을 노출하지 않는다. 외부 LSM 제약을 약화시키기 위한 privileged 설정은 지원 범위 바깥이며 운영 privileged는 기존 호스트 신뢰 경계로 취급한다. [ADR-001](001-언어와-빌드-방식.md) · [ADR-011](011-관리-방식.md)
 - **CRI 해석.** 구조화된 필드가 존재하면 legacy보다 우선해 enum과 참조를 검증한다. legacy만 있으면 `runtime/default`, `unconfined`, `localhost/<name>`을 해석한다. 새 Localhost의 실제 테스트는 `localhost/<name>`을 넣으므로 단일 접두어를 허용하고 등록된 단순 프로필 이름으로 정규화한다. 일반 이름도 허용하되 파일 경로, 다른 AppArmor 정책 namespace, 스택 표현, 허용 정책 밖의 이름은 거절한다. 잘못된 enum/중복 접두어/지원하지 않는 sandbox 프로필을 무시하지 않는다. Sandbox에서도 구조화된 AppArmor 필드가 존재하므로, 상주 프로세스 없는 기본 sandbox의 의미를 실험에서 결정하고 최초 지원 범위를 컨테이너·exec로 한정할 때는 sandbox 정책 요청에 명시 오류를 반환한다. `Unconfined`와 CRI privileged는 런타임이 새 프로필을 부과하지 않는 경로로 처리하고 기존 호스트 라벨을 해제하지 않는다. [고정 CRI proto](https://github.com/NokOS-dev/NokOS/blob/c6dcc1e1b347271b8773b7f05633707183fd1052/crates/nok-cri/proto/runtime/v1/api.proto#L1047-L1111)
@@ -51,7 +51,7 @@ Debian bookworm `apparmor_3.0.8-3_amd64.deb`를 임시 디렉터리에 내려받
 
 ## 검증 및 결과
 
-1. 승인 뒤 고정 kernel config와 부팅한 guest에서 LSM 순서, sysfs의 `Y`, securityfs와 정책 ABI, 기존 LSM 공존과 kernel/image 메모리 영향을 확인한다. 현재 2 vCPU·3 GiB VM과 10GB 서버 한도에서 진행하며 `/sys/kernel/security`의 정책 쓰기 기능은 guest 호스트 경계에만 둔다.
+1. 고정 kernel config와 부팅한 guest에서 LSM 순서, sysfs의 `Y`, securityfs와 정책 ABI, 기존 LSM 공존과 kernel/image 메모리 영향을 확인한다. 현재 2 vCPU·3 GiB VM과 10GB 서버 한도에서 진행하며 `/sys/kernel/security`의 정책 쓰기 기능은 guest 호스트 경계에만 둔다.
 2. 시험 전용 `sudo` 진입점은 root 테스트 프로세스에서 고정된 `apparmor_parser -r -W /tmp/apparmor…` 형태만 받아 실제 parser를 절대 경로로 실행한다. root 소유 regular file을 심볼릭 링크 없이 열고 제한된 크기 및 고정 시험 정책 내용의 해시를 검증한 뒤 전용 작업 경로에 전달한다. 필요하면 고정 include/cache 옵션을 덧붙이고 exit/stderr를 그대로 전달한다. 임의 명령 실행·setuid·일반 sudo 설정은 필요 없다. 두 Ginkgo worker가 같은 정책을 교체하므로 전용 lock으로 적재를 직렬화하고 같은 내용만 허용한다. 고정 parser·include·권한·ABI 또는 guest LSM 적재 검증이 실패하면 시험 환경 오류와 해당 spec 결과를 함께 기록한다. 적재·환경이 정상인데 프로필 적용과 CRI 동작이 어긋나면 기능 실패로 분류한다. 운영 rootfs 및 배포물에 parser·glibc·시험 진입점·셸·SSH가 들어가지 않는지 manifest를 확인한다.
 3. POSIX 명령의 exit code 외에 실제 workload/AppArmor 라벨, deny 경로에서 쓰기 실패/파일 부재, audit 경로에서 쓰기 성공/감사 로그와 기존 보안 동작을 확인한다. 구조화 필드 우선, 미적재 이름의 Create 오류, 기본 및 unconfined/privileged, 한 번의 실제 Exec/ExecSync 전환, 정책이 사라졌을 때 fail closed, nokd 강제 종료 복구, 설정 오류와 안전한 종료를 검증한다. 9개 본문 각각의 성공과 실측 전체 137개의 성공·실패·skip·미실행, 환경 오류를 별도로 기록한다. 실제 적재 및 전환, 기존 86개 회귀, boot·cluster smoke, 배포 이미지·메모리는 미실측이다.
 
