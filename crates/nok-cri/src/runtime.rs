@@ -336,7 +336,11 @@ impl RuntimeService for Runtime {
         if let Some(nri) = &self.nri {
             nri.stop_container(request.container_id, timeout).await?;
         } else {
-            self.containers.stop(&request.container_id, timeout).await?;
+            let containers = Arc::clone(&self.containers);
+            // Finish the stop sequence even when the caller cancels the RPC.
+            tokio::spawn(async move { containers.stop(&request.container_id, timeout).await })
+                .await
+                .map_err(|error| Status::internal(format!("stop container task: {error}")))??;
         }
         Ok(Response::new(StopContainerResponse {}))
     }
