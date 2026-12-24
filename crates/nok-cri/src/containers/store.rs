@@ -404,7 +404,9 @@ impl Containers {
         }
         let started = Instant::now();
         while self.running(id) {
-            if started.elapsed() >= timeout {
+            let elapsed = started.elapsed();
+            let remaining = timeout.saturating_sub(elapsed);
+            if remaining.is_zero() {
                 #[cfg(target_os = "linux")]
                 if crate::lifecycle_diagnostics::enabled() {
                     let process = self
@@ -413,13 +415,13 @@ impl Containers {
                         .and_then(|state| crate::lifecycle_diagnostics::process(state.pid));
                     tracing::debug!(
                         target: "cri_lifecycle",
-                        %id, signal, ?timeout, elapsed = ?started.elapsed(), ?process,
+                        %id, signal, ?timeout, ?elapsed, ?process,
                         "stop wait expired"
                     );
                 }
                 return Ok(false);
             }
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(POLL.min(remaining)).await;
         }
         Ok(true)
     }
