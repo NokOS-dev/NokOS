@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -27,8 +28,9 @@ import (
 )
 
 const (
-	socket = "/run/nok/nri/nri.sock"
-	image  = "test.local/nokos/check:1"
+	socketDir = "/run/nok/nri"
+	socket    = socketDir + "/nri.sock"
+	image     = "test.local/nokos/check:1"
 )
 
 type event struct {
@@ -545,6 +547,47 @@ func socketPeer(ctx context.Context, oldPID int32) (int32, error) {
 	return 0, ctx.Err()
 }
 
+func checkSocketRetired(ctx context.Context) error {
+	dir, err := os.Open(socketDir)
+	if err != nil {
+		return fmt.Errorf("open NRI directory after Shutdown: %w", err)
+	}
+	defer dir.Close() // Also releases the probe's flock on success.
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		pending := "socket inode still present"
+		_, err := os.Lstat(socket)
+		if errors.Is(err, os.ErrNotExist) {
+			// Bound unlinks the inode before dropping the directory lock.
+			err = unix.Flock(int(dir.Fd()), unix.LOCK_EX|unix.LOCK_NB)
+			if err == nil {
+				dialer := net.Dialer{Timeout: 200 * time.Millisecond}
+				conn, err := dialer.DialContext(ctx, "unix", socket)
+				if err == nil {
+					conn.Close()
+					return fmt.Errorf("NRI socket still accepts connections after Shutdown")
+				}
+				if !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("dial retired NRI socket: expected ENOENT: %w", err)
+				}
+				return nil
+			}
+			if !errors.Is(err, unix.EWOULDBLOCK) {
+				return fmt.Errorf("take NRI directory lock after Shutdown: %w", err)
+			}
+			pending = "directory lock still held"
+		} else if err != nil {
+			return fmt.Errorf("inspect NRI socket after Shutdown: %w", err)
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return fmt.Errorf("%s after NRI Shutdown: %w", pending, ctx.Err())
+		}
+	}
+}
+
 func checkNoRequired(ctx context.Context, client cri.RuntimeServiceClient) error {
 	pod := &cri.RunPodSandboxRequest{Config: podConfig("missing-required")}
 	for ctx.Err() == nil {
@@ -609,16 +652,20 @@ func checkRestart(ctx context.Context, client cri.RuntimeServiceClient, gate stu
 	if err := reconnected.expect(ctx, id, "stop remove"); err != nil {
 		return err
 	}
+	fmt.Println("nri-check: required disconnect, SIGKILL recovery and re-registration passed")
+	shutdown, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	if err := syscall.Kill(int(nextPID), syscall.SIGTERM); err != nil {
 		return err
 	}
-	if _, err := receive(ctx, reconnected.shutdown); err != nil {
+	if _, err := receive(shutdown, reconnected.shutdown); err != nil {
 		return fmt.Errorf("graceful Plugin.Shutdown not observed: %w", err)
 	}
-	if _, err := socketPeer(ctx, nextPID); err != nil {
-		return fmt.Errorf("socket unavailable after graceful shutdown: %w", err)
+	// nok-init restarts failures. A normal exit leaves the service stopped.
+	if err := checkSocketRetired(shutdown); err != nil {
+		return err
 	}
-	fmt.Println("nri-check: required disconnect, SIGKILL recovery, re-registration and graceful Shutdown passed")
+	fmt.Println("nri-check: graceful Shutdown, socket removal and directory lock release passed")
 	return nil
 }
 
@@ -627,7 +674,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("NRI socket did not open: %w", err)
 	}
-	for path, mode := range map[string]os.FileMode{socket: 0600, "/run/nok/nri": 0700} {
+	for path, mode := range map[string]os.FileMode{socket: 0600, socketDir: 0700} {
 		info, err := os.Stat(path)
 		if err != nil || info.Mode().Perm() != mode || info.Sys().(*syscall.Stat_t).Uid != 0 {
 			return fmt.Errorf("wrong owner or mode on %s: %v %v", path, info, err)
