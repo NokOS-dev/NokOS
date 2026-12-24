@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fs::{self, File, Metadata};
 use std::io::{Read, Write};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,10 +12,14 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use nok_common::{fs::write_atomic_private, init_proto::ENV_FD, proc_stat};
-use nok_runtime::{CGROUP_ROOT, SANDBOX_DIR, Sandboxes, cgroup};
+use nok_runtime::sandbox::SandboxSpec;
+use nok_runtime::{CGROUP_ROOT, Helper, SANDBOX_DIR, Sandboxes, cgroup};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
 use rustix::mount::UnmountFlags;
-use rustix::process::{Pid, PidfdFlags, Signal, getppid, pidfd_open, pidfd_send_signal};
+use rustix::process::{
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, getppid, pidfd_open, pidfd_send_signal, waitid,
+};
 use rustix::thread::{LinkNameSpaceType, move_into_link_name_space};
 use serde_json::Value;
 
@@ -36,8 +40,7 @@ impl Pod {
     fn new(number: u32) -> Result<Self> {
         let id = format!("{number:064x}");
         let dir = Path::new(SANDBOX_DIR).join(&id);
-        fs::create_dir(&dir)?;
-        fs::DirBuilder::new().mode(0o700).create(dir.join("ns"))?;
+        sandboxes().create(&id, &SandboxSpec::default())?;
         let leaf = Path::new(PARENT).join(format!("pod-init-{id}"));
         Ok(Self { id, dir, leaf })
     }
@@ -54,10 +57,22 @@ impl Pod {
         Ok(serde_json::from_slice(&fs::read(self.journal())?)?)
     }
 
-    fn pid(&self) -> Result<Pid> {
-        pid(self.record()?["process"]["pid"]
+    fn init(&self) -> Result<Init> {
+        let record = self.record()?;
+        let raw = record["process"]["pid"]
             .as_u64()
-            .ok_or("missing host PID")?)
+            .ok_or("missing host PID")?;
+        let start = record["process"]["start"]
+            .as_u64()
+            .ok_or("missing start time")?;
+        let pid = pid(raw)?;
+        let fd = pidfd_open(pid, PidfdFlags::empty())?;
+        let init = Init { pid, fd };
+        require(
+            proc_stat::read_start_time(u32::try_from(raw)?) == Some(start) && !init.ended()?,
+            "PID 1 exited or changed before acquiring its pidfd",
+        )?;
+        Ok(init)
     }
 
     fn command(&self, action: &str) -> Command {
@@ -104,9 +119,9 @@ impl Pod {
         Ok((child, controller))
     }
 
-    fn commit(&self) -> Result<Pid> {
+    fn commit(&self) -> Result<Init> {
         let (mut launcher, mut controller) = self.start()?;
-        let pid = self.pid()?;
+        let init = self.init()?;
         controller.write_all(b"C")?;
         byte(&mut controller, b'K')?;
         require(launcher.wait()?.success(), "launcher failed after COMMIT")?;
@@ -114,12 +129,12 @@ impl Pod {
             self.call("status")? == "ready",
             "committed generation is not ready",
         )?;
-        Ok(pid)
+        Ok(init)
     }
 
-    fn clean(&self, pid: Pid) -> Result<()> {
+    fn clean(&self, init: &Init) -> Result<()> {
         self.call("remove")?;
-        collect(pid)?;
+        init.collect()?;
         self.absent()
     }
 
@@ -134,23 +149,76 @@ impl Pod {
     }
 }
 
+struct Init {
+    pid: Pid,
+    fd: OwnedFd,
+}
+
+impl Init {
+    fn ended(&self) -> Result<bool> {
+        let zero = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut fds = [PollFd::new(&self.fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&zero)) {
+            Ok(_) => Ok(fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP)),
+            Err(rustix::io::Errno::INTR) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn collect(&self) -> Result<()> {
+        wait("PID 1 did not exit", || self.ended())?;
+        // A former launcher's child may already have been reaped. The
+        // pidfd event above proves exit independently of parentage.
+        match waitid(
+            WaitId::PidFd(self.fd.as_fd()),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG,
+        ) {
+            Ok(_) | Err(rustix::io::Errno::CHILD) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+fn sandboxes() -> Sandboxes {
+    Sandboxes::new(
+        SANDBOX_DIR,
+        Helper {
+            program: NOKD.into(),
+            args: vec!["runtime-init".into()],
+        },
+    )
+}
+
 pub fn run() -> Result<()> {
-    Sandboxes::system().prepare()?;
+    sandboxes().prepare()?;
     fs::create_dir(WORK)?;
     cgroup::prepare_parents(Path::new(CGROUP_ROOT), &Path::new(PARENT).join("workload"))?;
     let parent = identity(fs::metadata(PARENT)?);
+    let ordinary = Pod::new(10)?;
+    require(
+        ordinary.dir.metadata()?.mode() & 0o777 == 0o700
+            && ordinary.dir.join("ns").metadata()?.mode() & 0o777 == 0o700
+            && fs::read_dir(ordinary.dir.join("ns"))?.next().is_none(),
+        "standard host/no-sharing sandbox permissions or namespace pins",
+    )?;
+    ordinary.absent()?;
+    sandboxes().remove(&ordinary.id)?;
+
     let a = Pod::new(1)?;
     let b = Pod::new(2)?;
-    let b_pid = b.commit()?;
-    let a_pid = isolation(&a, &b)?;
-    orphan(&a, a_pid)?;
+    let b_init = b.commit()?;
+    let a_init = isolation(&a, &b)?;
+    orphan(&a, a_init.pid)?;
     println!("runtime-check: pod-init isolation and orphan reaping ok");
 
     interrupted_handoffs()?;
     println!("runtime-check: pod-init interrupted handoffs ok");
 
-    ownership(&a, a_pid, &b)?;
-    external_death(&b, b_pid)?;
+    ownership(&a, &a_init, &b)?;
+    external_death(&b, &b_init)?;
     require(
         identity(fs::metadata(PARENT)?) == parent,
         "Pod cgroup was replaced",
@@ -161,7 +229,7 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-fn isolation(a: &Pod, b: &Pod) -> Result<Pid> {
+fn isolation(a: &Pod, b: &Pod) -> Result<Init> {
     let canary = Path::new(WORK).join("host-only");
     fs::write(&canary, "fixture fd")?;
     let leaked = fcntl_dupfd_cloexec(File::open(&canary)?, 180)?;
@@ -170,7 +238,8 @@ fn isolation(a: &Pod, b: &Pod) -> Result<Pid> {
 
     let (mut launcher, mut controller) = a.start()?;
     drop(leaked);
-    let pid = a.pid()?;
+    let init = a.init()?;
+    let pid = init.pid;
     let process = PathBuf::from(format!("/proc/{pid}"));
     let launcher_dir = PathBuf::from(format!("/proc/{}", launcher.id()));
     let status = fs::read_to_string(process.join("status"))?;
@@ -209,6 +278,8 @@ fn isolation(a: &Pod, b: &Pod) -> Result<Pid> {
     )?;
     let root = process.join("root");
     let cwd = process.join("cwd");
+    // proc reports the mounts visible from the child's root. It cannot
+    // prove how the launcher made other mounts unreachable.
     let mounts = fs::read_to_string(process.join("mountinfo"))?;
     require(
         identity(root.metadata()?) == identity(cwd.metadata()?)
@@ -254,7 +325,7 @@ fn isolation(a: &Pod, b: &Pod) -> Result<Pid> {
         "PID 1 did not outlive its launcher",
     )?;
     check_child_fds(&process, false)?;
-    Ok(pid)
+    Ok(init)
 }
 
 fn descriptors(process: &Path) -> Result<Vec<PathBuf>> {
@@ -336,35 +407,35 @@ fn interrupted_handoffs() -> Result<()> {
 
     let eof = Pod::new(3)?;
     let (mut launcher, controller) = eof.start()?;
-    let child = eof.pid()?;
+    let child = eof.init()?;
     drop(controller);
     require(!launcher.wait()?.success(), "pre-COMMIT EOF succeeded")?;
-    eof.clean(child)?;
+    eof.clean(&child)?;
 
     let timeout = Pod::new(4)?;
     let (mut launcher, _controller) = timeout.start()?;
-    let child = timeout.pid()?;
+    let child = timeout.init()?;
     require(
         !launcher.wait()?.success(),
         "missing COMMIT did not time out",
     )?;
-    timeout.clean(child)?;
+    timeout.clean(&child)?;
 
     let interrupted = Pod::new(5)?;
     let (mut launcher, _controller) = interrupted.start()?;
-    let child = interrupted.pid()?;
+    let child = interrupted.init()?;
     launcher.kill()?;
     launcher.wait()?;
-    collect(child)?;
+    child.collect()?;
     require(
         interrupted.call("status")? == "preparing",
         "early launcher death published READY",
     )?;
-    interrupted.clean(child)?;
+    interrupted.clean(&child)?;
 
     let pending = Pod::new(6)?;
     let (mut launcher, mut controller) = pending.start()?;
-    let child = pending.pid()?;
+    let child = pending.init()?;
     fs::write(pending.leaf.join("cgroup.freeze"), "1")?;
     wait("PID 1 freeze", || event(&pending.leaf, "frozen", 1))?;
     controller.write_all(b"C")?;
@@ -385,13 +456,13 @@ fn interrupted_handoffs() -> Result<()> {
     pending.reject_recreate()?;
     fs::write(pending.leaf.join("cgroup.freeze"), "0")?;
     wait("PID 1 did not continue after its ACK receiver died", || {
-        Ok(check_child_fds(Path::new(&format!("/proc/{child}")), false).is_ok())
+        Ok(check_child_fds(Path::new(&format!("/proc/{}", child.pid)), false).is_ok())
     })?;
-    pending.clean(child)?;
+    pending.clean(&child)?;
 
     let lost = Pod::new(7)?;
     let (mut launcher, mut controller) = lost.start()?;
-    let child = lost.pid()?;
+    let child = lost.init()?;
     controller.write_all(b"C")?;
     drop(controller);
     require(
@@ -410,7 +481,7 @@ fn interrupted_handoffs() -> Result<()> {
         lost.call("status")? == "commit_pending",
         "pending journal returned ready after child ACK",
     )?;
-    lost.clean(child)
+    lost.clean(&child)
 }
 
 fn launcher_receiving(pid: u32) -> Result<bool> {
@@ -430,7 +501,7 @@ fn launcher_receiving(pid: u32) -> Result<bool> {
         .starts_with("socket:["))
 }
 
-fn ownership(a: &Pod, a_pid: Pid, b: &Pod) -> Result<()> {
+fn ownership(a: &Pod, a_init: &Init, b: &Pod) -> Result<()> {
     let journal = a.record()?;
     let original = serde_json::to_vec(&journal)?;
     let pin = identity(a.pin().metadata()?);
@@ -511,7 +582,7 @@ fn ownership(a: &Pod, a_pid: Pid, b: &Pod) -> Result<()> {
     require(a.call("status")? == "ready", "refusal signalled PID 1")?;
 
     a.call("stop")?;
-    collect(a_pid)?;
+    a_init.collect()?;
     require(a.call("status")? == "stopping", "stop lost the journal")?;
     let nested = a.leaf.join("unexpected");
     fs::create_dir(&nested)?;
@@ -523,7 +594,7 @@ fn ownership(a: &Pod, a_pid: Pid, b: &Pod) -> Result<()> {
     fs::remove_dir(nested)?;
     // Simulate interruption after unmount and before removing the placeholder.
     rustix::mount::unmount(a.pin(), UnmountFlags::empty())?;
-    a.clean(a_pid)?;
+    a.clean(a_init)?;
     require(
         b.call("status")? == "ready",
         "cleanup reached another generation",
@@ -558,16 +629,15 @@ fn ownership(a: &Pod, a_pid: Pid, b: &Pod) -> Result<()> {
     ambiguous.absent()
 }
 
-fn external_death(pod: &Pod, pid: Pid) -> Result<()> {
-    let fd = pidfd_open(pid, PidfdFlags::empty())?;
-    pidfd_send_signal(&fd, Signal::KILL)?;
-    collect(pid)?;
+fn external_death(pod: &Pod, init: &Init) -> Result<()> {
+    pidfd_send_signal(&init.fd, Signal::KILL)?;
+    init.collect()?;
     require(
         pod.call("status")? == "dead",
         "external PID 1 death still appears ready",
     )?;
     pod.reject_recreate()?;
-    pod.clean(pid)
+    pod.clean(init)
 }
 
 fn measure() -> Result<()> {
@@ -596,9 +666,8 @@ fn measure() -> Result<()> {
         )?;
         memory.push(peak);
         pids.push(tasks);
-        pod.clean(child)?;
-        fs::remove_dir(pod.dir.join("ns"))?;
-        fs::remove_dir(pod.dir)?;
+        pod.clean(&child)?;
+        sandboxes().remove(&pod.id)?;
     }
     memory.sort_unstable();
     println!(
@@ -705,16 +774,6 @@ fn json_identity(meta: Metadata) -> Value {
 
 fn pid(raw: u64) -> Result<Pid> {
     Pid::from_raw(i32::try_from(raw)?).ok_or_else(|| "invalid host PID".into())
-}
-
-fn collect(pid: Pid) -> Result<()> {
-    wait("PID 1 did not exit", || {
-        match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG) {
-            Ok(Some(_)) | Err(rustix::io::Errno::CHILD) => Ok(true),
-            Ok(None) | Err(rustix::io::Errno::INTR) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    })
 }
 
 fn byte(stream: &mut UnixStream, expected: u8) -> Result<()> {

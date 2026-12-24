@@ -11,6 +11,7 @@ use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::fd::AsFd;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -82,7 +83,7 @@ impl Sandboxes {
         spec.validate()
             .map_err(|e| Error::Setup(format!("sandbox {id}: {e}")))?;
         let dir = self.root.join(id);
-        match fs::create_dir(&dir) {
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(Error::Exists(id.to_owned()));
@@ -222,7 +223,11 @@ fn run(dir: &Path) -> Result<(), String> {
     }
 
     let ns = dir.join(NS_DIR);
-    fs::create_dir(&ns).map_err(|e| format!("create {NS_DIR}: {e}"))?;
+    // Namespace pins and future per-sandbox runtime state are host-private.
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&ns)
+        .map_err(|e| format!("create {NS_DIR}: {e}"))?;
     for kind in spec.namespaces() {
         let target = ns.join(kind.name());
         fs::File::create(&target).map_err(|e| format!("create {}: {e}", target.display()))?;
