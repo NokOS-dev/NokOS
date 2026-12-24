@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tonic::{Request, Response, Status};
+use tracing::Instrument;
 
 use crate::containers::Containers;
 use crate::sandbox::{Pods, record::Record};
@@ -405,6 +406,9 @@ impl RuntimeService for Runtime {
             .filter(|s| *s > 0)
             .map(Duration::from_secs);
         let output = exec::run_sync(command, timeout)
+            .instrument(tracing::debug_span!(
+                target: "cri_lifecycle", "exec_sync", id = %request.container_id
+            ))
             .await
             .map_err(|e| match e {
                 exec::SyncError::Timeout(_) => Status::deadline_exceeded(e.to_string()),

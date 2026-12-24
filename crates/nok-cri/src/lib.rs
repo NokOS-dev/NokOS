@@ -5,6 +5,8 @@
 
 pub mod containers;
 pub mod images;
+#[cfg(target_os = "linux")]
+mod lifecycle_diagnostics;
 pub mod network;
 pub mod runtime;
 pub mod sandbox;

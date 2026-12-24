@@ -44,11 +44,14 @@ fn terminate(child: &Child) {
         .and_then(|id| i32::try_from(id).ok())
         .and_then(Pid::from_raw);
     if let Some(pid) = pid {
-        if getpgid(Some(pid)) == Ok(pid) {
-            let _ = kill_process_group(pid, Signal::KILL);
+        let pgid = getpgid(Some(pid));
+        let group = pgid == Ok(pid);
+        let result = if group {
+            kill_process_group(pid, Signal::KILL)
         } else {
-            let _ = kill_process(pid, Signal::KILL);
-        }
+            kill_process(pid, Signal::KILL)
+        };
+        tracing::debug!(target: "cri_lifecycle", %pid, ?pgid, group, ?result, "exec SIGKILL");
     }
 }
 
@@ -313,8 +316,18 @@ pub async fn run_sync(
         Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
             Ok(status) => status,
             Err(_) => {
+                #[cfg(target_os = "linux")]
+                let diagnostic = child
+                    .id()
+                    .filter(|_| crate::lifecycle_diagnostics::enabled())
+                    .map(crate::lifecycle_diagnostics::ExecTimeout::capture);
                 terminate(&child);
-                let _ = child.wait().await;
+                let waited = child.wait().await;
+                tracing::debug!(target: "cri_lifecycle", ?limit, ?waited, "exec helper wait");
+                #[cfg(target_os = "linux")]
+                if let Some(diagnostic) = diagnostic {
+                    diagnostic.after_wait();
+                }
                 return Err(SyncError::Timeout(limit));
             }
         },

@@ -377,7 +377,27 @@ impl Containers {
     ) -> Result<bool, Status> {
         let backend = Arc::clone(&self.backend);
         let target = id.to_owned();
-        match blocking(move || backend.signal(&target, signal).map_err(backend_status)).await {
+        match blocking(move || {
+            #[cfg(target_os = "linux")]
+            let before = if signal != SIGKILL && crate::lifecycle_diagnostics::enabled() {
+                backend
+                    .state(&target)
+                    .and_then(|state| crate::lifecycle_diagnostics::process(state.pid))
+            } else {
+                None
+            };
+            let result = backend.signal(&target, signal).map_err(backend_status);
+            #[cfg(target_os = "linux")]
+            if let Some(before) = before {
+                tracing::debug!(
+                    target: "cri_lifecycle",
+                    id = %target, signal, ?timeout, ?before, ?result, "stop signal"
+                );
+            }
+            result
+        })
+        .await
+        {
             Ok(()) => {}
             Err(error) if error.code() == Code::NotFound => return Ok(true),
             Err(error) => return Err(error),
@@ -385,6 +405,18 @@ impl Containers {
         let started = Instant::now();
         while self.running(id) {
             if started.elapsed() >= timeout {
+                #[cfg(target_os = "linux")]
+                if crate::lifecycle_diagnostics::enabled() {
+                    let process = self
+                        .backend
+                        .state(id)
+                        .and_then(|state| crate::lifecycle_diagnostics::process(state.pid));
+                    tracing::debug!(
+                        target: "cri_lifecycle",
+                        %id, signal, ?timeout, elapsed = ?started.elapsed(), ?process,
+                        "stop wait expired"
+                    );
+                }
                 return Ok(false);
             }
             tokio::time::sleep(POLL).await;
