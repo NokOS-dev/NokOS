@@ -527,10 +527,11 @@ impl Containers {
         blocking(move || backend.signal(&target, signal).map_err(backend_status)).await?;
         let started = Instant::now();
         while self.running(id) {
-            if started.elapsed() >= timeout {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
                 return Ok(false);
             }
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(POLL.min(remaining)).await;
         }
         Ok(true)
     }
