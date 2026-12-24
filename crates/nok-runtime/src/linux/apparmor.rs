@@ -34,7 +34,6 @@ impl<'a> Transition<'a> {
         if !valid_name(name) {
             return Err(format!("invalid AppArmor profile {name:?}"));
         }
-        let attribute = attr(ATTR, OFlags::RDONLY)?;
         let mut writer = attr(ATTR, OFlags::WRONLY)?;
         let request = format!("exec {name}");
         let count = writer
@@ -43,6 +42,8 @@ impl<'a> Transition<'a> {
         if count != request.len() {
             return Err(format!("partial AppArmor reservation for {name:?}"));
         }
+        verify_label(attr(ATTR, OFlags::RDONLY)?, name)?;
+        let attribute = attr(ATTR, OFlags::RDONLY)?;
         Ok(Self { attribute, name })
     }
 

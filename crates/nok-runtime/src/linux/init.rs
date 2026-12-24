@@ -115,9 +115,13 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
     // from recursive host binds, and reject direct binds through aliases.
     let securityfs = "/sys/kernel/security";
     // SECURITYFS_MAGIC from Linux uapi/linux/magic.h.
-    if rustix::fs::statfs(securityfs).is_ok_and(|fs| fs.f_type == 0x7363_6673) {
-        rustix::mount::mount_change(securityfs, MountPropagationFlags::UNBINDABLE)
-            .map_err(|e| format!("isolate securityfs: {e}"))?;
+    match rustix::fs::statfs(securityfs) {
+        Ok(fs) if fs.f_type == 0x7363_6673 => {
+            rustix::mount::mount_change(securityfs, MountPropagationFlags::UNBINDABLE)
+                .map_err(|e| format!("isolate securityfs: {e}"))?;
+        }
+        Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(format!("locate securityfs: {error}")),
     }
     let root = Path::new(&config.root.path);
     rustix::mount::mount_bind_recursive(root, root)
