@@ -6,9 +6,11 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio as StdStdio;
 use std::time::{Duration, Instant};
 
+use nok_runtime::config::Config;
 use nok_runtime::sandbox::{NsKind, SandboxSpec};
 use nok_runtime::{Container, Exit, Runtime, Sandboxes, Status, Stdio};
 use rustix::io::Errno;
@@ -18,7 +20,7 @@ use rustix::process::{
 };
 use rustix::thread::LinkNameSpaceType;
 
-use crate::linux::{config, finish, helper};
+use crate::linux::{config, finish, helper, secured};
 
 /// What the `exec-inspect` payload exits with.
 pub const INSPECT_EXIT: i32 = 5;
@@ -55,22 +57,44 @@ pub fn inspect() -> i32 {
 /// A sleeping container; exec into it in every way, then remove it.
 pub fn exec(runtime: &Runtime) -> Result<(), String> {
     let id = "execd";
+    with_exec_container(runtime, id, &config(id, "sleep"), checks)
+}
+
+pub fn owned_reaping(runtime: &Runtime) -> Result<(), String> {
+    let id = "exec-reaping";
+    with_exec_container(
+        runtime,
+        id,
+        &secured(id, "sleep", 1000)?,
+        |runtime, container| {
+            check_owner(runtime, container, false)?;
+            check_owner(runtime, container, true)
+        },
+    )
+}
+
+fn with_exec_container(
+    runtime: &Runtime,
+    id: &str,
+    config: &Config,
+    check: impl FnOnce(&Runtime, &Container) -> Result<(), String>,
+) -> Result<(), String> {
     let mut container = runtime
-        .create(id, &config(id, "sleep"), Stdio::default())
+        .create(id, config, Stdio::default())
         .map_err(|e| format!("create: {e}"))?;
     let checked = runtime
         .start(&mut container)
         .map_err(|e| format!("start: {e}"))
-        .and_then(|()| checks(runtime, &container));
+        .and_then(|()| check(runtime, &container));
     println!("runtime-check: exec stopping container init");
     let finished = stop_container(runtime, container);
     checked_and_cleaned(checked, finished)
 }
 
-fn checked_and_cleaned(
+fn checked_and_cleaned<T>(
     checked: Result<(), String>,
-    cleanup: Result<(), String>,
-) -> Result<(), String> {
+    cleanup: Result<T, String>,
+) -> Result<T, String> {
     match (checked, cleanup) {
         (Err(check), Err(cleanup)) => Err(format!("{check}; cleanup: {cleanup}")),
         (check, cleanup) => check.and(cleanup),
@@ -165,6 +189,133 @@ fn checks(runtime: &Runtime, container: &Container) -> Result<(), String> {
     }
     terminated(runtime, container, Termination::HelperFirst)?;
     Ok(())
+}
+
+fn check_owner(runtime: &Runtime, container: &Container, cancel: bool) -> Result<(), String> {
+    let mode = if cancel {
+        "exec-reap-cancel"
+    } else {
+        "exec-reap-normal"
+    };
+    let args = ["check", "payload", mode].map(str::to_owned);
+    let mut helper = runtime
+        .exec_command(container, &args, false)
+        .map_err(|e| format!("exec_command: {e}"))?
+        .stdin(if cancel {
+            StdStdio::piped()
+        } else {
+            StdStdio::null()
+        })
+        .stdout(if cancel {
+            StdStdio::piped()
+        } else {
+            StdStdio::null()
+        })
+        .spawn()
+        .map_err(|e| format!("spawn exec helper: {e}"))?;
+    let ready = if cancel {
+        (|| {
+            use rustix::fs::{OFlags, fcntl_setfl};
+
+            let ready = helper.stdout.take().ok_or("missing readiness pipe")?;
+            fcntl_setfl(&ready, OFlags::NONBLOCK).map_err(|e| format!("readiness pipe: {e}"))?;
+            wait_for("the cancellation probe to start its command", || {
+                let mut marker = [0];
+                match rustix::io::read(&ready, &mut marker) {
+                    Ok(1) if marker == *b"R" => Ok(Some(())),
+                    Err(Errno::AGAIN | Errno::INTR) => Ok(None),
+                    other => Err(format!(
+                        "cancellation readiness marker: {other:?} {marker:?}"
+                    )),
+                }
+            })
+        })()
+    } else {
+        Ok(())
+    };
+    // Only the caller has a write end. Close it even when readiness failed
+    // so the probe can finish cleaning up its command.
+    drop(helper.stdin.take());
+    let expected = if cancel {
+        128 + Signal::KILL.as_raw()
+    } else {
+        7
+    };
+    let waited = wait_for("the exec helper to report the probe result", || {
+        helper
+            .try_wait()
+            .map_err(|e| format!("wait for exec helper: {e}"))
+    })
+    .and_then(|status| {
+        if status.code() == Some(expected) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{mode}: helper exit {status:?}, expected {expected}"
+            ))
+        }
+    });
+    checked_and_cleaned(ready, waited)?;
+    println!("runtime-check: exec reaping {mode}: outer helper exit={expected}");
+    Ok(())
+}
+
+/// Candidate command owner, run as a payload by the real non-TTY exec
+/// helper. It starts a single direct child under the inherited credentials
+/// and filter. Stdin EOF is a fixture-only cancellation request.
+pub fn reap_payload(cancel: bool) -> Result<i32, String> {
+    let security = fs::read_to_string("/proc/self/status").map_err(|e| e.to_string())?;
+    if rustix::process::getuid().as_raw() != 1000
+        || !security.lines().any(|line| line == "Seccomp:\t2")
+        || !security.lines().any(|line| line == "NoNewPrivs:\t1")
+    {
+        return Err("reaping probe lacks the expected uid or security settings".to_owned());
+    }
+    let mode = if cancel { "sleep" } else { "exit7" };
+    let mut child = std::process::Command::new("/bin/check")
+        .args(["payload", mode])
+        .stdin(StdStdio::null())
+        .stdout(StdStdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn owned command: {e}"))?;
+    let pid = child.id();
+    let requested = if cancel {
+        let received = (|| {
+            let mut ready = io::stdout().lock();
+            ready
+                .write_all(b"R")
+                .and_then(|()| ready.flush())
+                .map_err(|e| format!("signal readiness: {e}"))?;
+            match io::stdin().read(&mut [0]) {
+                Ok(0) => Ok(()),
+                other => Err(format!("expected cancellation EOF, got {other:?}")),
+            }
+        })();
+        let killed = child.kill().map_err(|e| format!("kill owned command: {e}"));
+        checked_and_cleaned(received, killed)
+    } else {
+        Ok(())
+    };
+    let waited = wait_for("the owned command to be reaped", || {
+        child
+            .try_wait()
+            .map_err(|e| format!("wait for owned command: {e}"))
+    });
+    let status = checked_and_cleaned(requested, waited)?;
+    let code = match (cancel, status.code(), status.signal()) {
+        (false, Some(7), _) => 7,
+        (true, _, Some(signal)) if signal == Signal::KILL.as_raw() => 128 + signal,
+        _ => {
+            return Err(format!(
+                "owned command {pid} exited unexpectedly: {status:?}"
+            ));
+        }
+    };
+    let scenario = if cancel { "cancel" } else { "normal" };
+    eprintln!(
+        "runtime-check: exec reaping {scenario}: payload owner waited for namespace pid={pid} status={status} uid=1000 seccomp=2 no_new_privs=1"
+    );
+    Ok(code)
 }
 
 struct Output {
