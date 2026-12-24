@@ -41,6 +41,9 @@ fn parsed(output: Output) -> Result<Output> {
 }
 
 pub fn prepare() -> Result<()> {
+    // There is no audit daemon in this guest. The kernel sends audit
+    // records to kmsg through printk's rate limiter.
+    fs::write("/proc/sys/kernel/printk_ratelimit", b"0\n")?;
     DirBuilder::new().mode(0o700).create(WORK)?;
     fs::create_dir(format!("{WORK}/cache"))?;
     fs::write(SOURCE, PROFILES)?;

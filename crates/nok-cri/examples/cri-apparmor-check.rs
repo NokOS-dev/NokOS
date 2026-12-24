@@ -31,11 +31,12 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::collections::VecDeque;
     use std::fs;
     use std::io::{self, Read};
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use nok_cri::v1::security_profile::ProfileType;
     use nok_cri::v1::*;
@@ -229,12 +230,14 @@ mod linux {
         .await
     }
 
-    fn verify_audit() -> Result<()> {
+    async fn verify_audit() -> Result<()> {
         let mut file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
             .open("/dev/kmsg")?;
         let mut buffer = [0; 4096];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut recent = VecDeque::new();
         loop {
             match file.read(&mut buffer) {
                 Ok(n) => {
@@ -243,11 +246,24 @@ mod linux {
                         && entry.contains(&format!("profile=\"{AUDIT}\""))
                         && entry.contains("name=\"/tmp/nok-aa-probe\"")
                     {
+                        println!("cri-apparmor: audit write recorded: {}", entry.trim_end());
                         return Ok(());
+                    }
+                    if entry.contains("apparmor=\"") {
+                        if recent.len() == 12 {
+                            recent.pop_front();
+                        }
+                        recent.push_back(entry.trim_end().to_owned());
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    return Err("audit profile write was not recorded in the kernel log".into());
+                    if Instant::now() >= deadline {
+                        return Err(format!(
+                            "audit profile write was not recorded; recent audit entries: {recent:?}"
+                        )
+                        .into());
+                    }
+                    tokio::time::sleep(POLL).await;
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -426,7 +442,7 @@ mod linux {
                 remove(&mut client, &id).await?;
             }
         }
-        verify_audit()?;
+        verify_audit().await?;
 
         for (name, requested, privileged) in [
             (
