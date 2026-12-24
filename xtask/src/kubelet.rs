@@ -31,7 +31,7 @@ const SOURCE: Pinned = Pinned {
     sha256: "458da57819e00d832c2bd7f96c73d87a4532c244b2a3543971115bab3dcee6ac",
     file: "kubernetes-src-v1.37.4.tar.gz",
 };
-const GO: Pinned = Pinned {
+pub(crate) const GO: Pinned = Pinned {
     url: "https://go.dev/dl/go1.26.11.linux-amd64.tar.gz",
     sha256: "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec",
     file: "go1.26.11.linux-amd64.tar.gz",
