@@ -9,6 +9,7 @@
 //! [`Runtime`] creates and controls containers (ADR-004), and [`vault`] talks
 //! to nok-init's vault (ADR-016).
 
+pub mod apparmor;
 pub mod capability;
 pub mod cgroup;
 pub mod config;

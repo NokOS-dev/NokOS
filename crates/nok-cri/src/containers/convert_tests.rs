@@ -231,7 +231,7 @@ fn unsupported_settings_are_refused() {
         |s| {
             s.apparmor = Some(SecurityProfile {
                 profile_type: ProfileType::Localhost as i32,
-                localhost_ref: "x".into(),
+                localhost_ref: "/path/instead/of/name".into(),
             })
         },
         |s| {

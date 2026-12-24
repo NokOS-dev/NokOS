@@ -87,6 +87,14 @@ pub fn kvm_available() -> bool {
 }
 
 pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
+    direct_boot(opts, true)
+}
+
+pub fn isolated_boot_command(opts: &DirectBoot<'_>) -> Command {
+    direct_boot(opts, false)
+}
+
+fn direct_boot(opts: &DirectBoot<'_>, network: bool) -> Command {
     let (binary, machine, console) = match opts.arch {
         Arch::X86_64 => ("qemu-system-x86_64", "q35", "ttyS0"),
         Arch::Aarch64 => ("qemu-system-aarch64", "virt", "ttyAMA0"),
@@ -151,15 +159,19 @@ pub fn direct_boot_command(opts: &DirectBoot<'_>) -> Command {
         cmd.arg("-drive")
             .arg(format!("if=virtio,format=raw,file={}", drive.display()));
     }
-    let forward = opts.forward.map_or_else(String::new, |f| {
-        format!(",hostfwd=tcp:127.0.0.1:{}-{}", f.host_port, f.guest)
-    });
-    cmd.args([
-        "-netdev",
-        &format!("user,id=n0{forward}"),
-        "-device",
-        "virtio-net-pci,netdev=n0",
-    ]);
+    if network {
+        let forward = opts.forward.map_or_else(String::new, |f| {
+            format!(",hostfwd=tcp:127.0.0.1:{}-{}", f.host_port, f.guest)
+        });
+        cmd.args([
+            "-netdev",
+            &format!("user,id=n0{forward}"),
+            "-device",
+            "virtio-net-pci,netdev=n0",
+        ]);
+    } else {
+        cmd.args(["-nic", "none"]);
+    }
     cmd.args(["-device", "virtio-rng-pci"]);
     // Without -kernel the kernel takes its built-in command line (ADR-015).
     if opts.kernel.is_some() {

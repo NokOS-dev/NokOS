@@ -92,7 +92,30 @@ enum Source {
 
 /// Builds `rootfs.erofs` and its manifest in `out` from binaries already built.
 pub fn make(arch: Arch, out: &Path) -> Result<()> {
-    let entries = entries(arch, &kernel::licenses(&out.join("linux-licenses"))?)?;
+    let mut entries = entries(arch, &kernel::licenses(&out.join("linux-licenses"))?)?;
+    if let Some(bundle) = std::env::var_os("NOK_APPARMOR_BUNDLE") {
+        let bundle = PathBuf::from(bundle);
+        let destination = "usr/share/nokos/apparmor";
+        entries.push((destination.to_owned(), Entry::Dir));
+        for name in ["manifest.json", "policy.bin"] {
+            let source = bundle.join(name);
+            let metadata = fs::symlink_metadata(&source)
+                .with_context(|| format!("read AppArmor bundle input {}", source.display()))?;
+            if !metadata.is_file() {
+                bail!(
+                    "AppArmor bundle input {} must be a regular file",
+                    source.display()
+                );
+            }
+            entries.push((
+                format!("{destination}/{name}"),
+                Entry::File {
+                    from: Source::Path(source),
+                    mode: 0o644,
+                },
+            ));
+        }
+    }
     let staging = out.join("rootfs");
     if staging.exists() {
         fs::remove_dir_all(&staging).with_context(|| format!("remove {}", staging.display()))?;

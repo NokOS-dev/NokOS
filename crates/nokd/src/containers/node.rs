@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use nok_image::config::{ImageConfig, parse_config};
@@ -26,6 +26,7 @@ use super::logs;
 use super::record::{Record, Records};
 use super::watch::Watcher;
 use super::{ContainerError, Containers, Info, Pulled, RunSpec, spec};
+use crate::apparmor::Policy;
 use crate::supervision::{LogHandle, Recovered};
 
 /// Containers made through the management API at once.
@@ -103,6 +104,7 @@ pub struct Node {
     records: Records,
     pub(super) table: Table,
     pub(super) watcher: Watcher,
+    pub(super) cri_exits: Arc<OnceLock<Weak<nok_cri::containers::Containers>>>,
     pulls: Semaphore,
 }
 
@@ -127,6 +129,7 @@ impl Node {
         runtime: Runtime,
         found: Vec<Recovered>,
         images: ImageParts,
+        policy: &Policy,
     ) -> Result<Arc<Self>, ContainerError> {
         let ImageParts {
             store,
@@ -136,8 +139,15 @@ impl Node {
         let table: Table = Arc::default();
         let watched = Arc::clone(&table);
         let watching = runtime.clone();
-        let watcher = Watcher::start(move |id| ended(&watching, &watched, id))
-            .map_err(|e| failed("watch thread")(e.to_string()))?;
+        let cri_exits = Arc::<OnceLock<Weak<nok_cri::containers::Containers>>>::default();
+        let report = Arc::clone(&cri_exits);
+        let watcher = Watcher::start(move |id| {
+            ended(&watching, &watched, id);
+            if let Some(store) = report.get().and_then(Weak::upgrade) {
+                store.container_exited(id);
+            }
+        })
+        .map_err(|e| failed("watch thread")(e.to_string()))?;
         let node = Arc::new(Self {
             runtime,
             store,
@@ -147,16 +157,17 @@ impl Node {
             records: Records::new(super::record::DIR),
             table,
             watcher,
+            cri_exits,
             pulls: Semaphore::new(MAX_PULLS),
         });
-        node.take(found);
+        node.take(found, policy);
         node.sweep();
         Ok(node)
     }
 
     /// Watches the containers found after a restart; those that ended are
     /// listed until removed.
-    fn take(&self, found: Vec<Recovered>) {
+    fn take(&self, found: Vec<Recovered>, policy: &Policy) {
         let mut table = lock(&self.table);
         for Recovered {
             container,
@@ -166,6 +177,12 @@ impl Node {
         } in found
         {
             let id = container.id().to_owned();
+            if cri
+                && self.runtime.status(&container) != Status::Stopped
+                && let Err(error) = super::cri::verify_apparmor(&self.runtime, &container, policy)
+            {
+                tracing::error!("container {id}: AppArmor recovery: {error}");
+            }
             if let Some(pidfd) = container.pidfd()
                 && container.exit().is_none()
                 && let Err(e) = self.watcher.watch(&id, pidfd)

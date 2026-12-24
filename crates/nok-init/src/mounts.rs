@@ -4,7 +4,9 @@ use std::ffi::CStr;
 use std::fs;
 
 use rustix::io::Errno;
-use rustix::mount::{MountFlags, mount};
+use rustix::mount::{
+    MountFlags, MountPropagationFlags, UnmountFlags, mount, mount_change, unmount,
+};
 
 /// One filesystem mounted at boot.
 #[derive(Debug)]
@@ -76,6 +78,18 @@ fn mount_one(m: &Mount) -> Result<(), Errno> {
         Err(Errno::BUSY) => Ok(()),
         result => result,
     }
+}
+
+/// Policy control must stay in the host mount namespace. Call after
+/// marking the node's other mounts recursively shared.
+pub fn mount_securityfs() -> Result<(), Errno> {
+    let path = "/sys/kernel/security";
+    mount("securityfs", path, "securityfs", STRICT, None)?;
+    if let Err(error) = mount_change(path, MountPropagationFlags::UNBINDABLE) {
+        let _ = unmount(path, UnmountFlags::DETACH);
+        return Err(error);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

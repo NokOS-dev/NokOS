@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use tonic::Status;
@@ -15,6 +15,8 @@ use super::convert::{Context, convert, log_path, update_resources};
 use super::error::{ConvertError, clean_absolute};
 use super::mounts::{Files, resolv_conf};
 use super::record::{self, MountRecord, Record};
+use crate::nri::api::ContainerState as NriState;
+use crate::nri::{Event, Hook, Nri, attempt::Attempt};
 use crate::sandbox::Pods;
 use crate::sandbox::record::SandboxState;
 use crate::stats::{cpu_usage, memory_usage};
@@ -35,6 +37,14 @@ pub struct Containers {
     backend: Arc<dyn Backend>,
     pods: Arc<Pods>,
     records: Mutex<BTreeMap<String, Record>>,
+    nri: OnceLock<Arc<Nri>>,
+    exits: Mutex<BTreeMap<String, Exit>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Exit {
+    Starting { exited: bool },
+    Published,
 }
 
 impl std::fmt::Debug for Containers {
@@ -135,8 +145,10 @@ impl Containers {
         let root = root.into();
         let (found, orphans) = record::scan(&root)?;
         for id in orphans {
-            let _ = backend.remove(&id);
-            remove_dir(&root.join(&id));
+            match backend.remove(&id) {
+                Ok(()) => remove_dir(&root.join(&id)),
+                Err(error) => tracing::warn!(%id, %error, "could not remove orphan CRI container"),
+            }
         }
         let mut records = BTreeMap::new();
         for r in found {
@@ -155,7 +167,59 @@ impl Containers {
             backend,
             pods,
             records: Mutex::new(records),
+            nri: OnceLock::new(),
+            exits: Mutex::default(),
         })
+    }
+
+    pub(crate) fn enable_nri(self: &Arc<Self>, nri: Arc<Nri>) {
+        if self.nri.set(nri).is_ok() {
+            let mut exits = self.exits.lock().unwrap_or_else(|error| error.into_inner());
+            for id in self.records().keys() {
+                if !self.running(id) {
+                    exits.insert(id.clone(), Exit::Published);
+                }
+            }
+            drop(exits);
+            self.backend.watch_exits(Arc::downgrade(self));
+        }
+    }
+
+    pub(crate) fn nri_mount_conflict(&self) -> bool {
+        self.records().values().any(|record| {
+            record
+                .mounts
+                .iter()
+                .any(|mount| crate::nri::exposes_socket(Path::new(&mount.host_path)))
+        })
+    }
+
+    /// Runs on the pidfd watch thread. Enqueues only and never waits for RPCs.
+    pub fn container_exited(&self, id: &str) {
+        if let Some(nri) = self.nri.get() {
+            let _ = nri.publish(|| {
+                let record = self.record(id).ok()?;
+                let mut exits = self.exits.lock().unwrap_or_else(|error| error.into_inner());
+                match exits.get_mut(id) {
+                    Some(Exit::Starting { exited }) => {
+                        *exited = true;
+                        None
+                    }
+                    Some(Exit::Published) => None,
+                    None => {
+                        exits.insert(id.to_owned(), Exit::Published);
+                        self.event(Hook::Stop, &record, NriState::ContainerStopped)
+                    }
+                }
+            });
+        }
+    }
+
+    fn event(&self, hook: Hook, record: &Record, state: NriState) -> Option<Event> {
+        self.pods
+            .status(&record.sandbox_id)
+            .ok()
+            .map(|pod| Event::container(hook, &pod, record, state))
     }
 
     fn records(&self) -> MutexGuard<'_, BTreeMap<String, Record>> {
@@ -163,7 +227,7 @@ impl Containers {
     }
 
     /// The full ID for `id`, which may be a unique prefix (as crictl allows).
-    fn resolve(&self, id: &str) -> Result<String, Status> {
+    pub(crate) fn resolve(&self, id: &str) -> Result<String, Status> {
         if id.is_empty() {
             return Err(Status::invalid_argument("no container ID"));
         }
@@ -232,7 +296,7 @@ impl Containers {
         self.backend.close_stdin(id);
     }
 
-    fn record(&self, id: &str) -> Result<Record, Status> {
+    pub(crate) fn record(&self, id: &str) -> Result<Record, Status> {
         self.records()
             .get(id)
             .cloned()
@@ -244,6 +308,17 @@ impl Containers {
         sandbox_id: &str,
         config: &ContainerConfig,
         sandbox_config: Option<&PodSandboxConfig>,
+    ) -> Result<String, Status> {
+        self.create_attempt(sandbox_id, config, sandbox_config, None)
+            .await
+    }
+
+    pub(crate) async fn create_attempt(
+        &self,
+        sandbox_id: &str,
+        config: &ContainerConfig,
+        sandbox_config: Option<&PodSandboxConfig>,
+        attempt: Option<&Attempt>,
     ) -> Result<String, Status> {
         let sandbox = self.pods.status(sandbox_id)?;
         if sandbox.state != SandboxState::Ready {
@@ -314,10 +389,36 @@ impl Containers {
             tracing::info!(%id, "tty containers get pipes, not a pty, for now (#113)");
         }
 
+        if let Some(attempt) = attempt {
+            if config
+                .mounts
+                .iter()
+                .any(|mount| crate::nri::exposes_socket(Path::new(&mount.host_path)))
+            {
+                return Err(Status::invalid_argument(
+                    "mount source exposes the private NRI socket",
+                ));
+            }
+            attempt
+                .check(Event::container(
+                    Hook::Create,
+                    &sandbox,
+                    &record,
+                    NriState::ContainerCreated,
+                ))
+                .await?;
+        }
         let backend = Arc::clone(&self.backend);
         let root = self.root.clone();
         let sandbox_dir = self.pods.root().join(&sandbox.id);
+        let staged = attempt.is_some();
+        let created_log = log_path.clone().filter(|path| {
+            staged
+                && fs::symlink_metadata(path)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        });
         let config = config.clone();
+        let rollback_log = created_log.clone();
         let made = blocking(move || {
             let dir = root.join(&record.id);
             let result = make(
@@ -331,16 +432,34 @@ impl Containers {
                 log_path.as_deref(),
                 &mut record,
                 &root,
+                staged,
             );
             if result.is_err() {
-                let _ = backend.remove(&record.id);
-                remove_dir(&dir);
+                undo_create(&*backend, &record.id, &dir, rollback_log.as_deref());
             }
             result.map(|()| record)
         })
         .await?;
+        if let Some(attempt) = attempt
+            && let Err(error) = attempt.commit().and_then(|()| {
+                made.publish(&self.root)
+                    .map_err(|error| Status::internal(format!("save container: {error}")))
+            })
+        {
+            let backend = Arc::clone(&self.backend);
+            let dir = self.root.join(&id);
+            blocking(move || {
+                undo_create(&*backend, &id, &dir, created_log.as_deref());
+                Ok(())
+            })
+            .await?;
+            return Err(error);
+        }
         tracing::info!(%id, name = %made.name, sandbox = %made.sandbox_id, "container created");
         self.records().insert(id.clone(), made);
+        if attempt.is_some() && !self.running(&id) {
+            self.container_exited(&id);
+        }
         Ok(id)
     }
 
@@ -355,9 +474,37 @@ impl Containers {
             }
             None => return Err(Status::not_found(format!("container {id} is gone"))),
         }
+        let nri = self.nri.get();
+        if nri.is_some() {
+            let mut exits = self.exits.lock().unwrap_or_else(|error| error.into_inner());
+            if matches!(exits.get(&id), Some(Exit::Published)) {
+                return Err(Status::failed_precondition("container already exited"));
+            }
+            exits.insert(id.clone(), Exit::Starting { exited: false });
+        }
         let backend = Arc::clone(&self.backend);
         let target = id.clone();
-        blocking(move || backend.start(&target).map_err(backend_status)).await?;
+        let started = blocking(move || backend.start(&target).map_err(backend_status)).await;
+        if let Some(nri) = nri {
+            let mut ended = false;
+            let replies = nri.publish(|| {
+                let mut exits = self.exits.lock().unwrap_or_else(|error| error.into_inner());
+                ended = matches!(exits.remove(&id), Some(Exit::Starting { exited: true }));
+                if started.is_ok() {
+                    let record = self.record(&id).ok()?;
+                    self.event(Hook::Start, &record, NriState::ContainerRunning)
+                } else {
+                    None
+                }
+            });
+            if ended || !self.running(&id) {
+                self.container_exited(&id);
+            }
+            if let Some(replies) = replies {
+                let _ = replies.finish(false).await;
+            }
+        }
+        started?;
         tracing::info!(%id, "container started");
         Ok(())
     }
@@ -393,14 +540,17 @@ impl Containers {
     pub async fn stop(&self, id: &str, timeout: Duration) -> Result<(), Status> {
         let id = self.resolve(id)?;
         if !self.running(&id) {
+            self.container_exited(&id);
             return Ok(());
         }
         let signal = self.record(&id)?.stop_signal;
         if !timeout.is_zero() && self.signal_and_wait(&id, signal, timeout).await? {
+            self.container_exited(&id);
             tracing::info!(%id, "container stopped");
             return Ok(());
         }
         if self.signal_and_wait(&id, SIGKILL, KILL_WAIT).await? {
+            self.container_exited(&id);
             tracing::info!(%id, "container killed");
             Ok(())
         } else {
@@ -415,17 +565,33 @@ impl Containers {
         let Ok(id) = self.resolve(id) else {
             return Ok(());
         };
+        if self.nri.get().is_some() {
+            self.stop(&id, Duration::ZERO).await?;
+        }
         let backend = Arc::clone(&self.backend);
         let target = id.clone();
         blocking(move || backend.remove(&target).map_err(backend_status)).await?;
         remove_dir(&self.root.join(&id));
-        self.records().remove(&id);
+        if let Some(nri) = self.nri.get() {
+            if let Some(replies) = nri.publish(|| {
+                self.exits
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(&id);
+                let record = self.records().remove(&id)?;
+                self.event(Hook::Remove, &record, NriState::ContainerStopped)
+            }) {
+                let _ = replies.finish(false).await;
+            }
+        } else {
+            self.records().remove(&id);
+        }
         tracing::info!(%id, "container removed");
         Ok(())
     }
 
     /// The IDs of the containers of a sandbox.
-    fn of_sandbox(&self, sandbox_id: &str) -> Vec<String> {
+    pub(crate) fn of_sandbox(&self, sandbox_id: &str) -> Vec<String> {
         self.records()
             .values()
             .filter(|r| r.sandbox_id == sandbox_id)
@@ -587,6 +753,20 @@ impl Containers {
     }
 }
 
+fn undo_create(backend: &dyn Backend, id: &str, dir: &Path, log: Option<&Path>) {
+    if let Err(error) = backend.remove(id) {
+        tracing::warn!(%id, %error, "CRI rollback left an orphan for recovery");
+        return;
+    }
+    if let Some(log) = log
+        && let Err(error) = fs::remove_file(log)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(%id, %error, "CRI rollback could not remove the log");
+    }
+    remove_dir(dir);
+}
+
 /// Writes the container's files, makes its root filesystem and the runtime
 /// container. Blocking.
 #[allow(clippy::too_many_arguments)]
@@ -601,6 +781,7 @@ fn make(
     log: Option<&Path>,
     record: &mut Record,
     root: &Path,
+    staged: bool,
 ) -> Result<(), Status> {
     let io = |what: &str| {
         let what = what.to_owned();
@@ -633,15 +814,23 @@ fn make(
         sandbox_dir,
         files: &files,
     };
-    let converted =
+    let mut converted =
         convert(context, &prepared).map_err(|e| Status::invalid_argument(e.to_string()))?;
+    converted.config.process.apparmor = backend
+        .apparmor(converted.apparmor)
+        .map_err(backend_status)?;
     record.image_id = prepared.image_id;
     record.uid = converted.user.uid;
     record.gid = converted.user.gid;
     record.groups = converted.user.groups;
     record.stop_signal = converted.stop_signal;
     // Before the container: a restarted nokd knows it is kubelet's.
-    record.save(root).map_err(io("container record"))?;
+    if staged {
+        record.stage(root)
+    } else {
+        record.save(root)
+    }
+    .map_err(io("container record"))?;
     backend
         .create(&record.id, &converted.config, log, record.stdin)
         .map_err(backend_status)

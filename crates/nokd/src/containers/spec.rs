@@ -160,6 +160,7 @@ pub fn config(
             },
             capabilities: Some(caps.clone()),
             no_new_privileges: true,
+            apparmor: None,
         },
         root: Root {
             path: rootfs.to_owned(),

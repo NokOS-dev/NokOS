@@ -3,6 +3,7 @@
 
 pub mod cluster;
 pub mod drive;
+pub mod nri;
 pub mod pki;
 pub mod registries;
 pub mod schema;

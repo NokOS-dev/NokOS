@@ -64,6 +64,7 @@ jobs:
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustup" toolchain install
+      - uses: ./.github/actions/setup-protoc
       - name: Build builder image
         run: cargo xtask builder image
       - name: Kernel, e2fsprogs, root filesystem, disk image and OVMF

@@ -1,0 +1,14 @@
+
+#include <tunables/global>
+profile cri-validate-apparmor-test-deny-write flags=(attach_disconnected) {
+  #include <abstractions/base>
+  file,
+  # Deny all file writes.
+  deny /** w,
+}
+profile cri-validate-apparmor-test-audit-write flags=(attach_disconnected) {
+  #include <abstractions/base>
+  file,
+  # Only audit file writes.
+  audit /** w,
+}

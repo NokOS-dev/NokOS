@@ -27,6 +27,8 @@ pub enum ConvertError {
     Mode(&'static str, &'static str),
     #[error("user namespaces are not supported")]
     UserNamespace,
+    #[error("AppArmor confinement is not supported for processless sandboxes: {0}")]
+    AppArmor(String),
     #[error("invalid cgroup parent {0:?}")]
     CgroupParent(String),
     #[error("invalid sysctl name {0:?}")]
@@ -46,6 +48,20 @@ pub fn convert(
         return Err(ConvertError::IncompleteMetadata);
     }
     let linux = config.linux.clone().unwrap_or_default();
+    if let Some(profile) = linux
+        .security_context
+        .as_ref()
+        .and_then(|c| c.apparmor.as_ref())
+    {
+        use crate::containers::apparmor::Profile;
+        let profile =
+            Profile::structured(profile).map_err(|e| ConvertError::AppArmor(e.to_string()))?;
+        if profile != Profile::Unconfined {
+            return Err(ConvertError::AppArmor(
+                "only Unconfined is accepted".to_owned(),
+            ));
+        }
+    }
     let options = linux
         .security_context
         .as_ref()

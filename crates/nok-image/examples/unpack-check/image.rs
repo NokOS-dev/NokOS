@@ -14,6 +14,17 @@ const ZSTD: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
 const TAR: &str = "application/vnd.oci.image.layer.v1.tar";
 const MANIFEST: &str = "application/vnd.oci.image.manifest.v1+json";
 
+pub(super) const CAPABILITY_FIXTURE: &str = "usr/share/capability-fixture";
+pub(super) const CAPABILITY_XATTR: &str = "security.capability";
+// VFS capability revision 2, effective flag set, with CAP_NET_BIND_SERVICE.
+pub(super) const FILE_CAPABILITY: [u8; 20] = [
+    1, 0, 0, 2, // revision and flags
+    0, 4, 0, 0, // permitted bits 0–31
+    0, 0, 0, 0, // inheritable bits 0–31
+    0, 0, 0, 0, // permitted bits 32–63
+    0, 0, 0, 0, // inheritable bits 32–63
+];
+
 fn sha(bytes: &[u8]) -> Digest {
     Digest::of(Algorithm::Sha256, bytes)
 }
@@ -67,6 +78,14 @@ fn layer_tars() -> Result<[Vec<u8>; 3], String> {
     entry(&mut bottom, "bin/check", b'0', 0o755, 0, "", &me);
     entry(&mut bottom, "bin/su", b'0', 0o4755, 0, "", b"#!");
     entry(&mut bottom, "usr/share/data", b'0', 0o640, 123, "", b"d");
+    let key = format!("SCHILY.xattr.{CAPABILITY_XATTR}");
+    // The two length digits, space, equals sign and newline add five bytes.
+    let len = key.len() + FILE_CAPABILITY.len() + 5;
+    let mut pax = format!("{len} {key}=").into_bytes();
+    pax.extend_from_slice(&FILE_CAPABILITY);
+    pax.push(b'\n');
+    entry(&mut bottom, "PaxHeader", b'x', 0o644, 0, "", &pax);
+    file(&mut bottom, CAPABILITY_FIXTURE, "fixture");
     let mut middle = Vec::new();
     file(&mut middle, "etc/.wh.gone", "");
     file(&mut middle, "var/cache/.wh..wh..opq", "");

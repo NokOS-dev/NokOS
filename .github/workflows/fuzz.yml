@@ -106,6 +106,7 @@ jobs:
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustup" toolchain install
+      - uses: ./.github/actions/setup-protoc
       - name: Build the fuzzing image
         run: cargo xtask builder image --fuzz
       - name: cargo-deny for fuzz/ (outside the workspace)

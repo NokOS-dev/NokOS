@@ -64,6 +64,7 @@ jobs:
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustup" toolchain install
+      - uses: ./.github/actions/setup-protoc
       - name: Build builder image
         run: cargo xtask builder image
       - name: Tests, cargo-deny and musl build inside the builder
@@ -100,6 +101,7 @@ jobs:
         run: |
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           "$HOME/.cargo/bin/rustup" toolchain install
+      - uses: ./.github/actions/setup-protoc
       - name: Build kernel inside the builder
         run: cargo xtask builder run cargo xtask kernel
       - name: Copy e2fsprogs from the builder (STATE partition boots)
@@ -114,6 +116,7 @@ jobs:
         timeout-minutes: 20
         run: cargo xtask kubelet
       - name: Root filesystem, disk image (built twice, must match) and OVMF (WBS 1.9)
+        id: image
         run: |
           cargo xtask builder run cargo xtask rootfs
           cargo xtask builder run cargo xtask disk --check
@@ -160,6 +163,17 @@ jobs:
       - name: "Cluster: down"
         if: always() && github.event_name == 'workflow_dispatch' && inputs.cluster
         run: cargo xtask cluster down
+      - name: NRI lifecycle with the pinned Go Stub
+        if: "!cancelled() && github.event_name == 'workflow_dispatch' && steps.image.outcome == 'success'"
+        timeout-minutes: 10
+        run: cargo xtask test nri
+      - name: Upload NRI console
+        if: always() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: nri-vm-console
+          path: target/xtask/test-nri/console.log
+          if-no-files-found: ignore
       - name: Restore workspace ownership
         if: always()
         run: bash -c "$RESTORE_OWNERSHIP"

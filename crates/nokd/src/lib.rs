@@ -1,5 +1,7 @@
 //! Parts of nokd, as a library so that nokctl is tested against the real server.
 
+#[cfg(target_os = "linux")]
+pub mod apparmor;
 pub mod audit;
 pub mod auth;
 pub mod boot;
