@@ -122,9 +122,9 @@ fn main() {
             critest::run();
             return;
         }
-        Some("cri-stats-check") => {
-            let error = Command::new("/usr/bin/cri-stats-check").exec();
-            panic!("cannot run cri-stats-check: {error}");
+        Some(helper @ ("cri-apparmor-check" | "cri-stats-check" | "nri-check")) => {
+            let error = Command::new(format!("/usr/bin/{helper}")).exec();
+            panic!("cannot run {helper}: {error}");
         }
         Some("show-network-and-kill") => {
             let clock = Clock::now();
@@ -202,8 +202,19 @@ fn main() {
             (run == 1).then_some("critest"),
             &["--net-address=10.0.2.15/24", "--net-dns=127.0.0.1", &ntp],
         );
+    } else if words.contains(&"nok.test=cri-apparmor") {
+        if run == 1 {
+            let status = Command::new("/usr/bin/cri-apparmor-check")
+                .arg("prepare")
+                .status()
+                .expect("prepare AppArmor test policy");
+            assert!(status.success(), "AppArmor policy preparation failed");
+        }
+        become_nokd((run == 1).then_some("cri-apparmor-check"), &[]);
     } else if words.contains(&"nok.test=cri-stats") {
         become_nokd((run == 1).then_some("cri-stats-check"), &[]);
+    } else if words.contains(&"nok.test=nri") {
+        become_nokd((run == 1).then_some("nri-check"), &[]);
     } else if words.contains(&"nok.test=net-dhcp") {
         become_nokd((run == 1).then_some("show-network-and-kill"), &[&ntp]);
     } else if words.contains(&"nok.test=apps") {
@@ -300,6 +311,23 @@ fn node_host() -> ! {
     let info = fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo");
     assert!(shared(&info, "/"), "/ is not shared");
     println!("supervised: / is shared");
+    let (mount, fstype) = mount_line(&info, "/sys/kernel/security").expect("securityfs mount");
+    assert_eq!(fstype, "securityfs");
+    assert!(mount.split_whitespace().any(|field| field == "unbindable"));
+    let lsm = fs::read_to_string("/sys/kernel/security/lsm").expect("active LSMs");
+    let active: Vec<_> = lsm.trim().split(',').collect();
+    let expected = ["landlock", "lockdown", "apparmor", "bpf"];
+    let selected: Vec<_> = active
+        .into_iter()
+        .filter(|name| expected.contains(name))
+        .collect();
+    assert_eq!(selected, expected);
+    let enabled = fs::read("/sys/module/apparmor/parameters/enabled").expect("AppArmor enabled");
+    assert!(enabled.starts_with(b"Y\n"));
+    println!(
+        "supervised: host securityfs is unbindable, LSMs {}",
+        lsm.trim()
+    );
     for path in [
         "/etc/cni/net.d",
         "/opt/cni/bin",

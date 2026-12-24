@@ -17,6 +17,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 
+use super::apparmor::Transition;
 use super::{ERROR, FIFO};
 use crate::capability;
 use crate::config::{Capabilities, Config, Mount, MountOptions, Propagation, resolve_executable};
@@ -42,10 +43,23 @@ pub fn run(dir: &Path, config: &Config, ready: OwnedFd) -> ! {
         }
         std::process::exit(code)
     };
+    let transition = config
+        .process
+        .apparmor
+        .as_ref()
+        .and_then(crate::apparmor::AppArmor::name)
+        .map(Transition::reserve)
+        .transpose()
+        .unwrap_or_else(|reason| fail(reason, 1));
     let executable = match prepare(dir, config, ready) {
         Ok(executable) => executable,
         Err(reason) => fail(reason, 1),
     };
+    if let Some(transition) = transition
+        && let Err(reason) = transition.verify()
+    {
+        fail(reason, 1);
+    }
     if let Err(reason) = close_others_on_exec() {
         fail(reason, 1);
     }
@@ -96,6 +110,19 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
 
     rustix::mount::mount_change("/", propagation(config.root_propagation()))
         .map_err(|e| format!("set the propagation of /: {e}"))?;
+
+    // The recursive propagation change also affects securityfs. Prune it
+    // from recursive host binds, and reject direct binds through aliases.
+    let securityfs = "/sys/kernel/security";
+    // SECURITYFS_MAGIC from Linux uapi/linux/magic.h.
+    match rustix::fs::statfs(securityfs) {
+        Ok(fs) if fs.f_type == 0x7363_6673 => {
+            rustix::mount::mount_change(securityfs, MountPropagationFlags::UNBINDABLE)
+                .map_err(|e| format!("isolate securityfs: {e}"))?;
+        }
+        Ok(_) | Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(format!("locate securityfs: {error}")),
+    }
     let root = Path::new(&config.root.path);
     rustix::mount::mount_bind_recursive(root, root)
         .map_err(|e| format!("bind {}: {e}", root.display()))?;

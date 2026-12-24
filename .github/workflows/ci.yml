@@ -29,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
+      - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -37,6 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
+      - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@v2
         with:
@@ -59,6 +61,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
+      - uses: ./.github/actions/setup-protoc
       - name: Nightly of fuzz/rust-toolchain.toml
         working-directory: fuzz
         run: rustup toolchain install
@@ -94,6 +97,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install
+      - uses: ./.github/actions/setup-protoc
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.arch }}

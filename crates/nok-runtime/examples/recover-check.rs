@@ -321,6 +321,7 @@ mod linux {
                 },
                 capabilities: None,
                 no_new_privileges: false,
+                apparmor: None,
             },
             root: Root {
                 path: ROOTFS.to_owned(),

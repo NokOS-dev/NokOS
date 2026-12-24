@@ -6,6 +6,7 @@
 pub mod containers;
 pub mod images;
 pub mod network;
+pub mod nri;
 pub mod runtime;
 pub mod sandbox;
 pub mod server;

@@ -45,6 +45,22 @@ pub trait Backend: Send + Sync + 'static {
     /// root filesystem of container `id`. Also reads the image's
     /// `/etc/passwd` and `/etc/group`, without leaving the root.
     fn prepare(&self, id: &str, image: &str) -> Result<Prepared, BackendError>;
+    /// Resolves a CRI request against the node's approved policy.
+    fn apparmor(
+        &self,
+        profile: super::apparmor::Profile,
+    ) -> Result<Option<nok_runtime::apparmor::AppArmor>, BackendError> {
+        use super::apparmor::Profile;
+        use nok_runtime::apparmor::AppArmor;
+        match profile {
+            Profile::Unspecified => Ok(None),
+            Profile::Unconfined => Ok(Some(AppArmor::Unconfined)),
+            _ => Err(BackendError::Precondition(
+                "AppArmor policy is not configured".to_owned(),
+            )),
+        }
+    }
+
     /// Creates the container, not started; its output goes to the CRI log
     /// at `log`, or nowhere. With `stdin`, its standard input is a pipe
     /// that [`Backend::stdin`] writes (WBS 3.11).
@@ -56,6 +72,10 @@ pub trait Backend: Send + Sync + 'static {
         stdin: bool,
     ) -> Result<(), BackendError>;
     fn start(&self, id: &str) -> Result<(), BackendError>;
+
+    /// Connects the existing pidfd watcher to the enabled NRI lifecycle.
+    fn watch_exits(&self, _store: std::sync::Weak<super::Containers>) {}
+
     /// Sends `signal`; a container that has ended is not an error.
     fn signal(&self, id: &str, signal: i32) -> Result<(), BackendError>;
     /// `None` when the runtime does not know `id`.

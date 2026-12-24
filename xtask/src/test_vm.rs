@@ -38,7 +38,8 @@ use nok_state::gpt::{self, Guid, NewPartition};
 use crate::kernel::Profile;
 use crate::vm::{self, Arch, DirectBoot, Forward};
 use crate::{
-    cni, disk, e2fsprogs, ovmf, rootfs, test_images, test_net, test_ntp, test_registry, util,
+    cni, disk, e2fsprogs, ovmf, rootfs, test_apparmor, test_images, test_net, test_ntp,
+    test_registry, util,
 };
 
 /// Messages nok-init prints on startup, in order.
@@ -73,7 +74,7 @@ const NOKD_STOPS: &[&str] = &[
     "nokd stopped",
     "shutdown: nokd exited with code 0",
     "shutdown: all processes ended",
-    "shutdown: unmounted 14, 0 failed",
+    "shutdown: unmounted 15, 0 failed",
     "shutdown: reboot now",
 ];
 
@@ -100,15 +101,15 @@ const REBOOTS: &[&str] = &[
     "shutdown: stopping nokd",
     "shutdown: nokd ended by signal 15",
     "shutdown: all processes ended",
-    "shutdown: unmounted 13, 0 failed",
+    "shutdown: unmounted 14, 0 failed",
     "shutdown: reboot now",
 ];
 
 /// The disk of a boot with a STATE partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StateDisk {
-    /// A new shared disk with an empty STATE partition filling it.
-    New,
+    /// A new disk with an empty STATE partition filling it.
+    New(&'static str),
     /// The shared disk as the last boot left it.
     Same,
     /// The shared disk, grown.
@@ -199,7 +200,7 @@ const CASES: &[Case] = &[
             "shutdown: stopping nokd",
             "shutdown: nokd ended by signal 15",
             "shutdown: all processes ended",
-            "shutdown: unmounted 13, 0 failed",
+            "shutdown: unmounted 14, 0 failed",
             "shutdown: reboot now",
         ],
         end: Some("guest-reset"),
@@ -221,7 +222,7 @@ const CASES: &[Case] = &[
             "shutdown: stopping remaining processes",
             "shutdown: killing remaining processes",
             "shutdown: all processes ended",
-            "shutdown: unmounted 13, 0 failed",
+            "shutdown: unmounted 14, 0 failed",
             "shutdown: power off now",
         ],
         end: Some("guest-shutdown"),
@@ -260,6 +261,7 @@ const CASES: &[Case] = &[
         ],
         service: &[
             "supervised: / is shared",
+            "supervised: host securityfs is unbindable",
             "supervised: host paths are shared mounts and writable",
             "supervised: mount -t tmpfs ok",
             "supervised: read-only bind ok",
@@ -432,15 +434,15 @@ const CASES: &[Case] = &[
         rdinit: Some("/tmpfs-root"),
         absent: &["runtime-check: FAILED"],
     },
-    // Layers unpacked as root, overlayfs and a container on it (WBS 2.6).
-    // The tmpfs root takes trusted xattrs and whiteout devices.
+    // Layers unpacked as root on ext4, overlayfs and a container on it (WBS 2.6).
     Case {
         name: "unpack",
-        var: IN_MEMORY,
+        var: &["/var is on the STATE partition"],
         service: &[],
         messages: &[
             "unpack-check: unpack ok",
             "unpack-check: owners and modes ok",
+            "unpack-check: ext4 file capability ok",
             "unpack-check: whiteouts ok",
             "unpack-check: overlay mount ok",
             "unpack-check: merged view ok",
@@ -450,7 +452,7 @@ const CASES: &[Case] = &[
         ],
         end: None,
         outside: None,
-        state: None,
+        state: Some(StateDisk::New("unpack-state.img")),
         image: None,
         rdinit: Some("/tmpfs-root"),
         absent: &["unpack-check: FAILED"],
@@ -523,6 +525,26 @@ const CASES: &[Case] = &[
             "registry settings are not used",
         ],
     },
+    // Like the other CRI container boots, pivot_root needs the tmpfs root.
+    Case {
+        name: "cri-apparmor",
+        var: IN_MEMORY,
+        service: &[
+            "cri-apparmor: compiled test policy",
+            "AppArmor policy bundle loaded",
+            "cri-apparmor: profile requests and kernel enforcement ok",
+            "AppArmor policy bundle recovered",
+            "cri-apparmor: recovery, exec and policy loss ok",
+            "cri-apparmor: all passed",
+        ],
+        messages: &[],
+        end: None,
+        outside: None,
+        state: None,
+        image: None,
+        rdinit: Some("/tmpfs-root"),
+        absent: &["cri-apparmor: FAILED", "AppArmor policy unavailable"],
+    },
     // The real CRI socket, Pod and container cgroups and log rotation (WBS 3.12).
     Case {
         name: "cri-stats",
@@ -590,7 +612,7 @@ const CASES: &[Case] = &[
         messages: REBOOTS,
         end: Some("guest-reset"),
         outside: None,
-        state: Some(StateDisk::New),
+        state: Some(StateDisk::New(STATE_IMAGE)),
         image: None,
         rdinit: None,
         absent: &[],
@@ -631,7 +653,7 @@ const CASES: &[Case] = &[
             "shutdown: PowerOff requested",
             "shutdown: nokd ended by signal 15",
             "shutdown: all processes ended",
-            "shutdown: unmounted 13, 0 failed",
+            "shutdown: unmounted 14, 0 failed",
             "shutdown: power off now",
         ],
         end: Some("guest-shutdown"),
@@ -867,6 +889,11 @@ const DRIVES: &[Drive] = &[
         pki: false,
     },
     Drive {
+        name: "cri-apparmor",
+        config: TEST_REGISTRY,
+        pki: false,
+    },
+    Drive {
         name: "cri-stats",
         config: TEST_REGISTRY,
         pki: false,
@@ -961,6 +988,8 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         "nok-cri",
         "--example",
         "cri-stats-check",
+        "--example",
+        "cri-apparmor-check",
         "--target",
         Arch::X86_64.musl_target(),
     ]);
@@ -1055,6 +1084,25 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     }
     fs::write(&initrd, initramfs(&files)?)?;
 
+    let apparmor_initrd = work.join("initramfs-apparmor.cpio");
+    files.extend([
+        (
+            "usr/bin/cri-apparmor-check",
+            0o755,
+            read(&examples.join("cri-apparmor-check"))?,
+        ),
+        (
+            "usr/libexec/nok-test/apparmor/sudo",
+            0o755,
+            read(&examples.join("cri-apparmor-check"))?,
+        ),
+    ]);
+    let tools = test_apparmor::files(&work)?;
+    for (path, mode, data) in &tools {
+        files.push((path.as_str(), *mode, data.clone()));
+    }
+    fs::write(&apparmor_initrd, initramfs(&files)?)?;
+
     let kernel = match kernel {
         Some(k) => k,
         None => built_kernel(&util::target_dir())?,
@@ -1072,6 +1120,7 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     let files = Files {
         kernel: &kernel,
         initrd: &initrd,
+        apparmor_initrd: &apparmor_initrd,
         work: &work,
         nokctl: &nokctl,
         pki: &pki,
@@ -1108,6 +1157,7 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
 struct Files<'a> {
     kernel: &'a Path,
     initrd: &'a Path,
+    apparmor_initrd: &'a Path,
     work: &'a Path,
     nokctl: &'a Path,
     pki: &'a Path,
@@ -1137,8 +1187,13 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     // `quiet` keeps informational kernel messages from interleaving with
     // nok-init's line on the shared console (seen on nokos-ci with KVM).
     // Warnings and panics are still printed.
+    let audit = if case.name == "cri-apparmor" {
+        " audit=1"
+    } else {
+        ""
+    };
     let append = format!(
-        "rdinit={} quiet nok.test={} nok.test.ntp={}",
+        "rdinit={} quiet nok.test={} nok.test.ntp={}{audit}",
         case.rdinit.unwrap_or("/init"),
         case.name,
         files.ntp_port
@@ -1188,7 +1243,11 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             code: files.firmware.0,
             vars: &vars,
         }),
-        initrd: Some(files.initrd),
+        initrd: Some(if case.name == "cri-apparmor" {
+            files.apparmor_initrd
+        } else {
+            files.initrd
+        }),
         disk: drive.as_deref(),
         config_drive: config.as_deref(),
         append: &append,
@@ -1196,7 +1255,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         // memory (#87: 2 GB, within the 2–3 GB per test VM).
         // kubelet next to nokd takes about 1 GB.
         memory_mb: match case.name {
-            "apps" => 2048,
+            "apps" | "cri-apparmor" => 2048,
             "disk-kubelet" => 1024,
             _ => 512,
         },
@@ -1365,15 +1424,16 @@ const GROWN_MIB: u64 = 128;
 const STATE_IMAGE: &str = "state.img";
 const FOREIGN_IMAGE: &str = "state-foreign.img";
 
-/// Gets the disk for a `state-*` boot ready: raw images with a GPT made by
+/// Gets a STATE disk fixture ready: raw images with a GPT made by
 /// nok-state's own code, which the kernel in the VM reads on its own.
 fn state_disk(work: &Path, step: StateDisk) -> Result<PathBuf> {
     let shared = work.join(STATE_IMAGE);
     match step {
-        StateDisk::New => {
-            let _ = fs::remove_file(&shared);
-            new_state_disk(&shared)?;
-            Ok(shared)
+        StateDisk::New(name) => {
+            let path = work.join(name);
+            let _ = fs::remove_file(&path);
+            new_state_disk(&path)?;
+            Ok(path)
         }
         StateDisk::Same | StateDisk::Grow => {
             let file = fs::OpenOptions::new()
@@ -1559,7 +1619,13 @@ pub fn initramfs(files: &[(&str, u32, Vec<u8>)]) -> Result<Vec<u8>> {
                 entry(&path[..end], 0o040755, (0, 0), &[])?;
             }
         }
-        entry(path, 0o100000 | mode, (0, 0), data)?;
+        if mode & 0o170000 == 0o040000 {
+            if dirs.insert(path) {
+                entry(path, *mode, (0, 0), &[])?;
+            }
+        } else {
+            entry(path, 0o100000 | mode, (0, 0), data)?;
+        }
     }
     entry("TRAILER!!!", 0, (0, 0), &[])?;
     Ok(out)
@@ -1640,7 +1706,8 @@ mod tests {
         assert_eq!(
             steps,
             [
-                StateDisk::New,
+                StateDisk::New("unpack-state.img"),
+                StateDisk::New(STATE_IMAGE),
                 StateDisk::Same,
                 StateDisk::Grow,
                 StateDisk::Foreign
@@ -1719,6 +1786,7 @@ mod tests {
             ("init", 0o755, b"#!fake".to_vec()),
             ("usr/bin/nokd", 0o755, b"#!service".to_vec()),
             ("usr/bin/key", 0o600, b"key".to_vec()),
+            ("etc/include.d", 0o040755, Vec::new()),
         ];
         let archive = initramfs(&files).unwrap();
         assert!(archive.starts_with(b"070701"));
@@ -1731,12 +1799,15 @@ mod tests {
             "usr\0",
             "usr/bin\0",
             "usr/bin/nokd\0",
+            "etc/include.d\0",
             "TRAILER!!!\0",
         ] {
             assert_eq!(text.matches(name).count(), 1, "{name:?}");
         }
         let pos = text.find("usr/bin/key").unwrap();
         assert_eq!(&text[pos - 110..pos][14..22], "00008180"); // mode 100600
+        let pos = text.find("etc/include.d").unwrap();
+        assert_eq!(&text[pos - 110..pos][14..22], "000041ed"); // mode 040755
         // dev/console is a character device 5:1.
         let pos = text.find("dev/console").unwrap();
         let header = &text[pos - 110..pos];

@@ -15,6 +15,7 @@ mod kubelet;
 mod ovmf;
 mod proto;
 mod rootfs;
+mod test_apparmor;
 mod test_apps;
 mod test_cri;
 #[cfg(target_os = "linux")]
@@ -25,6 +26,7 @@ mod test_critest;
 mod test_ctr;
 mod test_images;
 mod test_net;
+mod test_nri;
 mod test_ntp;
 #[path = "../../crates/nokd/src/test_pki.rs"]
 mod test_pki;
@@ -224,6 +226,8 @@ enum TestCmd {
         #[arg(long, default_value_t = 3300)]
         timeout_secs: u64,
     },
+    /// Check the enabled NRI socket and lifecycle inside an isolated KVM guest.
+    Nri,
 }
 
 #[derive(Debug, Subcommand)]
@@ -331,6 +335,7 @@ fn main() -> Result<()> {
         Cmd::Test {
             what: TestCmd::Critest { timeout_secs },
         } => test_critest::run(Duration::from_secs(timeout_secs)),
+        Cmd::Test { what: TestCmd::Nri } => test_nri::run(),
         Cmd::Builder {
             action: BuilderAction::Image { fuzz },
         } => {

@@ -16,6 +16,8 @@ use crate::v1;
 pub const ROOT: &str = "/run/nok/cri/containers";
 /// The record's file name in the container's directory.
 pub const FILE: &str = "container.json";
+/// Identifies a CRI container for vault recovery before it is published.
+pub const PENDING: &str = "container.pending.json";
 
 /// A kubelet mount, as `ContainerStatus` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,8 +97,21 @@ impl Record {
 
     /// Writes the record into its directory under `root`.
     pub fn save(&self, root: &Path) -> io::Result<()> {
+        self.write(root, FILE)
+    }
+
+    pub(crate) fn stage(&self, root: &Path) -> io::Result<()> {
+        self.write(root, PENDING)
+    }
+
+    pub(crate) fn publish(&self, root: &Path) -> io::Result<()> {
+        let dir = root.join(&self.id);
+        fs::rename(dir.join(PENDING), dir.join(FILE))
+    }
+
+    fn write(&self, root: &Path, name: &str) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        nok_common::fs::write_atomic(&root.join(&self.id).join(FILE), &json)
+        nok_common::fs::write_atomic(&root.join(&self.id).join(name), &json)
             .map_err(io::Error::other)
     }
 }

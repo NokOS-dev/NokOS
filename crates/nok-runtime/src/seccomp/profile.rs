@@ -258,6 +258,7 @@ mod tests {
                 user: User::default(),
                 capabilities: Some(caps.clone()),
                 no_new_privileges: true,
+                apparmor: None,
             },
             root: Root {
                 path: "/run/rootfs".to_owned(),

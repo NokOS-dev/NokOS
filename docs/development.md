@@ -372,11 +372,27 @@ nok-image(2.4~2.6)의 저장소 위에서 답합니다(#105).
 - **namespace:** net·ipc·uts는 샌드박스 고정 파일에 `setns`로 합류(`Namespace.path`), host 모드면 없음. pid는 컨테이너마다(hostPID면 없음), mnt·cgroup은 새로. cgroup은 `<cgroup_parent>/<id>`.
 - **마운트:** containerd 기본값, kubelet 마운트(`rbind`, `ro`, `rprivate`·`rslave`; 같은 자리의 기본값을 대신함, 없는 호스트 디렉터리는 만듦), 장치는 bind. `rslave`가 있으면 루트도 rslave(runc와 같음).
 - **보안:** privileged면 capability 전부, seccomp·가린 경로 없음, 호스트 `/dev`, 쓰기 가능한 `/sys`. 아니면 기본 14개에 추가·삭제(`ALL` 포함), seccomp `RuntimeDefault`·`Unconfined`, kubelet이 준 가린·읽기 전용 경로.
-- **거부:** 양방향(`rshared`) 전파, 이미지 볼륨, ID 매핑 마운트, `recursive_read_only`, seccomp·AppArmor `Localhost`, ambient capability, 0이 아닌 hugepage 제한, PID `TARGET`, CDI 장치.
+- **거부:** 양방향(`rshared`) 전파, 이미지 볼륨, ID 매핑 마운트, `recursive_read_only`, seccomp `Localhost`, ambient capability, 0이 아닌 hugepage 제한, PID `TARGET`, CDI 장치.
 - **Stop:** CRI `stop_signal` → 이미지 `StopSignal` → SIGTERM, 시간 제한 뒤 SIGKILL, 끝날 때까지 기다립니다. `StopPodSandbox`는 남은 컨테이너를 죽이고, `RemovePodSandbox`는 컨테이너도 지웁니다.
 - **로그:** `<log_directory>/<log_path>`에 2.12 방식으로 씁니다. `stdin`이면 입력 파이프를 만듭니다(아래 3.11). `tty`는 아직 pty 없이 파이프입니다.
 - **알려진 한계:** `oom_score_adj`(3.12), Pod 안 `/dev/shm` 공유 없음, 장치 cgroup 제한 없음.
 - **시험:** 단위 시험(변환, 가짜 백엔드로 만들기~삭제·재시작), VM `runtime` 사례 `sandbox join`, crictl `ps -a`.
+
+#### AppArmor 정책 설치
+
+[ADR-025](adr/025-AppArmor-프로필-적용.md)에 따라 기본 이미지는 운영 정책 묶음 없이 부팅합니다. 관리자가 승인한 정책을 쓰려면 대상 커널의 기능 ABI로 미리 컴파일한 `policy.bin`과 UTF-8 `manifest.json`을 준비합니다. manifest는 `version`(1), `kernel_release`(대상 커널 릴리스), `policy_abi`(커널이 지원하는 정수 버전), `sha256`(`sha256:<소문자 64자리>`), `default`(기본 프로필 이름), `profiles`(적재할 프로필 이름 배열)를 담습니다. 정책은 루트 AppArmor namespace에 있는 버전명 프로필을 enforce 모드로 정의합니다. 호스트 프로그램 경로에 자동으로 붙는 정책 대신 CRI에서 이름으로 선택할 정책을 배포합니다.
+
+빌더의 `/src`에서 접근할 수 있는 디렉터리를 지정합니다.
+
+```sh
+cargo xtask builder run env NOK_APPARMOR_BUNDLE=/src/target/approved-apparmor cargo xtask disk
+```
+
+두 파일은 생성한 읽기 전용 이미지의 `/usr/share/nokos/apparmor`에 들어갑니다. nokd가 처음 부팅할 때 커널 릴리스, 정책 ABI, SHA-256을 확인해 적재합니다. 묶음을 넣으면 생략된 컨테이너 프로필과 명시적 RuntimeDefault가 `default`를 사용합니다. Localhost는 묶음의 enforce 프로필만 선택하고, 명시적 Unconfined와 privileged에는 런타임이 새 라벨을 부과하지 않습니다. 프로세스가 없는 sandbox는 Unconfined를 받아들입니다.
+
+nokd 재시작 시 같은 부팅의 번들 기록과 커널 프로필을 사용합니다. 정책이 없거나 달라지면 해당 정책이 필요한 Create와 Exec이 실패하며, 기존 컨테이너 조회·종료·삭제는 계속 제공됩니다. 첫 부팅의 적재가 끝나기 전에 nokd가 종료돼 기록 없이 프로필만 남았다면 재부팅해 다시 적재합니다. 묶음 갱신은 워크로드를 drain한 뒤 승인된 이미지로 재부팅합니다.
+
+`cargo xtask test vm`의 `cri-apparmor` 부팅은 고정된 시험 parser와 glibc를 사용해 프로필을 컴파일하고, 실제 CRI·커널의 라벨·쓰기 허용/거부·복구를 검증합니다. parser·시험용 라이브러리는 시험 initramfs에 포함됩니다. cri-tools 적합성은 별도의 전체 137개 시험으로 기록합니다.
 
 ### CRI 컨테이너 자원 변경 (WBS 3.12)
 
@@ -907,3 +923,19 @@ docs/           # 계획서, ADR, 가이드
 - 설계 결정은 [ADR](adr/)로 남깁니다.
 - 커밋 메시지는 [Conventional Commits](https://www.conventionalcommits.org/) 형식입니다. 예: `feat(nok-init): mount cgroup2`
 - 로그 수준은 `NOK_LOG` 환경 변수로 조정합니다(`RUST_LOG`와 같은 문법). 예: `NOK_LOG=debug`
+
+### NRI 수명주기 연동 시험
+
+NRI는 기본 비활성입니다. 머신 설정의 `nri.plugins`에 허용할 이름과 두 자리 문자열 인덱스를 명시하면 nokd가 `/run/nok/nri/nri.sock`을 엽니다. 예시의 `gate`가 등록·동기화를 끝낼 때까지 새 Pod와 컨테이너 생성은 실패합니다.
+
+```yaml
+version: 1
+nri:
+  plugins:
+    - {name: gate, index: "00", required: true}
+    - {name: audit, index: "10"}
+```
+
+소켓은 root 소유 0700 디렉터리 안에 0600으로 생성합니다. 승인된 root 플러그인이 직접 연결하며 재시작 후에는 새로 등록하고 동기화합니다. NRI 디렉터리나 상위 경로를 바인드하는 CRI 마운트는 거부합니다. 복구된 컨테이너에 해당 마운트가 있으면 NRI 리스너를 열지 않습니다. 리소스 변경 응답과 `UpdateContainers`는 거부합니다. [ADR-024](adr/024-NRI-수명주기-연동.md)
+
+`cargo xtask test nri`는 KVM 워크플로 수동 실행에서 고정 cri-tools v1.37.0 소스의 Go Stub을 사용합니다. 2 vCPU·2 GiB 시험 VM은 네트워크 장치 없이 부팅하며 시험 이미지는 게스트 루프백에서만 제공합니다. 소켓은 게스트 안에서 접근합니다. 일반 부팅과 클러스터 smoke는 같은 커밋에서 별도로 실행합니다.

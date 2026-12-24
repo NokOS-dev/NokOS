@@ -133,6 +133,17 @@ fn run(args: &Args<'_>) -> Result<i32, Failure> {
     if start_time != Some(args.start_time) {
         return Err(cannot("the container's process has ended".to_owned()));
     }
+    let transition = config
+        .process
+        .apparmor
+        .as_ref()
+        .and_then(crate::apparmor::AppArmor::name)
+        .map(|name| {
+            super::apparmor::verify_current(args.pid.unsigned_abs(), name)?;
+            super::apparmor::Transition::reserve(name)
+        })
+        .transpose()
+        .map_err(cannot)?;
     fs::write(format!("{}/cgroup.procs", args.cgroup), "0")
         .map_err(|e| cannot(format!("join cgroup {}: {e}", args.cgroup)))?;
     nix::sched::setns(&pidfd, namespaces(&config))
@@ -159,6 +170,9 @@ fn run(args: &Args<'_>) -> Result<i32, Failure> {
     terminal
         .thread_block()
         .map_err(|e| cannot(format!("block signals: {e}")))?;
+    if let Some(transition) = transition {
+        transition.verify().map_err(cannot)?;
+    }
     init::close_others_on_exec().map_err(cannot)?;
     init::lock_down(&config).map_err(cannot)?;
 
