@@ -485,6 +485,7 @@ pub fn convert(context: Context<'_>, prepared: &Prepared) -> Result<Converted, C
             },
             capabilities: Some(capabilities),
             no_new_privileges,
+            apparmor: None,
         },
         root: Root {
             path: prepared.rootfs.to_string_lossy().into_owned(),

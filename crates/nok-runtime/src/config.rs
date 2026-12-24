@@ -10,6 +10,8 @@ use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
+use crate::apparmor::AppArmor;
+
 /// OCI runtime spec version these types follow.
 pub const OCI_VERSION: &str = "1.2.0";
 
@@ -45,6 +47,8 @@ pub struct Process {
     /// `PR_SET_NO_NEW_PRIVS` before exec. Required with `linux.seccomp`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_new_privileges: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apparmor: Option<AppArmor>,
 }
 
 /// `CAP_*` names per set ([`crate::capability`]).
@@ -401,6 +405,8 @@ pub enum ConfigError {
     Capability { set: &'static str, name: String },
     #[error("linux.seccomp needs process.noNewPrivileges (seccompiler always sets it)")]
     SeccompWithoutNoNewPrivileges,
+    #[error("invalid process.apparmor profile name or bundle generation")]
+    AppArmor,
     #[error("linux.seccomp: {0}")]
     Seccomp(String),
 }
@@ -529,6 +535,9 @@ impl Config {
                     path: bad.clone(),
                 });
             }
+        }
+        if self.process.apparmor.as_ref().is_some_and(|aa| !aa.valid()) {
+            return Err(ConfigError::AppArmor);
         }
         let Some(seccomp) = &self.linux.seccomp else {
             return Ok(());
@@ -737,6 +746,7 @@ mod tests {
                 user: User::default(),
                 capabilities: Some(Capabilities::default_set()),
                 no_new_privileges: true,
+                apparmor: None,
             },
             root: Root {
                 path: "/run/rootfs".to_owned(),

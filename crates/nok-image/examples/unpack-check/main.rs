@@ -194,6 +194,7 @@ mod linux {
                 },
                 capabilities: None,
                 no_new_privileges: true,
+                apparmor: None,
             },
             root: Root {
                 path: rootfs.display().to_string(),

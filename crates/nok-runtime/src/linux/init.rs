@@ -17,6 +17,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::mount::{MountFlags, MountPropagationFlags, UnmountFlags};
 
+use super::apparmor::Transition;
 use super::{ERROR, FIFO};
 use crate::capability;
 use crate::config::{Capabilities, Config, Mount, MountOptions, Propagation, resolve_executable};
@@ -42,10 +43,23 @@ pub fn run(dir: &Path, config: &Config, ready: OwnedFd) -> ! {
         }
         std::process::exit(code)
     };
+    let transition = config
+        .process
+        .apparmor
+        .as_ref()
+        .and_then(crate::apparmor::AppArmor::name)
+        .map(Transition::reserve)
+        .transpose()
+        .unwrap_or_else(|reason| fail(reason, 1));
     let executable = match prepare(dir, config, ready) {
         Ok(executable) => executable,
         Err(reason) => fail(reason, 1),
     };
+    if let Some(transition) = transition
+        && let Err(reason) = transition.verify()
+    {
+        fail(reason, 1);
+    }
     if let Err(reason) = close_others_on_exec() {
         fail(reason, 1);
     }

@@ -16,6 +16,7 @@
 //! Until WBS 2.10 the container keeps root's capabilities and has no seccomp
 //! filter.
 
+mod apparmor;
 pub mod exec;
 mod helper;
 mod init;
@@ -514,6 +515,26 @@ impl Runtime {
             std::os::unix::process::CommandExt::process_group(&mut command, 0);
         }
         Ok(command)
+    }
+
+    /// AppArmor selection persisted with this container's runtime config.
+    pub fn apparmor(
+        &self,
+        container: &Container,
+    ) -> Result<Option<crate::apparmor::AppArmor>, Error> {
+        let bytes = fs::read(container.dir.join(CONFIG)).map_err(io_error("read config.json"))?;
+        let config: Config = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Setup(format!("parse config.json: {e}")))?;
+        Ok(config.process.apparmor)
+    }
+
+    /// Verify the recovered process's kernel label without changing it.
+    pub fn verify_apparmor(&self, container: &Container, name: &str) -> Result<(), Error> {
+        let pid = container.pid.as_raw_nonzero().get().unsigned_abs();
+        if proc_stat::read_start_time(pid) != Some(container.start_time) {
+            return Err(Error::Ended(container.id.clone()));
+        }
+        apparmor::verify_current(pid, name).map_err(Error::Setup)
     }
 
     pub fn kill(&self, container: &Container, signal: Signal) -> Result<(), Error> {
