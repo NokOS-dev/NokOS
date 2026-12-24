@@ -131,3 +131,22 @@ Ginkgo 원문은 `Ran 101 of 142 Specs`, `82 Passed | 19 Failed | 0 Pending | 41
 ### 최종 head 재검증 기록
 
 참조 기록 경쟁 수정 및 보고서 커밋이 포함된 최종 head에서 일반 CI와 KVM 전체를 다시 실행한다. 마지막 실행의 실제 수치, 수정 확인, 성공·실패·skip·미실행의 분모 및 최종 head SHA는 [PR #133](https://github.com/NokOS-dev/NokOS/pull/133)과 [이슈 #132](https://github.com/NokOS-dev/NokOS/issues/132)의 최종 검증 기록에서 확인할 수 있다. 보고서 자체의 커밋을 포함하여 검증하기 때문에 마지막 실행의 결과는 이 PR과 이슈에 연결한다.
+
+## 4. main 통합과 NRI·AppArmor 실측 준비
+
+PR #133의 기준 head `c6dcc1e`에 main `c9be4fa`를 병합했다. 기준 head는 전체 137개 중 성공 86개, 실패 15개, 명시적 skip 36개, 미실행 0개(62.77%)를 기록했다. 36개 중 NRI 소켓 미구성 13개와 AppArmor 비활성 9개가 이번 통합의 비교 대상이다. [기준 KVM 51492682482](https://github.com/NokOS-dev/NokOS/actions/runs/51492682482)
+
+### 비교 기준과 게스트 설정
+
+- [KVM 51561531192](https://github.com/NokOS-dev/NokOS/actions/runs/51561531192)의 `5766265`에서 일반 VM 사례, AppArmor의 커널 집행 및 복구 사례, 클러스터 smoke, 별도 고정 Go Stub의 NRI 수명주기 사례가 성공했다. 이 실행에는 전체 critest 기록이 없다.
+- [ADR-024](adr/024-NRI-수명주기-연동.md)의 게스트 NOKCONFIG에 선택적 Stub 두 개를 등록하고 critest에 `--nri-socket=/run/nok/nri/nri.sock`을 준다. main은 인덱스당 승인 이름 하나를 받으므로 고정 v1.37.0 소스의 Stub 등록 이름을 `critest-00`과 `critest-10`으로 맞춘다. 실제 Stub과 Configure·Synchronize, 사례 본문, 어설션은 업스트림 구현을 쓴다. 릴리스 원본과 게스트 빌드의 dry-run에서 이름, 라벨, 파일명·줄 번호 및 선택을 대조한 뒤에만 VM을 띄운다.
+- [ADR-025](adr/025-AppArmor-프로필-적용.md)의 배포 방식을 시험 tmpfs에서 재사용한다. nokd 시작 전에 고정 정책 번들을 컴파일하고, CRI 소켓이 준비된 뒤 실제 커널 활성 여부, 두 프로필의 enforcing 상태, 제한된 `sudo` 진입점의 정상 입력 수락 및 변조 입력 거절을 확인한다. 별도 `cri-apparmor` VM 사례에서 라벨, 쓰기 거부·허용, 커널 AVC, Exec 및 재시작 복구 증거를 함께 확인한다.
+- 시험 VM은 IPv4 기본 경로와 QEMU IPv6 연결 없이 부팅한다. 기존 2 vCPU·3 GiB, ext4 STATE 4 GiB와 클러스터 종료 뒤 순차 실행을 적용한다. 운영 이미지의 AppArmor·NRI opt-in과 ext4 security xattr 설정은 main의 구현을 쓴다. 시험 parser, 라이브러리와 진입점은 시험 initramfs에만 들어간다.
+
+### 결과 기록 방법
+
+1. [PR #133](https://github.com/NokOS-dev/NokOS/pull/133)의 head SHA에 해당하는 일반 CI와 KVM 실행을 연결한다. KVM은 승인된 브랜치에서 `cluster=true`, `critest=true`로 수동 실행한다. 기존 VM, 클러스터 up·status·smoke·down 및 별도 NRI 사례의 결과도 기록한다.
+2. `critest-results`의 두 목록, 실제 결과, 집계와 직렬 콘솔을 대조한다. 142개 등록 중 업스트림 기본 벤치마크 5개를 따로 기록하고 137개에서 성공·실패·skip·미실행 및 131개 기준 충족 여부를 적는다. Ginkgo seed, 병렬 수, suite 오류, 실행 시간, 원본 artifact 및 파일 SHA-256을 함께 남긴다.
+3. NRI 13개, AppArmor 9개와 기준의 성공 86개를 항목 단위로 대조한다. guest 준비 오류는 `environment-error.txt`와 콘솔에서 확인하고, 등록·동기화 또는 CRI 동작 실패와 남은 skip은 upstream 결과의 원문으로 기록한다. `kernel-boot-console`의 rootfs manifest와 디스크 SHA-256에서 운영 이미지 구성을 확인한다.
+
+이번 통합 head의 실제 KVM 결과는 실행 완료 뒤 PR에 추가한다. G2 판정에는 통합 head에서 수집한 전체 결과를 사용한다.
