@@ -345,9 +345,22 @@ mod linux {
         if shape != [(LONG_LINE, false, false), (3, true, true)] {
             return Err(format!("last lines {shape:?}"));
         }
+        // The copier drains stdout and stderr independently. A numbered
+        // stderr line can follow the long stdout line in the merged log.
         let last = log::tail(path, Some(2)).map_err(|e| format!("tail 2: {e}"))?;
-        if !last.iter().eq(ending.iter().copied()) {
-            return Err("tail of 2 differs".to_owned());
+        let expected = &lines[lines.len().saturating_sub(2)..];
+        if last.as_slice() != expected {
+            let describe = |lines: &[log::Line]| {
+                lines
+                    .iter()
+                    .map(|line| (line.stream, line.content.len(), line.partial))
+                    .collect::<Vec<_>>()
+            };
+            return Err(format!(
+                "tail of 2 differs: actual {:?}, expected {:?}",
+                describe(&last),
+                describe(expected),
+            ));
         }
         Ok(())
     }
