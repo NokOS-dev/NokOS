@@ -157,6 +157,9 @@ fn supervise(log: &mut log::Logger, boot: &mut boot::BootLog) -> ! {
     }
     // Before kubelet and the CNI plugins, which nokd's containers install.
     host::prepare(log);
+    if let Err(e) = mounts::mount_securityfs() {
+        log.error(&format!("cannot mount host securityfs: {e}"));
+    }
     raise_open_files(log);
     let mut vault = vault::Vault::default();
     let mut channel: Option<channel::Channel> = None;

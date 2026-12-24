@@ -73,7 +73,7 @@ const NOKD_STOPS: &[&str] = &[
     "nokd stopped",
     "shutdown: nokd exited with code 0",
     "shutdown: all processes ended",
-    "shutdown: unmounted 14, 0 failed",
+    "shutdown: unmounted 15, 0 failed",
     "shutdown: reboot now",
 ];
 
@@ -100,7 +100,7 @@ const REBOOTS: &[&str] = &[
     "shutdown: stopping nokd",
     "shutdown: nokd ended by signal 15",
     "shutdown: all processes ended",
-    "shutdown: unmounted 13, 0 failed",
+    "shutdown: unmounted 14, 0 failed",
     "shutdown: reboot now",
 ];
 
@@ -199,7 +199,7 @@ const CASES: &[Case] = &[
             "shutdown: stopping nokd",
             "shutdown: nokd ended by signal 15",
             "shutdown: all processes ended",
-            "shutdown: unmounted 13, 0 failed",
+            "shutdown: unmounted 14, 0 failed",
             "shutdown: reboot now",
         ],
         end: Some("guest-reset"),
@@ -221,7 +221,7 @@ const CASES: &[Case] = &[
             "shutdown: stopping remaining processes",
             "shutdown: killing remaining processes",
             "shutdown: all processes ended",
-            "shutdown: unmounted 13, 0 failed",
+            "shutdown: unmounted 14, 0 failed",
             "shutdown: power off now",
         ],
         end: Some("guest-shutdown"),
@@ -260,6 +260,7 @@ const CASES: &[Case] = &[
         ],
         service: &[
             "supervised: / is shared",
+            "supervised: host securityfs is unbindable",
             "supervised: host paths are shared mounts and writable",
             "supervised: mount -t tmpfs ok",
             "supervised: read-only bind ok",
@@ -631,7 +632,7 @@ const CASES: &[Case] = &[
             "shutdown: PowerOff requested",
             "shutdown: nokd ended by signal 15",
             "shutdown: all processes ended",
-            "shutdown: unmounted 13, 0 failed",
+            "shutdown: unmounted 14, 0 failed",
             "shutdown: power off now",
         ],
         end: Some("guest-shutdown"),

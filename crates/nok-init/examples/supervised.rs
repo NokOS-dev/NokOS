@@ -284,6 +284,23 @@ fn node_host() -> ! {
     let info = fs::read_to_string("/proc/self/mountinfo").expect("read mountinfo");
     assert!(shared(&info, "/"), "/ is not shared");
     println!("supervised: / is shared");
+    let (mount, fstype) = mount_line(&info, "/sys/kernel/security").expect("securityfs mount");
+    assert_eq!(fstype, "securityfs");
+    assert!(mount.split_whitespace().any(|field| field == "unbindable"));
+    let lsm = fs::read_to_string("/sys/kernel/security/lsm").expect("active LSMs");
+    let active: Vec<_> = lsm.trim().split(',').collect();
+    let expected = ["landlock", "lockdown", "apparmor", "bpf"];
+    let selected: Vec<_> = active
+        .into_iter()
+        .filter(|name| expected.contains(name))
+        .collect();
+    assert_eq!(selected, expected);
+    let enabled = fs::read("/sys/module/apparmor/parameters/enabled").expect("AppArmor enabled");
+    assert!(enabled.starts_with(b"Y\n"));
+    println!(
+        "supervised: host securityfs is unbindable, LSMs {}",
+        lsm.trim()
+    );
     for path in [
         "/etc/cni/net.d",
         "/opt/cni/bin",

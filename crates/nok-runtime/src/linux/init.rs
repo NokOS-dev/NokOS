@@ -96,6 +96,15 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
 
     rustix::mount::mount_change("/", propagation(config.root_propagation()))
         .map_err(|e| format!("set the propagation of /: {e}"))?;
+
+    // The recursive propagation change also affects securityfs. Prune it
+    // from recursive host binds, and reject direct binds through aliases.
+    let securityfs = "/sys/kernel/security";
+    // SECURITYFS_MAGIC from Linux uapi/linux/magic.h.
+    if rustix::fs::statfs(securityfs).is_ok_and(|fs| fs.f_type == 0x7363_6673) {
+        rustix::mount::mount_change(securityfs, MountPropagationFlags::UNBINDABLE)
+            .map_err(|e| format!("isolate securityfs: {e}"))?;
+    }
     let root = Path::new(&config.root.path);
     rustix::mount::mount_bind_recursive(root, root)
         .map_err(|e| format!("bind {}: {e}", root.display()))?;
