@@ -33,16 +33,26 @@ const DEADLINE: Duration = Duration::from_secs(8);
 struct Pod {
     id: String,
     dir: PathBuf,
+    parent: PathBuf,
     leaf: PathBuf,
 }
 
 impl Pod {
     fn new(number: u32) -> Result<Self> {
+        Self::new_in(number, Path::new(PARENT))
+    }
+
+    fn new_in(number: u32, parent: &Path) -> Result<Self> {
         let id = format!("{number:064x}");
         let dir = Path::new(SANDBOX_DIR).join(&id);
         sandboxes().create(&id, &SandboxSpec::default())?;
-        let leaf = Path::new(PARENT).join(format!("pod-init-{id}"));
-        Ok(Self { id, dir, leaf })
+        let leaf = parent.join(format!("pod-init-{id}"));
+        Ok(Self {
+            id,
+            dir,
+            parent: parent.to_owned(),
+            leaf,
+        })
     }
 
     fn journal(&self) -> PathBuf {
@@ -77,18 +87,27 @@ impl Pod {
 
     fn command(&self, action: &str) -> Command {
         let mut command = Command::new(NOKD);
-        command.args(["runtime-init", "pod-init", action, &self.id, PARENT]);
+        command
+            .args(["runtime-init", "pod-init", action, &self.id])
+            .arg(&self.parent);
         command
     }
 
     fn call(&self, action: &str) -> Result<String> {
         let output = self.command(action).output()?;
-        require(output.status.success(), format!("{action}: {output:?}"))?;
+        require(
+            output.status.success(),
+            format!("pod-init {action} for {}: {output:?}", self.leaf.display()),
+        )?;
         Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 
     fn rejected(&self, action: &str, reason: &str) -> Result<()> {
-        rejected(self.command(action).output()?, reason)
+        at(
+            action,
+            &self.leaf,
+            rejected(self.command(action).output()?, reason),
+        )
     }
 
     fn reject_recreate(&self) -> Result<()> {
@@ -507,9 +526,17 @@ fn ownership(a: &Pod, a_init: &Init, b: &Pod) -> Result<()> {
     let pin = identity(a.pin().metadata()?);
     let leaf = identity(a.leaf.metadata()?);
     let backup = a.dir.join("journal.saved");
-    fs::rename(a.journal(), &backup)?;
+    at(
+        "move journal aside",
+        &a.journal(),
+        fs::rename(a.journal(), &backup),
+    )?;
     a.rejected("remove", "without a journal")?;
-    fs::rename(backup, a.journal())?;
+    at(
+        "restore journal",
+        &a.journal(),
+        fs::rename(backup, a.journal()),
+    )?;
 
     write_atomic_private(&a.journal(), b"{")?;
     a.rejected("remove", "EOF")?;
@@ -539,29 +566,23 @@ fn ownership(a: &Pod, a_init: &Init, b: &Pod) -> Result<()> {
         "ordinary sandbox removal bypassed pod-init ownership",
     )?;
 
-    // A privileged writer outside the generation lock can replace paths.
-    // Leave the new objects and the old, live generation untouched.
-    let moved_leaf = Path::new(PARENT).join("moved-leaf");
-    fs::rename(&a.leaf, &moved_leaf)?;
-    fs::create_dir(&a.leaf)?;
-    a.rejected("remove", "leaf identity")?;
-    fs::remove_dir(&a.leaf)?;
-    fs::rename(&moved_leaf, &a.leaf)?;
+    replaced_cgroups()?;
 
-    let moved_parent = Path::new(CGROUP_ROOT).join("moved-pod-init-fixture");
-    fs::rename(PARENT, &moved_parent)?;
-    fs::create_dir(PARENT)?;
-    a.rejected("remove", "parent identity changed")?;
-    fs::remove_dir(PARENT)?;
-    fs::rename(&moved_parent, PARENT)?;
-
-    rustix::mount::mount_bind(b.pin(), a.pin())?;
+    at(
+        "stack foreign pin with bind mount",
+        &a.pin(),
+        rustix::mount::mount_bind(b.pin(), a.pin()),
+    )?;
     a.rejected("remove", "pin identity changed")?;
     require(
         identity(a.pin().metadata()?) == identity(b.pin().metadata()?),
         "foreign pin was unmounted",
     )?;
-    rustix::mount::unmount(a.pin(), UnmountFlags::empty())?;
+    at(
+        "unmount the stacked foreign pin",
+        &a.pin(),
+        rustix::mount::unmount(a.pin(), UnmountFlags::empty()),
+    )?;
     require(
         identity(a.pin().metadata()?) == pin
             && identity(a.leaf.metadata()?) == leaf
@@ -571,7 +592,12 @@ fn ownership(a: &Pod, a_init: &Init, b: &Pod) -> Result<()> {
     )?;
 
     let mut extra = fixture("idle").spawn()?;
-    fs::write(a.leaf.join("cgroup.procs"), extra.id().to_string())?;
+    let procs = a.leaf.join("cgroup.procs");
+    at(
+        "attach unexpected task",
+        &procs,
+        fs::write(&procs, extra.id().to_string()),
+    )?;
     a.rejected("remove", "unexpected tasks")?;
     require(
         extra.try_wait()?.is_none(),
@@ -585,15 +611,27 @@ fn ownership(a: &Pod, a_init: &Init, b: &Pod) -> Result<()> {
     a_init.collect()?;
     require(a.call("status")? == "stopping", "stop lost the journal")?;
     let nested = a.leaf.join("unexpected");
-    fs::create_dir(&nested)?;
+    at(
+        "mkdir unexpected descendant",
+        &nested,
+        fs::create_dir(&nested),
+    )?;
     a.rejected("remove", "descendant cgroup")?;
     require(
         a.journal().try_exists()? && identity(a.pin().metadata()?) == pin,
         "failed cleanup removed state or pin",
     )?;
-    fs::remove_dir(nested)?;
+    at(
+        "rmdir unexpected descendant",
+        &nested,
+        fs::remove_dir(&nested),
+    )?;
     // Simulate interruption after unmount and before removing the placeholder.
-    rustix::mount::unmount(a.pin(), UnmountFlags::empty())?;
+    at(
+        "unmount owned pin before interrupted cleanup",
+        &a.pin(),
+        rustix::mount::unmount(a.pin(), UnmountFlags::empty()),
+    )?;
     a.clean(a_init)?;
     require(
         b.call("status")? == "ready",
@@ -601,7 +639,11 @@ fn ownership(a: &Pod, a_init: &Init, b: &Pod) -> Result<()> {
     )?;
 
     let ambiguous = Pod::new(8)?;
-    fs::create_dir(&ambiguous.leaf)?;
+    at(
+        "mkdir unrecorded leaf",
+        &ambiguous.leaf,
+        fs::create_dir(&ambiguous.leaf),
+    )?;
     let mut preparing = journal;
     preparing["generation"] = ambiguous.id.clone().into();
     preparing["phase"] = "preparing".into();
@@ -617,16 +659,129 @@ fn ownership(a: &Pod, a_init: &Init, b: &Pod) -> Result<()> {
         "ambiguous leaf or journal was deleted",
     )?;
     // The fixture created that directory and can remove it itself.
-    fs::remove_dir(&ambiguous.leaf)?;
-    File::create(ambiguous.pin())?;
+    at(
+        "rmdir fixture-owned unrecorded leaf",
+        &ambiguous.leaf,
+        fs::remove_dir(&ambiguous.leaf),
+    )?;
+    at(
+        "create unrecorded pin file",
+        &ambiguous.pin(),
+        File::create(ambiguous.pin()),
+    )?;
     ambiguous.rejected("remove", "pin identity changed")?;
     require(
         ambiguous.pin().try_exists()? && ambiguous.journal().try_exists()?,
         "ambiguous pin or journal was deleted",
     )?;
-    fs::remove_file(ambiguous.pin())?;
+    at(
+        "unlink fixture-owned unrecorded pin file",
+        &ambiguous.pin(),
+        fs::remove_file(ambiguous.pin()),
+    )?;
     ambiguous.call("remove")?;
     ambiguous.absent()
+}
+
+fn replaced_cgroups() -> Result<()> {
+    // Cgroup v2 supports rmdir/mkdir of empty nodes. Keep A and B on
+    // their original paths while exercising two real, stopped generations.
+    let parent = Path::new(CGROUP_ROOT).join("pod-init-ownership-fixture");
+    at(
+        "prepare replacement-test cgroup parent",
+        &parent,
+        cgroup::prepare_parents(Path::new(CGROUP_ROOT), &parent.join("probe")),
+    )?;
+
+    let leaf_probe = Pod::new_in(11, &parent)?;
+    let init = leaf_probe.commit()?;
+    leaf_probe.call("stop")?;
+    init.collect()?;
+    reject_replacement(&leaf_probe, &leaf_probe.leaf, "leaf identity")?;
+    at(
+        "rmdir fixture-owned replacement leaf",
+        &leaf_probe.leaf,
+        fs::remove_dir(&leaf_probe.leaf),
+    )?;
+    leaf_probe.clean(&init)?;
+    sandboxes().remove(&leaf_probe.id)?;
+
+    let parent_probe = Pod::new_in(12, &parent)?;
+    let init = parent_probe.commit()?;
+    parent_probe.call("stop")?;
+    init.collect()?;
+    at(
+        "rmdir stopped probe leaf before replacing its parent",
+        &parent_probe.leaf,
+        fs::remove_dir(&parent_probe.leaf),
+    )?;
+    reject_replacement(&parent_probe, &parent, "parent identity changed")?;
+
+    // The old parent inode cannot be restored. Release only this fixture's
+    // own objects after confirming that production preserved them.
+    let pin = parent_probe.pin();
+    at(
+        "unmount fixture-owned pin",
+        &pin,
+        rustix::mount::unmount(&pin, UnmountFlags::empty()),
+    )?;
+    at("unlink fixture-owned pin file", &pin, fs::remove_file(&pin))?;
+    let journal = parent_probe.journal();
+    at(
+        "unlink fixture-owned stale journal",
+        &journal,
+        fs::remove_file(&journal),
+    )?;
+    at(
+        "rmdir fixture-owned replacement parent",
+        &parent,
+        fs::remove_dir(&parent),
+    )?;
+    sandboxes().remove(&parent_probe.id)?;
+    Ok(())
+}
+
+fn reject_replacement(probe: &Pod, path: &Path, reason: &str) -> Result<()> {
+    let pin = probe.pin();
+    let journal = probe.journal();
+    let pinned = identity(at("stat probe pin", &pin, pin.metadata())?);
+    let saved = at("read probe journal", &journal, fs::read(&journal))?;
+    let original = at("open original cgroup", path, File::open(path))?;
+    let previous = identity(at("fstat original cgroup", path, original.metadata())?);
+    require(
+        event(path, "populated", 0)?,
+        format!("cgroup {} is populated before replacement", path.display()),
+    )?;
+    at("rmdir original empty cgroup", path, fs::remove_dir(path))?;
+    at("mkdir replacement cgroup", path, fs::create_dir(path))?;
+    let replacement = identity(at("stat replacement cgroup", path, path.metadata())?);
+    require(
+        replacement != previous,
+        format!("cgroup {} did not acquire a new identity", path.display()),
+    )?;
+
+    probe.rejected("remove", reason)?;
+    require(
+        identity(at(
+            "stat refused replacement cgroup",
+            path,
+            path.metadata(),
+        )?) == replacement
+            && identity(at("stat preserved probe pin", &pin, pin.metadata())?) == pinned
+            && at("read preserved probe journal", &journal, fs::read(&journal))? == saved,
+        format!(
+            "refused cleanup changed {} or the probe's pin and journal",
+            path.display()
+        ),
+    )
+}
+
+fn at<T>(
+    operation: &str,
+    path: &Path,
+    result: std::result::Result<T, impl std::fmt::Display>,
+) -> Result<T> {
+    result.map_err(|error| format!("{operation} {}: {error}", path.display()).into())
 }
 
 fn external_death(pod: &Pod, init: &Init) -> Result<()> {
