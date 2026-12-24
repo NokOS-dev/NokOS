@@ -394,6 +394,39 @@ async fn stop_missing_container_is_idempotent() {
 }
 
 #[tokio::test]
+async fn reports_the_exit_only_after_the_watcher_records_it() {
+    let s = setup("pending-exit", Fake::default()).await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+
+    s.fake
+        .set(&id, |state| state.status = nok_runtime::Status::Stopped);
+    let (status, _) = s.containers.status(&id).unwrap();
+    assert_eq!(status.state(), ContainerState::ContainerRunning);
+    assert_eq!(
+        s.containers.list(None)[0].state(),
+        ContainerState::ContainerRunning
+    );
+
+    s.fake.set(&id, |state| {
+        state.exit = Some(nok_runtime::Exit::Code(3));
+        state.finished = Some(3);
+    });
+    let (status, _) = s.containers.status(&id).unwrap();
+    assert_eq!(status.state(), ContainerState::ContainerExited);
+    assert_eq!(status.exit_code, 3);
+    assert_eq!(status.reason, "Error");
+    assert_eq!(
+        s.containers.list(None)[0].state(),
+        ContainerState::ContainerExited
+    );
+}
+
+#[tokio::test]
 async fn sigkill_after_the_timeout() {
     let fake = Fake {
         ignore_term: true,

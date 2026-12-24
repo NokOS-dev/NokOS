@@ -337,7 +337,7 @@ impl RuntimeService for Runtime {
             nri.stop_container(request.container_id, timeout).await?;
         } else {
             let containers = Arc::clone(&self.containers);
-            // The grace period and forced kill must finish even if the RPC is cancelled.
+            // Finish the stop sequence even when the caller cancels the RPC.
             tokio::spawn(async move { containers.stop(&request.container_id, timeout).await })
                 .await
                 .map_err(|error| Status::internal(format!("stop container task: {error}")))??;

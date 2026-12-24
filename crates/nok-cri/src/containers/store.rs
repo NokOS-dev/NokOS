@@ -112,13 +112,19 @@ fn container_stats(
     }
 }
 
-/// The CRI state of what the runtime says.
+/// The CRI state, publishing an exit only once its result has been collected.
 fn cri_state(state: Option<&State>) -> ContainerState {
-    match state.map(|s| s.status) {
-        Some(nok_runtime::Status::Created) => ContainerState::ContainerCreated,
-        Some(nok_runtime::Status::Running) => ContainerState::ContainerRunning,
-        Some(nok_runtime::Status::Stopped) => ContainerState::ContainerExited,
-        None => ContainerState::ContainerUnknown,
+    use nok_runtime::Status::{Created, Running, Stopped};
+
+    let Some(state) = state else {
+        return ContainerState::ContainerUnknown;
+    };
+    match state.status {
+        Stopped if state.exit.is_some() => ContainerState::ContainerExited,
+        Running => ContainerState::ContainerRunning,
+        // The pidfd can become readable before the watcher records the exit.
+        Stopped if state.started.is_some() => ContainerState::ContainerRunning,
+        Created | Stopped => ContainerState::ContainerCreated,
     }
 }
 
@@ -531,10 +537,11 @@ impl Containers {
         }
         let started = Instant::now();
         while self.running(id) {
-            if started.elapsed() >= timeout {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
                 return Ok(false);
             }
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(POLL.min(remaining)).await;
         }
         Ok(true)
     }
