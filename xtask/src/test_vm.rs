@@ -419,6 +419,11 @@ const CASES: &[Case] = &[
             // (WBS 3.11).
             "runtime-check: exec ok",
             "runtime-check: sandbox connect ok",
+            "runtime-check: pod-init isolation and orphan reaping ok",
+            "runtime-check: pod-init interrupted handoffs ok",
+            "runtime-check: pod-init ownership and cleanup retries ok",
+            "runtime-check: pod-init candidates rounds=30",
+            "runtime-check: pod-init ok",
             // The vault of nok-init (WBS 2.3): the checker kills itself and
             // gets the container's pipe and exit code back after the restart.
             "runtime-check: vault misuse ok",

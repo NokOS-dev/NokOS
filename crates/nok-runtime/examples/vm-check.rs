@@ -36,6 +36,10 @@ mod sandbox;
 mod exec;
 
 #[cfg(target_os = "linux")]
+#[path = "vm-check/pod_init.rs"]
+mod pod_init;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
     use std::io::{self, BufRead, Read, Write};
@@ -90,6 +94,13 @@ mod linux {
         let args: Vec<String> = std::env::args().collect();
         match args.get(1).map(String::as_str) {
             Some("runtime-init") => std::process::exit(nok_runtime::helper_main(&args[2..])),
+            Some("pod-init-fixture") => {
+                if let Err(error) = super::pod_init::subprocess(&args[2..]) {
+                    eprintln!("pod-init fixture: {error}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             Some("payload") => std::process::exit(payload(args.get(2).map_or("", String::as_str))),
             _ => {}
         }
@@ -179,6 +190,10 @@ mod linux {
             + report("sandbox join", sandbox_join(&runtime))
             + report("exec", super::exec::exec(&runtime))
             + report("sandbox connect", super::exec::connect())
+            + report(
+                "pod-init",
+                super::pod_init::run().map_err(|e| e.to_string()),
+            )
     }
 
     /// A container joins a sandbox's network, IPC and UTS namespaces by path

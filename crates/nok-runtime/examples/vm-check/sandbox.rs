@@ -105,6 +105,18 @@ fn private_root() -> Result<(), String> {
 }
 
 fn inspect(sandboxes: &Sandboxes) -> Result<(), String> {
+    for path in [
+        Path::new(ROOT).join(ID),
+        Path::new(ROOT).join(ID).join("ns"),
+    ] {
+        let permissions = fs::metadata(&path).map_err(|e| e.to_string())?.mode() & 0o777;
+        if permissions != 0o700 {
+            return Err(format!(
+                "sandbox path {} has mode {permissions:o}",
+                path.display()
+            ));
+        }
+    }
     for kind in NsKind::ALL {
         let pinned = fs::metadata(sandboxes.ns_path(ID, kind))
             .map_err(|e| format!("pinned {}: {e}", kind.name()))?
