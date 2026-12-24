@@ -11,6 +11,9 @@ use std::time::Duration;
 use tonic::{Request, Response, Status};
 
 use crate::containers::Containers;
+
+#[path = "runtime_nri.rs"]
+mod nri_lifecycle;
 use crate::sandbox::{Pods, record::Record};
 use crate::stats::{cpu_usage, memory_usage};
 use crate::streaming::tokens::{
@@ -61,6 +64,7 @@ pub struct Runtime {
     pods: Arc<Pods>,
     containers: Arc<Containers>,
     streaming: Option<Arc<Streaming>>,
+    nri: Option<Arc<nri_lifecycle::Lifecycle>>,
     /// Whether `Status` was asked for: kubelet does so every few seconds, and
     /// the first time is logged (WBS 3.9).
     status_asked: AtomicBool,
@@ -72,6 +76,7 @@ impl Runtime {
             pods,
             containers,
             streaming: None,
+            nri: None,
             status_asked: AtomicBool::new(false),
         }
     }
@@ -174,7 +179,10 @@ impl RuntimeService for Runtime {
         let config = request
             .config
             .ok_or_else(|| Status::invalid_argument("no sandbox config"))?;
-        let pod_sandbox_id = self.pods.run(&config, &request.runtime_handler).await?;
+        let pod_sandbox_id = match &self.nri {
+            Some(nri) => nri.run(config, request.runtime_handler).await?,
+            None => self.pods.run(&config, &request.runtime_handler).await?,
+        };
         Ok(Response::new(RunPodSandboxResponse { pod_sandbox_id }))
     }
 
@@ -184,10 +192,14 @@ impl RuntimeService for Runtime {
         request: Request<StopPodSandboxRequest>,
     ) -> Result<Response<StopPodSandboxResponse>, Status> {
         let id = request.into_inner().pod_sandbox_id;
-        if let Some(full) = self.sandbox_id(&id) {
-            self.containers.stop_sandbox(&full).await?;
+        if let Some(nri) = &self.nri {
+            nri.stop_pod(id, false).await?;
+        } else {
+            if let Some(full) = self.sandbox_id(&id) {
+                self.containers.stop_sandbox(&full).await?;
+            }
+            self.pods.stop(&id).await?;
         }
-        self.pods.stop(&id).await?;
         Ok(Response::new(StopPodSandboxResponse {}))
     }
 
@@ -197,10 +209,14 @@ impl RuntimeService for Runtime {
         request: Request<RemovePodSandboxRequest>,
     ) -> Result<Response<RemovePodSandboxResponse>, Status> {
         let id = request.into_inner().pod_sandbox_id;
-        if let Some(full) = self.sandbox_id(&id) {
-            self.containers.remove_sandbox(&full).await?;
+        if let Some(nri) = &self.nri {
+            nri.stop_pod(id, true).await?;
+        } else {
+            if let Some(full) = self.sandbox_id(&id) {
+                self.containers.remove_sandbox(&full).await?;
+            }
+            self.pods.remove(&id).await?;
         }
-        self.pods.remove(&id).await?;
         Ok(Response::new(RemovePodSandboxResponse {}))
     }
 
@@ -280,14 +296,21 @@ impl RuntimeService for Runtime {
         let config = request
             .config
             .ok_or_else(|| Status::invalid_argument("no container config"))?;
-        let container_id = self
-            .containers
-            .create(
-                &request.pod_sandbox_id,
-                &config,
-                request.sandbox_config.as_ref(),
-            )
-            .await?;
+        let container_id = match &self.nri {
+            Some(nri) => {
+                nri.create(request.pod_sandbox_id, config, request.sandbox_config)
+                    .await?
+            }
+            None => {
+                self.containers
+                    .create(
+                        &request.pod_sandbox_id,
+                        &config,
+                        request.sandbox_config.as_ref(),
+                    )
+                    .await?
+            }
+        };
         Ok(Response::new(CreateContainerResponse { container_id }))
     }
 
@@ -295,9 +318,12 @@ impl RuntimeService for Runtime {
         &self,
         request: Request<StartContainerRequest>,
     ) -> Result<Response<StartContainerResponse>, Status> {
-        self.containers
-            .start(&request.into_inner().container_id)
-            .await?;
+        let id = request.into_inner().container_id;
+        if let Some(nri) = &self.nri {
+            nri.start(id).await?;
+        } else {
+            self.containers.start(&id).await?;
+        }
         Ok(Response::new(StartContainerResponse {}))
     }
 
@@ -307,7 +333,11 @@ impl RuntimeService for Runtime {
     ) -> Result<Response<StopContainerResponse>, Status> {
         let request = request.into_inner();
         let timeout = Duration::from_secs(u64::try_from(request.timeout).unwrap_or(0));
-        self.containers.stop(&request.container_id, timeout).await?;
+        if let Some(nri) = &self.nri {
+            nri.stop_container(request.container_id, timeout).await?;
+        } else {
+            self.containers.stop(&request.container_id, timeout).await?;
+        }
         Ok(Response::new(StopContainerResponse {}))
     }
 
@@ -315,9 +345,12 @@ impl RuntimeService for Runtime {
         &self,
         request: Request<RemoveContainerRequest>,
     ) -> Result<Response<RemoveContainerResponse>, Status> {
-        self.containers
-            .remove(&request.into_inner().container_id)
-            .await?;
+        let id = request.into_inner().container_id;
+        if let Some(nri) = &self.nri {
+            nri.remove_container(id).await?;
+        } else {
+            self.containers.remove(&id).await?;
+        }
         Ok(Response::new(RemoveContainerResponse {}))
     }
 

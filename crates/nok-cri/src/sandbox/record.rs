@@ -18,6 +18,7 @@ use crate::v1::{self, NamespaceMode, PodSandboxState};
 
 /// The record's file name in the sandbox directory.
 pub const FILE: &str = "sandbox.json";
+const PENDING: &str = "sandbox.pending.json";
 
 /// How a sandbox's containers share a namespace (CRI `NamespaceMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,8 +166,21 @@ impl Record {
 
     /// Writes the record into its sandbox directory under `root`.
     pub fn save(&self, root: &Path) -> io::Result<()> {
+        self.write(root, FILE)
+    }
+
+    pub(crate) fn stage(&self, root: &Path) -> io::Result<()> {
+        self.write(root, PENDING)
+    }
+
+    pub(crate) fn publish(&self, root: &Path) -> io::Result<()> {
+        let dir = root.join(&self.id);
+        fs::rename(dir.join(PENDING), dir.join(FILE))
+    }
+
+    fn write(&self, root: &Path, name: &str) -> io::Result<()> {
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        nok_common::fs::write_atomic(&root.join(&self.id).join(FILE), &json)
+        nok_common::fs::write_atomic(&root.join(&self.id).join(name), &json)
             .map_err(io::Error::other)
     }
 }
@@ -175,6 +189,7 @@ impl Record {
 #[derive(Debug, Default)]
 pub struct Found {
     pub records: Vec<Record>,
+    pub(crate) pending: Vec<Record>,
     /// Sandbox directories without a readable record: nokd stopped between
     /// creating the namespaces and writing the record.
     pub orphans: Vec<String>,
@@ -196,13 +211,18 @@ pub fn scan(root: &Path) -> io::Result<Found> {
         let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        let record = fs::read(entry.path().join(FILE))
-            .ok()
-            .and_then(|json| serde_json::from_slice::<Record>(&json).ok())
-            .filter(|record| record.id == id);
-        match record {
-            Some(record) => found.records.push(record),
-            None => found.orphans.push(id),
+        let read = |name| {
+            fs::read(entry.path().join(name))
+                .ok()
+                .and_then(|json| serde_json::from_slice::<Record>(&json).ok())
+                .filter(|record| record.id == id)
+        };
+        if let Some(record) = read(FILE) {
+            found.records.push(record);
+        } else if let Some(record) = read(PENDING) {
+            found.pending.push(record);
+        } else {
+            found.orphans.push(id);
         }
     }
     found.records.sort_by_key(|r| r.created_at);

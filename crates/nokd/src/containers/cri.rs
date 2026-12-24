@@ -207,6 +207,10 @@ impl Backend for Cri {
         Ok(())
     }
 
+    fn watch_exits(&self, store: std::sync::Weak<nok_cri::containers::Containers>) {
+        let _ = self.0.cri_exits.set(store);
+    }
+
     fn start(&self, id: &str) -> Result<(), BackendError> {
         let node = &self.0;
         let mut table = lock(&node.table);
