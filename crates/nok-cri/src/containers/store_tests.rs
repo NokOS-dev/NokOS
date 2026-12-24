@@ -385,6 +385,39 @@ async fn create_start_stop_remove() {
 }
 
 #[tokio::test]
+async fn reports_the_exit_only_after_the_watcher_records_it() {
+    let s = setup("pending-exit", Fake::default()).await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+
+    s.fake
+        .set(&id, |state| state.status = nok_runtime::Status::Stopped);
+    let (status, _) = s.containers.status(&id).unwrap();
+    assert_eq!(status.state(), ContainerState::ContainerRunning);
+    assert_eq!(
+        s.containers.list(None)[0].state(),
+        ContainerState::ContainerRunning
+    );
+
+    s.fake.set(&id, |state| {
+        state.exit = Some(nok_runtime::Exit::Code(3));
+        state.finished = Some(3);
+    });
+    let (status, _) = s.containers.status(&id).unwrap();
+    assert_eq!(status.state(), ContainerState::ContainerExited);
+    assert_eq!(status.exit_code, 3);
+    assert_eq!(status.reason, "Error");
+    assert_eq!(
+        s.containers.list(None)[0].state(),
+        ContainerState::ContainerExited
+    );
+}
+
+#[tokio::test]
 async fn sigkill_after_the_timeout() {
     let fake = Fake {
         ignore_term: true,
@@ -410,6 +443,55 @@ async fn sigkill_after_the_timeout() {
         .map(|(_, n)| *n)
         .collect();
     assert_eq!(signals, [15, 9]);
+}
+
+#[tokio::test]
+async fn stop_rpc_cancellation_does_not_cancel_forced_kill() {
+    use crate::runtime::Runtime;
+    use crate::v1::{StopContainerRequest, runtime_service_server::RuntimeService};
+
+    let s = setup(
+        "cancel-stop",
+        Fake {
+            ignore_term: true,
+            ..Fake::default()
+        },
+    )
+    .await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+    let runtime = Runtime::new(s.pods.clone(), s.containers.clone());
+    let container_id = id.clone();
+    let request = tokio::spawn(async move {
+        runtime
+            .stop_container(tonic::Request::new(StopContainerRequest {
+                container_id,
+                timeout: 1,
+            }))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.fake.signals.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.containers.running(&id) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*s.fake.signals.lock().unwrap(), [(id.clone(), 15), (id, 9)]);
 }
 
 #[tokio::test]
