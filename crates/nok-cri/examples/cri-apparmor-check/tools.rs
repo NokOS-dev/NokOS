@@ -22,6 +22,8 @@ fn parser() -> Command {
         .args(["--library-path", TOOLS])
         .arg(format!("{TOOLS}/apparmor_parser"))
         .arg("--base")
+        .arg(format!("{TOOLS}/include"))
+        .arg("--Include")
         .arg(format!("{TOOLS}/include"));
     command
 }

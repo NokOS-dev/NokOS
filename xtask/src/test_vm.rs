@@ -1179,8 +1179,13 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
     // `quiet` keeps informational kernel messages from interleaving with
     // nok-init's line on the shared console (seen on nokos-ci with KVM).
     // Warnings and panics are still printed.
+    let audit = if case.name == "cri-apparmor" {
+        " audit=1"
+    } else {
+        ""
+    };
     let append = format!(
-        "rdinit={} quiet nok.test={} nok.test.ntp={}",
+        "rdinit={} quiet nok.test={} nok.test.ntp={}{audit}",
         case.rdinit.unwrap_or("/init"),
         case.name,
         files.ntp_port
