@@ -117,7 +117,7 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: tests/nri-wire/Cargo.toml
-          command: check
-          command-arguments: --config deny.toml all
+          arguments: --locked --all-features --config deny.toml
+          command: check all
       - if: success() || failure()
         run: cargo xtask test nri-wire
