@@ -329,8 +329,10 @@ mod linux {
 
     #[allow(deprecated)]
     async fn run() -> Result<()> {
-        tools::check_sudo()?;
         let mut client = connect().await?;
+        // The daemon loads the precompiled bundle before serving CRI. Do
+        // not let the test-only parser replace profiles during that boot load.
+        tools::check_sudo()?;
         let pod = fixture(&mut client).await?;
 
         let missing = "non-existent-profile";
