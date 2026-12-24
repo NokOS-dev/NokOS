@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0 OR MIT
+// SPDX-License-Identifier: Apache-2.0
 
 // The NRI Stub and its ttrpc dependency come from the pinned cri-tools vendor tree.
 package main
