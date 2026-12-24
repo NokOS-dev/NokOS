@@ -1044,16 +1044,6 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             read(&examples.join("cni-check"))?,
         ),
         (
-            "usr/bin/cri-apparmor-check",
-            0o755,
-            read(&examples.join("cri-apparmor-check"))?,
-        ),
-        (
-            "usr/libexec/nok-test/apparmor/sudo",
-            0o755,
-            read(&examples.join("cri-apparmor-check"))?,
-        ),
-        (
             "usr/bin/cri-stats-check",
             0o755,
             read(&examples.join("cri-stats-check"))?,
@@ -1091,11 +1081,26 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     for (path, data) in &plugins {
         files.push((path, 0o755, data.clone()));
     }
+    fs::write(&initrd, initramfs(&files)?)?;
+
+    let apparmor_initrd = work.join("initramfs-apparmor.cpio");
+    files.extend([
+        (
+            "usr/bin/cri-apparmor-check",
+            0o755,
+            read(&examples.join("cri-apparmor-check"))?,
+        ),
+        (
+            "usr/libexec/nok-test/apparmor/sudo",
+            0o755,
+            read(&examples.join("cri-apparmor-check"))?,
+        ),
+    ]);
     let tools = test_apparmor::files(&work)?;
     for (path, mode, data) in &tools {
         files.push((path.as_str(), *mode, data.clone()));
     }
-    fs::write(&initrd, initramfs(&files)?)?;
+    fs::write(&apparmor_initrd, initramfs(&files)?)?;
 
     let kernel = match kernel {
         Some(k) => k,
@@ -1114,6 +1119,7 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     let files = Files {
         kernel: &kernel,
         initrd: &initrd,
+        apparmor_initrd: &apparmor_initrd,
         work: &work,
         nokctl: &nokctl,
         pki: &pki,
@@ -1150,6 +1156,7 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
 struct Files<'a> {
     kernel: &'a Path,
     initrd: &'a Path,
+    apparmor_initrd: &'a Path,
     work: &'a Path,
     nokctl: &'a Path,
     pki: &'a Path,
@@ -1235,7 +1242,11 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             code: files.firmware.0,
             vars: &vars,
         }),
-        initrd: Some(files.initrd),
+        initrd: Some(if case.name == "cri-apparmor" {
+            files.apparmor_initrd
+        } else {
+            files.initrd
+        }),
         disk: drive.as_deref(),
         config_drive: config.as_deref(),
         append: &append,
@@ -1243,7 +1254,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
         // memory (#87: 2 GB, within the 2–3 GB per test VM).
         // kubelet next to nokd takes about 1 GB.
         memory_mb: match case.name {
-            "apps" => 2048,
+            "apps" | "cri-apparmor" => 2048,
             "disk-kubelet" => 1024,
             _ => 512,
         },
