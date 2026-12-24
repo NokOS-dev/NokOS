@@ -792,6 +792,8 @@ gh run watch <run-id>
 
 `critest=true`는 이 게스트에서만 NRI와 AppArmor를 켭니다. NRI는 NOKCONFIG가 허용한 `critest-00`, `critest-10`을 게스트 Unix 소켓에서 받습니다. cri-tools v1.37.0 고정 소스로 시험 바이너리를 빌드할 때 실제 vendored Stub이 등록하는 이름만 인덱스별 고정 이름으로 바꿉니다. 원본 릴리스로 얻은 142개 등록 목록 및 137개 기본 선택을 시험 빌드의 이름·라벨·소스 위치·선택 상태와 대조합니다. 시험 바이너리의 Go 빌드 정보에 NRI 모듈 `v0.12.2`가 있는지 확인합니다. AppArmor는 별도 VM 사례에서 쓰는 고정 parser와 정책 번들을 재사용합니다. nokd가 정책을 적재한 뒤 enforcing 상태와 parser의 정상 정책 수락 및 변조 입력 거절을 확인합니다. 두 Ginkgo worker의 프로필 교체는 기존 시험 진입점이 직렬화합니다.
 
+전체 critest 게스트의 부팅 번들은 `nok-critest-runtime-default`를 enforcing 기본 프로필로 씁니다. 일반 workload의 파일 접근과 네트워크 및 capability 판정을 기존 런타임 제한에 맡겨 기본 시험의 교란을 줄입니다. 고정 upstream의 named 정책 두 개는 원본 346바이트(SHA-256 `82d048a73e029acfd07dc1706d58f4bd4b64569af0833eef76c4bec44022b6b4`) 그대로 유지하며, 시험 `sudo`는 이 원본만 검증하고 교체합니다. 전체 suite의 준비 검사는 기본 프로필과 두 named 프로필의 enforcing 상태를 확인합니다.
+
 GitHub 기본 러너에서는 `cargo xtask test critest --inventory-only`로 VM 없이 같은 빌드 정보와 두 목록을 검사합니다. 원본은 일반 CI의 `critest-inventory` artifact에 남습니다.
 
 실행마다 다음 파일을 `target/xtask/test-critest/`에 남기며, Actions의 `critest-results` artifact에서 받을 수 있습니다.

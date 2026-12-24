@@ -12,6 +12,9 @@ use super::linux::{AUDIT, DENY, Result};
 const TOOLS: &str = "/usr/libexec/nok-test/apparmor";
 const WORK: &str = "/run/nok-test-apparmor";
 const SOURCE: &str = "/run/nok-test-apparmor/profiles";
+const SUITE_SOURCE: &str = "/run/nok-test-apparmor/suite-profiles";
+const SUITE_DEFAULT: &str = "nok-critest-runtime-default";
+const SUITE_POLICY: &[u8] = include_bytes!("suite-default");
 // cri-tools v1.37.0, pkg/validate/apparmor_linux.go, Apache-2.0.
 const PROFILES: &[u8] = include_bytes!("profiles");
 
@@ -40,14 +43,24 @@ fn parsed(output: Output) -> Result<Output> {
     Ok(output)
 }
 
-pub fn prepare() -> Result<()> {
+pub fn prepare(suite: bool) -> Result<()> {
     // There is no audit daemon in this guest. The kernel sends audit
     // records to kmsg through printk's rate limiter.
     fs::write("/proc/sys/kernel/printk_ratelimit", b"0\n")?;
     DirBuilder::new().mode(0o700).create(WORK)?;
     fs::create_dir(format!("{WORK}/cache"))?;
     fs::write(SOURCE, PROFILES)?;
-    let compiled = parsed(parser().args(["-S", SOURCE]).output()?)?.stdout;
+    let mut profiles = vec![AUDIT, DENY];
+    let (source, default) = if suite {
+        // Only the boot bundle includes the suite default. The restricted
+        // sudo entry point still replaces profiles from the upstream file.
+        fs::write(SUITE_SOURCE, [PROFILES, SUITE_POLICY].concat())?;
+        profiles.push(SUITE_DEFAULT);
+        (SUITE_SOURCE, SUITE_DEFAULT)
+    } else {
+        (SOURCE, AUDIT)
+    };
+    let compiled = parsed(parser().args(["-S", source]).output()?)?.stdout;
     if compiled.is_empty() {
         return Err("apparmor_parser did not emit a binary policy".into());
     }
@@ -60,8 +73,8 @@ pub fn prepare() -> Result<()> {
         "kernel_release": kernel_release.trim(),
         "policy_abi": 8,
         "sha256": Digest::of(Algorithm::Sha256, &compiled),
-        "default": AUDIT,
-        "profiles": [AUDIT, DENY],
+        "default": default,
+        "profiles": profiles,
     });
     fs::write(
         format!("{bundle}/manifest.json"),
@@ -122,14 +135,16 @@ pub fn check_suite() -> Result<()> {
         return Err("the guest kernel did not enable AppArmor".into());
     }
     let loaded = fs::read_to_string("/sys/kernel/security/apparmor/profiles")?;
-    for name in [AUDIT, DENY] {
+    for name in [AUDIT, DENY, SUITE_DEFAULT] {
         let expected = format!("{name} (enforce)");
         if !loaded.lines().any(|line| line == expected) {
             return Err(format!("nokd did not load the enforced profile {name}").into());
         }
     }
     check_sudo()?;
-    println!("critest-test: AppArmor profiles and pinned parser ready");
+    println!(
+        "critest-test: AppArmor default {SUITE_DEFAULT} and both pinned named profiles enforcing; parser ready"
+    );
     Ok(())
 }
 

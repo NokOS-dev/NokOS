@@ -198,7 +198,7 @@ fn main() {
     if words.contains(&"nok.test=critest") {
         if run == 1 {
             let prepared = Command::new("/usr/bin/cri-apparmor-check")
-                .arg("prepare")
+                .arg("prepare-suite")
                 .status();
             match prepared {
                 Ok(status) if status.success() => {}
