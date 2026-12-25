@@ -569,6 +569,7 @@ const CASES: &[Case] = &[
             "cri-stats: ExecSync cancel left concurrent peer intact",
             "cri-stats: ExecSync cancel reaped and pod removed",
             "cri-stats: ExecSync helper reaped and pod removed",
+            "cri-stats: ExecSync pre-register-helper reaped and pod removed",
             "cri-stats: ReopenContainerLog old/new logs ok",
             "cri-stats: ExecSync restart reaped and pod removed",
             "cri-stats: ReopenContainerLog after nokd restart ok",
