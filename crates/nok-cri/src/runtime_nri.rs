@@ -152,7 +152,11 @@ impl Lifecycle {
     ) -> Result<(), Status> {
         let lifecycle = Arc::clone(self);
         tokio::spawn(async move {
-            let id = lifecycle.containers.resolve(&id)?;
+            let id = match lifecycle.containers.resolve(&id) {
+                Ok(id) => id,
+                Err(error) if error.code() == tonic::Code::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
             let _container = lifecycle.container_locks.take(id.clone()).await;
             lifecycle.containers.stop(&id, grace).await
         })

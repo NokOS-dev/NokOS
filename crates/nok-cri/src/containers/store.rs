@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use tonic::Status;
+use tonic::{Code, Status};
 
 use super::backend::{Backend, BackendError, State};
 use super::convert::{Context, convert, log_path, update_resources};
@@ -531,7 +531,11 @@ impl Containers {
     ) -> Result<bool, Status> {
         let backend = Arc::clone(&self.backend);
         let target = id.to_owned();
-        blocking(move || backend.signal(&target, signal).map_err(backend_status)).await?;
+        match blocking(move || backend.signal(&target, signal).map_err(backend_status)).await {
+            Ok(()) => {}
+            Err(error) if error.code() == Code::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        }
         let started = Instant::now();
         while self.running(id) {
             let remaining = timeout.saturating_sub(started.elapsed());
@@ -544,14 +548,22 @@ impl Containers {
     }
 
     /// Stops the container: its stop signal, then SIGKILL after `timeout`.
-    /// Returns once it has ended. A stopped container is not an error.
+    /// Returns once it has ended. A missing or stopped container is not an error.
     pub async fn stop(&self, id: &str, timeout: Duration) -> Result<(), Status> {
-        let id = self.resolve(id)?;
+        let id = match self.resolve(id) {
+            Ok(id) => id,
+            Err(error) if error.code() == Code::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
         if !self.running(&id) {
             self.container_exited(&id);
             return Ok(());
         }
-        let signal = self.record(&id)?.stop_signal;
+        let signal = match self.record(&id) {
+            Ok(record) => record.stop_signal,
+            Err(error) if error.code() == Code::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
         if !timeout.is_zero() && self.signal_and_wait(&id, signal, timeout).await? {
             self.container_exited(&id);
             tracing::info!(%id, "container stopped");

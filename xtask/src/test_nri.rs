@@ -110,6 +110,7 @@ pub fn run() -> Result<()> {
         memory_mb: 2048,
         serial_log: Some(console.clone()),
         forward: None,
+        ipv4_only: false,
         reboot: false,
     });
     eprintln!("+ {}", util::render(&command));

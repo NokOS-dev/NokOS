@@ -23,11 +23,11 @@ use nok_image::registry::config::RegistryConfig;
 use nok_image::registry::http::{CA_BUNDLE, load_roots};
 use nok_image::store::{ImageRecord, Store};
 
-/// One public image, by the digest of its index (what `docker pull
+/// One public image, by the digest of its index or manifest (what `docker pull
 /// name@sha256:…` takes). The tag is only a note of where it came from.
 #[derive(Debug)]
 pub struct Pinned {
-    /// Below `docker.io`; the VM asks the test registry for the same path.
+    /// Path below the upstream registry; the VM asks the mirror for this path.
     pub repository: &'static str,
     pub tag: &'static str,
     pub index: &'static str,
@@ -72,11 +72,20 @@ pub struct CachedImage {
 
 /// Every pinned image, verified, fetching what is missing or wrong.
 pub fn prepare(dir: &Path) -> Result<Vec<CachedImage>> {
+    prepare_pinned(dir, "docker.io", &IMAGES)
+}
+
+/// Fetch and verify images of an additional upstream registry.
+pub fn prepare_pinned(
+    dir: &Path,
+    registry: &str,
+    images: &[&'static Pinned],
+) -> Result<Vec<CachedImage>> {
     let store = Arc::new(Store::open(dir).with_context(|| format!("open {}", dir.display()))?);
-    IMAGES
+    images
         .iter()
         .map(|&pinned| {
-            let reference = reference(pinned)?;
+            let reference = reference(registry, pinned)?;
             let found = match store.get_ref(&reference)? {
                 Some(record) => verify(&store, pinned, &record)?,
                 None => Err(Vec::new()),
@@ -108,8 +117,8 @@ pub fn prepare(dir: &Path) -> Result<Vec<CachedImage>> {
         .collect()
 }
 
-fn reference(pinned: &Pinned) -> Result<Reference> {
-    let text = format!("docker.io/{}@{}", pinned.repository, pinned.index);
+fn reference(registry: &str, pinned: &Pinned) -> Result<Reference> {
+    let text = format!("{registry}/{}@{}", pinned.repository, pinned.index);
     Reference::parse(&text).with_context(|| format!("reference {text}"))
 }
 
@@ -147,21 +156,30 @@ fn verify(
     let Some(index) = check(&record.top, &record.top_media_type)? else {
         return Ok(Err(bad));
     };
-    let Parsed::Index(index) = parse_manifest(&index, Some(&record.top_media_type))? else {
-        bail!("{}: {} is not an index", pinned.tag, record.top);
-    };
-    let Some(chosen) = index.manifests.iter().find(|d| d.digest == record.manifest) else {
-        bail!(
-            "{}: the index does not list {}",
-            pinned.tag,
-            record.manifest
-        );
-    };
-    let Some(manifest) = check(&chosen.digest, &chosen.media_type)? else {
-        return Ok(Err(bad));
-    };
-    let Parsed::Manifest(manifest) = parse_manifest(&manifest, Some(&chosen.media_type))? else {
-        bail!("{}: {} is not a manifest", pinned.tag, chosen.digest);
+    let manifest = match parse_manifest(&index, Some(&record.top_media_type))? {
+        Parsed::Manifest(manifest) => manifest,
+        Parsed::Index(index) => {
+            let chosen = nok_image::platform::select(
+                &index,
+                &Wanted {
+                    architecture: ARCHITECTURE.to_owned(),
+                },
+            )?;
+            if chosen.digest != record.manifest {
+                bail!(
+                    "{}: cached manifest does not match the amd64 descriptor",
+                    pinned.tag
+                );
+            }
+            let Some(manifest) = check(&chosen.digest, &chosen.media_type)? else {
+                return Ok(Err(bad));
+            };
+            let Parsed::Manifest(manifest) = parse_manifest(&manifest, Some(&chosen.media_type))?
+            else {
+                bail!("{}: {} is not a manifest", pinned.tag, chosen.digest);
+            };
+            manifest
+        }
     };
     for blob in std::iter::once(&manifest.config).chain(&manifest.layers) {
         check(&blob.digest, "")?;
@@ -182,9 +200,9 @@ fn hash(path: &Path) -> Result<Digest> {
     }
 }
 
-/// Pulls `reference` from Docker Hub (anonymous) into `store`.
+/// Pulls `reference` anonymously into `store`.
 fn fetch(store: &Arc<Store>, reference: &Reference) -> Result<ImageRecord> {
-    println!("test images: fetching {reference} from Docker Hub");
+    println!("test images: fetching {reference} from its pinned registry");
     let bundle = std::env::var_os("SSL_CERT_FILE").map_or_else(|| CA_BUNDLE.into(), PathBuf::from);
     let roots = load_roots(&bundle, &[])?;
     let client = Arc::new(Client::new(RegistryConfig::default(), roots)?);
@@ -205,7 +223,7 @@ mod tests {
     #[test]
     fn pinned_images_are_index_digests_under_docker_hub() {
         for pinned in IMAGES {
-            let reference = reference(pinned).unwrap();
+            let reference = reference("docker.io", pinned).unwrap();
             assert_eq!(reference.registry(), "docker.io");
             assert_eq!(reference.digest().unwrap().to_string(), pinned.index);
             assert!(pinned.tag.ends_with("-alpine"), "the small variant");

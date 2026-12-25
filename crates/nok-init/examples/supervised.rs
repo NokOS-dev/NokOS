@@ -52,6 +52,10 @@
 //! DHCP, kills nokd once to test a restart. The test reboots the machine from
 //! outside.
 
+#[cfg(target_os = "linux")]
+#[path = "supervised/critest.rs"]
+mod critest;
+
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::os::unix::process::CommandExt;
@@ -111,6 +115,11 @@ fn main() {
             let hostname = fs::read_to_string("/proc/sys/kernel/hostname").expect("host name");
             println!("supervised: host name {}", hostname.trim());
             clock.show_jump();
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        Some("critest") => {
+            critest::run();
             return;
         }
         Some(helper @ ("cri-apparmor-check" | "cri-stats-check" | "nri-check")) => {
@@ -186,7 +195,30 @@ fn main() {
         .find_map(|w| w.strip_prefix("nok.test.ntp="))
         .map(|port| format!("--ntp-server=10.0.2.2:{port}"))
         .unwrap_or_default();
-    if words.contains(&"nok.test=cri-apparmor") {
+    if words.contains(&"nok.test=critest") {
+        if run == 1 {
+            let prepared = Command::new("/usr/bin/cri-apparmor-check")
+                .arg("prepare-suite")
+                .status();
+            match prepared {
+                Ok(status) if status.success() => {}
+                Ok(status) => {
+                    println!("critest-test: environment failure: AppArmor preparation: {status}");
+                    return;
+                }
+                Err(error) => {
+                    println!("critest-test: environment failure: AppArmor preparation: {error}");
+                    return;
+                }
+            }
+        }
+        // Keep the same isolated network even if the configuration drive
+        // could not be read. There must never be a DHCP default route here.
+        become_nokd(
+            (run == 1).then_some("critest"),
+            &["--net-address=10.0.2.15/24", "--net-dns=127.0.0.1", &ntp],
+        );
+    } else if words.contains(&"nok.test=cri-apparmor") {
         if run == 1 {
             let status = Command::new("/usr/bin/cri-apparmor-check")
                 .arg("prepare")

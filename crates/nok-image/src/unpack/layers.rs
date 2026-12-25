@@ -3,13 +3,13 @@
 //!
 //! ```text
 //! <store>/layers/sha256/<diff_id>/fs     the layer, an overlayfs lowerdir
-//! <store>/layers/sha256/<diff_id>/done   written last: the layer is whole
+//! <store>/layers/sha256/<diff_id>/done   published with the layer
 //! <store>/layers/tmp/<name>/             being unpacked
 //! ```
 //!
 //! A layer is unpacked in `tmp/`, checked against its diff_id, synced and
-//! renamed into place; `done` comes after. A directory without `done` is
-//! the leftover of a crash and is unpacked again. [`Layers::retain`]
+//! marked complete and renamed into place in one step. A directory without
+//! `done` (from an older writer) is unpacked again. [`Layers::retain`]
 //! removes the layers no image or container uses (WBS 3.7).
 
 use std::collections::HashSet;
@@ -161,23 +161,32 @@ impl Layers {
         }
         rustix::fs::syncfs(&root).map_err(|e| io_error(fs_dir.display())(e.into()))?;
 
-        let dir = self.dir(diff_id);
-        if dir.exists() && !self.contains(diff_id) {
-            // Left by a crash before `done`.
-            fs::remove_dir_all(&dir).map_err(io_error(dir.display()))?;
-        }
-        match fs::rename(tmp, &dir) {
-            Ok(()) => {}
-            // Unpacked meanwhile by someone else: theirs wins.
-            Err(_) if self.contains(diff_id) => return Ok(self.path(diff_id)),
-            Err(e) => return Err(io_error(dir.display())(e)),
-        }
-        nok_common::fs::write_atomic(&dir.join(DONE), diff_id.to_string().as_bytes()).map_err(
+        // Publish the completion marker together with the layer. Otherwise
+        // another pull can mistake the newly renamed directory for a crash
+        // leftover and remove it while this pull is writing its marker.
+        nok_common::fs::write_atomic(&tmp.join(DONE), diff_id.to_string().as_bytes()).map_err(
             |e| LayerError::Io {
-                context: dir.display().to_string(),
+                context: tmp.display().to_string(),
                 source: io::Error::other(e),
             },
         )?;
+        // Serialize only publication and recovery of old incomplete layers.
+        // The directory lock also covers independently opened Layers objects.
+        let publication = File::open(&self.root).map_err(io_error(self.root.display()))?;
+        publication.lock().map_err(io_error(self.root.display()))?;
+        let dir = self.dir(diff_id);
+        if self.contains(diff_id) {
+            return Ok(self.path(diff_id));
+        }
+        if dir.exists() {
+            // Left by an older writer that crashed before writing `done`.
+            fs::remove_dir_all(&dir).map_err(io_error(dir.display()))?;
+        }
+        fs::rename(tmp, &dir).map_err(io_error(dir.display()))?;
+        let parent = self.root.join(diff_id.algorithm().name());
+        File::open(&parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(io_error(parent.display()))?;
         Ok(self.path(diff_id))
     }
 

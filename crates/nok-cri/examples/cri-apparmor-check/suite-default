@@ -1,0 +1,9 @@
+
+# Default only in the full critest guest. Leave file access, network and
+# capabilities to the regular runtime controls for these unrelated cases.
+profile nok-critest-runtime-default flags=(attach_disconnected) {
+  #include <abstractions/base>
+  file,
+  network,
+  capability,
+}

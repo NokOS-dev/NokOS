@@ -166,7 +166,29 @@ pub fn start(work: &Path, check: &Path, images: &[CachedImage]) -> Result<u16> {
     fs::create_dir_all(work)?;
     let check = fs::read(check).with_context(|| format!("read {}", check.display()))?;
     let mut repositories = vec![check_image(work, &check)?];
-    repositories.extend(images.iter().map(cached));
+    add_cached(&mut repositories, images);
+    listen(repositories)
+}
+
+/// A mirror with only the pinned public images (no synthetic check image).
+pub fn start_cached(images: &[CachedImage]) -> Result<u16> {
+    let mut repositories = Vec::new();
+    add_cached(&mut repositories, images);
+    listen(repositories)
+}
+
+fn add_cached(repositories: &mut Vec<Repository>, images: &[CachedImage]) {
+    for image in images.iter().map(cached) {
+        if let Some(repository) = repositories.iter_mut().find(|r| r.name == image.name) {
+            repository.tags.extend(image.tags);
+            repository.blobs.extend(image.blobs);
+        } else {
+            repositories.push(image);
+        }
+    }
+}
+
+fn listen(repositories: Vec<Repository>) -> Result<u16> {
     let repositories = Arc::new(repositories);
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
