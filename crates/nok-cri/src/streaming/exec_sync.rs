@@ -69,10 +69,28 @@ fn packet_fd(packet: Packet, wanted: Message) -> io::Result<OwnedFd> {
     }
 }
 
+enum Registration {
+    NotLaunched,
+    AwaitingChild,
+    Observed,
+}
+
+impl Registration {
+    fn confirm_cleanup(&self, helper: ExitStatus) -> io::Result<()> {
+        if let (Self::AwaitingChild, Some(signal)) = (self, helper.signal()) {
+            return Err(io::Error::other(format!(
+                "helper killed by signal {signal} before child registration was confirmed; ExecSync cleanup is unverified"
+            )));
+        }
+        Ok(())
+    }
+}
+
 struct Gate {
     helper: Socket,
     command: Option<Socket>,
     child: Option<CommandChild>,
+    registration: Registration,
     finished: bool,
     released: bool,
 }
@@ -91,6 +109,7 @@ impl Gate {
             self.command = Some(socket);
             if !stopping {
                 exec_sync::send(&self.helper, Message::Launch, &[])?;
+                self.registration = Registration::AwaitingChild;
             }
         }
         if let Some(socket) = &self.command {
@@ -101,6 +120,7 @@ impl Gate {
             self.finished = true;
             if let Some(packet) = packet {
                 self.child = CommandChild::register(packet_fd(packet, Message::Register)?, helper)?;
+                self.registration = Registration::Observed;
             }
         }
         Ok(())
@@ -209,8 +229,10 @@ impl Session {
             tracing::debug!(?command, "reaped adopted ExecSync command");
         }
         gate?;
+        let helper = status?;
+        self.gate.registration.confirm_cleanup(helper)?;
         Ok(Completion {
-            helper: status?,
+            helper,
             released: self.gate.released,
             reaped,
         })
@@ -396,6 +418,7 @@ async fn start_helper(command: Command) -> io::Result<(Session, Instant)> {
         helper: owner,
         command: None,
         child: None,
+        registration: Registration::NotLaunched,
         finished: false,
         released: false,
     };
@@ -416,6 +439,24 @@ mod tests {
 
     use super::*;
     use child::ReapedStatus;
+
+    #[test]
+    fn a_signalled_helper_cannot_confirm_cleanup_after_unobserved_launch() {
+        let signalled = ExitStatus::from_raw(9);
+        let error = Registration::AwaitingChild
+            .confirm_cleanup(signalled)
+            .unwrap_err();
+        assert!(error.to_string().contains("cleanup is unverified"));
+        Registration::NotLaunched
+            .confirm_cleanup(signalled)
+            .unwrap();
+        Registration::Observed.confirm_cleanup(signalled).unwrap();
+        for code in [126, 127] {
+            Registration::AwaitingChild
+                .confirm_cleanup(ExitStatus::from_raw(code << 8))
+                .unwrap();
+        }
+    }
 
     #[test]
     fn normal_helper_codes_are_distinct_from_helper_signals() {
