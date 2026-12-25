@@ -109,21 +109,19 @@ impl CommandChild {
         }
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG;
         // ECHILD here is an error. A pidfd by itself confers no wait ownership.
-        if waitid(
-            WaitId::PidFd(self.fd.as_fd()),
-            options | WaitIdOptions::NOWAIT,
-        )?
-        .is_none()
-        {
-            let fd = tokio::io::unix::AsyncFd::new(self.fd)?;
-            match pidfd_send_signal(fd.get_ref(), Signal::KILL) {
+        let fd = self.fd;
+        if wait_exit(fd.as_fd(), options | WaitIdOptions::NOWAIT)?.is_none() {
+            match pidfd_send_signal(&fd, Signal::KILL) {
                 Ok(()) | Err(rustix::io::Errno::SRCH) => {}
                 Err(error) => return Err(error.into()),
             }
-            fd.readable().await?;
-            return consume(fd.get_ref().as_fd(), options);
+            // Only a live adopted child needs a blocking wait. The RPC has
+            // its own deadline and the request still holds its owner slot.
+            return tokio::task::spawn_blocking(move || consume(fd.as_fd(), WaitIdOptions::EXITED))
+                .await
+                .map_err(io::Error::other)?;
         }
-        consume(self.fd.as_fd(), options)
+        consume(fd.as_fd(), options)
     }
 }
 

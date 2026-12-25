@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use nok_runtime::exec_sync::{self, Message, Packet};
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
-use tokio::io::unix::AsyncFd;
+use tokio::net::UnixDatagram;
 use tokio::process::Child;
 use tokio::sync::{Semaphore, oneshot};
 use tokio::time::{Instant, sleep_until};
@@ -26,7 +26,7 @@ const HELPER_CANCEL_LIMIT: Duration = Duration::from_millis(100);
 static OWNERS: Semaphore = Semaphore::const_new(64);
 
 type Result = std::result::Result<SyncOutput, SyncError>;
-type Socket = AsyncFd<OwnedFd>;
+type Socket = UnixDatagram;
 
 pub(crate) async fn run(command: Command, timeout: Option<Duration>) -> Result {
     let permit = OWNERS.try_acquire().map_err(|_| SyncError::Busy)?;
@@ -42,10 +42,18 @@ fn failed(error: impl std::fmt::Display) -> SyncError {
     SyncError::Failed(format!("supervise ExecSync: {error}"))
 }
 
+fn socket(fd: OwnedFd) -> io::Result<Socket> {
+    // Register readiness through Tokio's owning socket type. Actual I/O uses
+    // recvmsg/sendmsg to preserve SOCK_SEQPACKET framing and descriptor data.
+    let socket = std::os::unix::net::UnixDatagram::from(fd);
+    socket.set_nonblocking(true)?;
+    UnixDatagram::from_std(socket)
+}
+
 async fn receive(socket: &Socket) -> io::Result<Option<Packet>> {
     socket
-        .async_io(tokio::io::Interest::READABLE, |fd| {
-            exec_sync::receive(fd, true)
+        .async_io(tokio::io::Interest::READABLE, || {
+            exec_sync::receive(socket, true)
         })
         .await
 }
@@ -77,15 +85,15 @@ impl Gate {
                 self.finished = true;
                 return Ok(());
             };
-            let socket = Socket::new(packet_fd(packet, Message::Relay)?)?;
+            let socket = socket(packet_fd(packet, Message::Relay)?)?;
             self.command = Some(socket);
             if !stopping {
-                exec_sync::send(self.helper.get_ref(), Message::Launch, &[])?;
+                exec_sync::send(&self.helper, Message::Launch, &[])?;
             }
         }
         if let Some(socket) = &self.command {
             if stopping {
-                exec_sync::cancel(socket.get_ref());
+                exec_sync::cancel(socket);
             }
             let packet = receive(socket).await?;
             self.finished = true;
@@ -103,14 +111,14 @@ impl Gate {
         if child.parent()? != Some(helper) {
             return Ok(false);
         }
-        exec_sync::send(socket.get_ref(), Message::Release, &[])?;
+        exec_sync::send(socket, Message::Release, &[])?;
         Ok(true)
     }
 
     fn cancel(&self) {
-        exec_sync::cancel(self.helper.get_ref());
+        exec_sync::cancel(&self.helper);
         if let Some(command) = &self.command {
-            exec_sync::cancel(command.get_ref());
+            exec_sync::cancel(command);
         }
     }
 }
@@ -118,39 +126,46 @@ impl Gate {
 struct Session {
     helper: Child,
     helper_id: Pid,
-    helper_exit: Socket,
+    helper_fd: OwnedFd,
     gate: Gate,
 }
 
-async fn readable(fd: &Socket) -> io::Result<()> {
-    let _ready = fd.readable().await?;
-    Ok(())
-}
-
 impl Session {
+    fn stop_helper(&self) -> io::Result<()> {
+        match pidfd_send_signal(&self.helper_fd, Signal::KILL) {
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn cleanup(mut self, started: Instant) -> io::Result<ExitStatus> {
         self.gate.cancel();
-        let helper = async {
-            if tokio::time::timeout_at(started + HELPER_CANCEL_LIMIT, readable(&self.helper_exit))
-                .await
-                .is_err()
-            {
-                match pidfd_send_signal(self.helper_exit.get_ref(), Signal::KILL) {
-                    Ok(()) | Err(rustix::io::Errno::SRCH) => {}
-                    Err(err) => return Err(err.into()),
+        let limit = started + HELPER_CANCEL_LIMIT;
+        // Do not consume the helper wait while the registration endpoint can
+        // still deliver a PID. Its PID also reserves the private session.
+        let (gate, escalated) =
+            match tokio::time::timeout_at(limit, self.gate.register(self.helper_id, true)).await {
+                Ok(result) => (result, false),
+                Err(_) => {
+                    self.stop_helper()?;
+                    (self.gate.register(self.helper_id, true).await, true)
+                }
+            };
+        let status = if escalated {
+            self.helper.wait().await
+        } else {
+            match tokio::time::timeout_at(limit, self.helper.wait()).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.stop_helper()?;
+                    self.helper.wait().await
                 }
             }
-            readable(&self.helper_exit).await
         };
-        // Keep the helper wait unconsumed while the registration endpoint can
-        // still deliver a PID. Its PID is also the private session's number.
-        let (gate, ended) = tokio::join!(self.gate.register(self.helper_id, true), helper);
-        let status = self.helper.wait().await;
         if let Some(child) = self.gate.child {
             child.reclaim().await?;
         }
         gate?;
-        ended?;
         status
     }
 }
@@ -185,15 +200,16 @@ async fn operation(
             return End::Failed(failed("command registration timed out"));
         }
         result = session.gate.register(session.helper_id, false) => result,
-        result = readable(&session.helper_exit) => {
-            return match result {
-                Ok(()) => End::Helper,
-                Err(error) => End::Failed(failed(error)),
-            };
-        }
+
     };
     if let Err(error) = registered {
         return End::Failed(failed(error));
+    }
+    if reply.is_closed() {
+        return End::Cancel;
+    }
+    if execution.is_some_and(|at| Instant::now() >= at) {
+        return timed_out();
     }
     match session.gate.release(session.helper_id) {
         Ok(true) => {}
@@ -204,8 +220,8 @@ async fn operation(
         biased;
         () = reply.closed() => End::Cancel,
         () = deadline(execution) => timed_out(),
-        result = readable(&session.helper_exit) => match result {
-            Ok(()) => End::Helper,
+        result = session.helper.wait() => match result {
+            Ok(_) => End::Helper,
             Err(error) => End::Failed(failed(error)),
         }
     }
@@ -239,7 +255,7 @@ async fn supervise(
     let end = if reply.is_closed() {
         End::Cancel
     } else {
-        match exec_sync::send(session.gate.helper.get_ref(), Message::Begin, &[]) {
+        match exec_sync::send(&session.gate.helper, Message::Begin, &[]) {
             Ok(()) => operation(&mut session, &mut reply, start, timeout).await,
             Err(error) => End::Failed(failed(error)),
         }
@@ -303,7 +319,7 @@ fn drop_output(
 
 async fn start_helper(command: Command) -> io::Result<(Session, Instant)> {
     let (owner, helper_socket) = exec_sync::pair()?;
-    let owner = Socket::new(owner)?;
+    let owner = socket(owner)?;
     let mut command = tokio::process::Command::from(command);
     command
         .stdin(Stdio::from(helper_socket))
@@ -318,10 +334,9 @@ async fn start_helper(command: Command) -> io::Result<(Session, Instant)> {
             .and_then(|id| i32::try_from(id).ok())
             .and_then(Pid::from_raw)
             .ok_or(io::ErrorKind::InvalidData)?;
-        let fd = Socket::new(pidfd_open(id, PidfdFlags::empty())?)?;
-        Ok((id, fd))
+        Ok((id, pidfd_open(id, PidfdFlags::empty())?))
     };
-    let (helper_id, helper_exit) = match setup() {
+    let (helper_id, helper_fd) = match setup() {
         Ok(value) => value,
         Err(error) => {
             // No Begin was sent, so only this direct helper can exist.
@@ -340,9 +355,34 @@ async fn start_helper(command: Command) -> io::Result<(Session, Instant)> {
         Session {
             helper,
             helper_id,
-            helper_exit,
+            helper_fd,
             gate,
         },
         start,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsFd;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn sequenced_socket_reads_a_late_registration_after_cancel() {
+        let (owner, command) = exec_sync::pair().unwrap();
+        let owner = socket(owner).unwrap();
+        exec_sync::cancel(&owner);
+        assert!(exec_sync::receive(&command, false).unwrap().is_none());
+
+        let (fd, _) = exec_sync::pair().unwrap();
+        exec_sync::send(&command, Message::Register, &[fd.as_fd()]).unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(1), receive(&owner))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.message, Message::Register);
+        assert!(received.fd.is_some());
+    }
 }
