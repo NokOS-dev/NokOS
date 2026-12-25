@@ -4,6 +4,8 @@
 //! The files come from the image, so the parsers take any bytes, skip lines
 //! they cannot read and never panic (fuzzed in WBS 3.13).
 
+use crate::v1::SupplementalGroupsPolicy;
+
 /// Longest `/etc/passwd` or `/etc/group` read from an image.
 pub const MAX_FILE: u64 = 1 << 20;
 
@@ -12,7 +14,7 @@ pub const MAX_FILE: u64 = 1 << 20;
 pub struct Resolved {
     pub uid: u32,
     pub gid: u32,
-    /// Supplementary groups, without `gid`, in order and without repeats.
+    /// Initial supplementary groups, including `gid` once.
     pub groups: Vec<u32>,
     /// The name, when the user is in the image's `/etc/passwd`.
     pub name: Option<String>,
@@ -28,6 +30,8 @@ pub enum UserError {
     GroupWithoutUser,
     #[error("{0} is not a valid user or group ID")]
     Id(i64),
+    #[error("unknown supplemental groups policy {0}")]
+    GroupsPolicy(i32),
 }
 
 /// One line of `/etc/passwd`: name, UID, primary GID.
@@ -89,19 +93,33 @@ fn id(value: i64) -> Result<u32, UserError> {
 }
 
 /// What kubelet asked for (`run_as_user`, `run_as_group`,
-/// `run_as_username`, `supplemental_groups`).
+/// `run_as_username`, and the supplemental groups and policy).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Wanted<'a> {
     pub uid: Option<i64>,
     pub gid: Option<i64>,
     pub username: &'a str,
     pub supplemental: &'a [i64],
+    pub policy: SupplementalGroupsPolicy,
+}
+
+impl Wanted<'_> {
+    pub(super) fn validate_ids(&self) -> Result<(), UserError> {
+        for value in self
+            .uid
+            .into_iter()
+            .chain(self.gid)
+            .chain(self.supplemental.iter().copied())
+        {
+            id(value)?;
+        }
+        Ok(())
+    }
 }
 
 /// The user from kubelet's settings, or else the image's `User` (`name`,
-/// `uid`, `name:group`, `uid:gid`). Groups the user is a member of in the
-/// image's `/etc/group` are added, then kubelet's supplemental groups, as
-/// containerd's default `Merge` policy does.
+/// `uid`, `name:group`, `uid:gid`). Both policies include the primary GID
+/// and the requested groups. Merge also includes memberships from the image.
 pub fn resolve(
     wanted: &Wanted<'_>,
     image_user: Option<&str>,
@@ -159,13 +177,15 @@ pub fn resolve(
     }
     let gid = gid.unwrap_or(0);
 
-    let mut groups = Vec::new();
+    let mut groups = vec![gid];
     let mut add = |g: u32| {
-        if g != gid && !groups.contains(&g) {
+        if !groups.contains(&g) {
             groups.push(g);
         }
     };
-    if let Some(name) = name {
+    if wanted.policy == SupplementalGroupsPolicy::Merge
+        && let Some(name) = name
+    {
         for g in group(group_file).filter(|g| g.members.contains(&name)) {
             add(g.gid);
         }
@@ -204,12 +224,12 @@ mod tests {
         let nginx = resolve_image("nginx").unwrap();
         assert_eq!(
             (nginx.uid, nginx.gid, nginx.groups.as_slice()),
-            (101, 101, &[33][..])
+            (101, 101, &[101, 33][..])
         );
         let app = resolve_image("app:www").unwrap();
         assert_eq!(
             (app.uid, app.gid, app.groups.as_slice()),
-            (1000, 33, &[29][..])
+            (1000, 33, &[33, 29][..])
         );
         let numeric = resolve_image("1000:5").unwrap();
         assert_eq!((numeric.uid, numeric.gid), (1000, 5));
@@ -232,11 +252,12 @@ mod tests {
             uid: Some(101),
             gid: None,
             username: "",
-            supplemental: &[2000, 33],
+            supplemental: &[2000, 33, 101],
+            policy: SupplementalGroupsPolicy::Merge,
         };
         let user = resolve(&wanted, Some("app"), PASSWD, GROUP).unwrap();
         assert_eq!((user.uid, user.gid), (101, 101));
-        assert_eq!(user.groups, [33, 2000]);
+        assert_eq!(user.groups, [101, 33, 2000]);
 
         let wanted = Wanted {
             uid: Some(5000),
@@ -244,7 +265,8 @@ mod tests {
             ..Wanted::default()
         };
         let user = resolve(&wanted, Some("app:www"), PASSWD, GROUP).unwrap();
-        assert_eq!((user.uid, user.gid, user.groups.len()), (5000, 6000, 0));
+        assert_eq!((user.uid, user.gid), (5000, 6000));
+        assert_eq!(user.groups, [6000]);
 
         let wanted = Wanted {
             username: "app",
@@ -278,6 +300,27 @@ mod tests {
         };
         let user = resolve(&wanted, None, PASSWD, GROUP).unwrap();
         assert_eq!((user.uid, user.gid), (1000, 2000));
+    }
+
+    #[test]
+    fn strict_keeps_primary_name_lookup_and_requested_groups() {
+        let wanted = Wanted {
+            policy: SupplementalGroupsPolicy::Strict,
+            supplemental: &[33, 1234, 33],
+            ..Wanted::default()
+        };
+        let user = resolve(&wanted, Some("app:www"), PASSWD, GROUP).unwrap();
+        assert_eq!((user.uid, user.gid), (1000, 33));
+        assert_eq!(user.groups, [33, 1234]);
+
+        let invalid = Wanted {
+            supplemental: &[i64::from(u32::MAX) + 1],
+            ..wanted
+        };
+        assert_eq!(
+            resolve(&invalid, Some("app:www"), PASSWD, GROUP),
+            Err(UserError::Id(i64::from(u32::MAX) + 1))
+        );
     }
 
     #[test]

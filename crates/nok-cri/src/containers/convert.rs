@@ -15,8 +15,9 @@ use nok_runtime::{capability, seccomp};
 
 pub use super::error::{ConvertError, clean_absolute};
 use super::mounts::{self, Files};
-use super::user::{self, Resolved, Wanted};
+use super::user::{self, Resolved, UserError, Wanted};
 use crate::sandbox::record::{Mode, Record};
+use crate::v1::SupplementalGroupsPolicy;
 use crate::v1::security_profile::ProfileType;
 use crate::v1::{
     ContainerConfig, KeyValue, LinuxContainerResources, LinuxContainerSecurityContext,
@@ -394,6 +395,25 @@ fn cgroups_path(parent: &str, id: &str) -> Option<String> {
     (!parent.is_empty()).then(|| format!("{parent}/{id}"))
 }
 
+pub(super) fn wanted_user(config: &ContainerConfig) -> Result<Wanted<'_>, UserError> {
+    let Some(security) = config
+        .linux
+        .as_ref()
+        .and_then(|linux| linux.security_context.as_ref())
+    else {
+        return Ok(Wanted::default());
+    };
+    let policy = SupplementalGroupsPolicy::try_from(security.supplemental_groups_policy)
+        .map_err(|_| UserError::GroupsPolicy(security.supplemental_groups_policy))?;
+    Ok(Wanted {
+        uid: security.run_as_user.as_ref().map(|value| value.value),
+        gid: security.run_as_group.as_ref().map(|value| value.value),
+        username: &security.run_as_username,
+        supplemental: &security.supplemental_groups,
+        policy,
+    })
+}
+
 /// The runtime configuration of the container in `context` on `prepared`.
 pub fn convert(context: Context<'_>, prepared: &Prepared) -> Result<Converted, ConvertError> {
     let config = context.config;
@@ -418,18 +438,8 @@ pub fn convert(context: Context<'_>, prepared: &Prepared) -> Result<Converted, C
             "working directory {cwd:?} must be an absolute path without .."
         )));
     }
-    let wanted = Wanted {
-        uid: security
-            .and_then(|s| s.run_as_user.as_ref())
-            .map(|v| v.value),
-        gid: security
-            .and_then(|s| s.run_as_group.as_ref())
-            .map(|v| v.value),
-        username: security.map_or("", |s| s.run_as_username.as_str()),
-        supplemental: security.map_or(&[], |s| s.supplemental_groups.as_slice()),
-    };
     let user = user::resolve(
-        &wanted,
+        &wanted_user(config)?,
         prepared.image.user.as_deref(),
         &prepared.passwd,
         &prepared.group,

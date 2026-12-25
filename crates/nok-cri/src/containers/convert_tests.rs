@@ -87,6 +87,30 @@ fn commands_follow_kubelet_rules() {
 }
 
 #[test]
+fn requested_groups_policy_reaches_the_oci_process_and_reported_user() {
+    let sandbox = sandbox(Mode::Pod, Mode::Container);
+    for (policy, expected) in [
+        (SupplementalGroupsPolicy::Merge, vec![1000, 33, 1234]),
+        (SupplementalGroupsPolicy::Strict, vec![1000, 1234]),
+    ] {
+        let config = security(|context| {
+            context.run_as_user = Some(Int64Value { value: 1000 });
+            context.supplemental_groups = vec![1234, 1000, 1234];
+            context.supplemental_groups_policy = policy as i32;
+        });
+        let converted = run(&config, &sandbox).unwrap();
+        assert_eq!((converted.user.uid, converted.user.gid), (1000, 1000));
+        assert_eq!(converted.config.process.user.additional_gids, expected);
+        assert_eq!(converted.user.groups, expected);
+    }
+    let unknown = security(|context| context.supplemental_groups_policy = 42);
+    assert!(matches!(
+        run(&unknown, &sandbox),
+        Err(ConvertError::User(UserError::GroupsPolicy(42)))
+    ));
+}
+
+#[test]
 fn a_plain_container_joins_the_sandbox() {
     let mut config = ContainerConfig {
         envs: vec![KeyValue {
@@ -115,7 +139,8 @@ fn a_plain_container_joins_the_sandbox() {
     assert_eq!(c.process.env, ["PATH=/bin", "MODE=pod"]);
     assert_eq!(c.process.cwd, "/srv");
     assert_eq!((c.process.user.uid, c.process.user.gid), (1000, 1000));
-    assert_eq!(c.process.user.additional_gids, [33]);
+    assert_eq!(c.process.user.additional_gids, [1000, 33]);
+    assert_eq!(c.process.user.additional_gids, converted.user.groups);
     assert_eq!(c.hostname, None);
     assert_eq!(
         c.linux.cgroups_path.as_deref(),
