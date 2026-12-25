@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -10,8 +10,9 @@ use nix::unistd::ForkResult;
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::fs::{Dir, Mode, OFlags, PROC_SUPER_MAGIC};
 use rustix::process::{
-    Pid, PidfdFlags, Signal, WaitOptions, getpid, kill_process, pidfd_open, pidfd_send_signal,
-    setsid, waitpid,
+    Pid, PidfdFlags, Signal, WaitId, WaitIdOptions, WaitOptions, getpgid, getpid, getsid,
+    kill_process, kill_process_group, pidfd_open, pidfd_send_signal, setpgid, setsid, waitid,
+    waitpid,
 };
 
 use crate::exec_sync::{self, Message};
@@ -104,6 +105,8 @@ pub(super) fn run(
             // before advertising our PID. No command runs before Release.
             rustix::stdio::dup2_stdin(&null)?;
             drop(null);
+            // The helper is in a separate group in the same private session.
+            setpgid(None, None)?;
             let pidfd = pidfd_open(getpid(), PidfdFlags::empty())?;
             exec_sync::send(&socket, Message::Register, &[pidfd.as_fd()])?;
             drop(pidfd);
@@ -120,12 +123,22 @@ pub(super) fn run(
             drop(socket);
             drop(null);
             let pid = Pid::from_raw(child.as_raw()).ok_or(io::ErrorKind::InvalidData)?;
-            match wait_command(pid) {
+            let pidfd = match pidfd_open(pid, PidfdFlags::empty()) {
+                Ok(fd) => fd,
+                Err(error) => {
+                    // No wait has consumed this fresh fork result. Keep the
+                    // direct setup cleanup even if we cannot allocate a pidfd.
+                    if owns_command(WaitId::Pid(pid)) && kill_process(pid, Signal::KILL).is_ok() {
+                        let _ = wait_command_exit(pid);
+                    }
+                    return Err(error.into());
+                }
+            };
+            match wait_command(pid, pidfd.as_fd()) {
                 Ok(code) => Ok(code),
                 Err(error) => {
-                    // Until wait succeeds this exact PID is our direct child.
-                    // A setup failure must not leave the child at the gate.
-                    if kill_process(pid, Signal::KILL).is_ok() {
+                    // Failure cleanup may only signal the exact child.
+                    if pidfd_send_signal(&pidfd, Signal::KILL).is_ok() {
                         let _ = wait_command_exit(pid);
                     }
                     Err(error)
@@ -135,8 +148,7 @@ pub(super) fn run(
     }
 }
 
-fn wait_command(pid: Pid) -> io::Result<i32> {
-    let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
+fn wait_command(pid: Pid, pidfd: BorrowedFd<'_>) -> io::Result<i32> {
     let stdin = io::stdin();
     let mut fds = [
         PollFd::new(&pidfd, PollFlags::IN),
@@ -153,13 +165,40 @@ fn wait_command(pid: Pid) -> io::Result<i32> {
             break;
         }
         if !fds[1].revents().is_empty() {
-            match pidfd_send_signal(&pidfd, Signal::KILL) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => break,
-                Err(error) => return Err(error.into()),
-            }
+            cancel_command(pid, pidfd)?;
+            break;
         }
     }
     wait_command_exit(pid)
+}
+
+fn cancel_command(pid: Pid, pidfd: BorrowedFd<'_>) -> io::Result<()> {
+    // A successful non-consuming wait proves this is still our child. Its
+    // unreaped PID reserves the group number until we finish signalling, and
+    // the private session excludes other requests from joining that group.
+    if owns_command(WaitId::PidFd(pidfd))
+        && getsid(Some(pid)) == Ok(getpid())
+        && getpgid(Some(pid)) == Ok(pid)
+    {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+
+    // Group membership can change after the check, and a successful group
+    // signal need not reach every member. Always address the child directly.
+    match pidfd_send_signal(pidfd, Signal::KILL) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn owns_command(target: WaitId<'_>) -> bool {
+    let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    loop {
+        match waitid(target.clone(), options) {
+            Err(rustix::io::Errno::INTR) => {}
+            result => return result.is_ok(),
+        }
+    }
 }
 
 fn wait_command_exit(pid: Pid) -> io::Result<i32> {
@@ -175,3 +214,7 @@ fn wait_command_exit(pid: Pid) -> io::Result<i32> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "supervised_tests.rs"]
+mod tests;
