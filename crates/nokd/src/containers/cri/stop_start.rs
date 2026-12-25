@@ -1,5 +1,6 @@
 //! A just-started PID namespace init can ignore TERM until it catches or blocks
-//! the signal. Give it a bounded chance to get there before the first send.
+//! the signal. A thread-local mask only describes the whole target when it has
+//! a single thread.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -115,30 +116,70 @@ fn term_ready(status: &[u8], host_pid: u32) -> Option<bool> {
         return None;
     }
     let mask = |key| u64::from_str_radix(field(key)?.trim(), 16).ok();
-    Some((mask("SigCgt:")? | mask("SigBlk:")?) & TERM_BIT != 0)
+    if mask("SigCgt:")? & TERM_BIT != 0 {
+        return Some(true);
+    }
+    match field("Threads:")?.trim().parse::<u32>().ok()? {
+        0 => None,
+        1 => Some(mask("SigBlk:")? & TERM_BIT != 0),
+        _ => Some(false),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn status(pids: &str, caught: &str, blocked: &str) -> Vec<u8> {
-        format!("NSpid:\t{pids}\nSigCgt:\t{caught}\nSigBlk:\t{blocked}\n").into_bytes()
+    fn status(pids: &str, threads: &str, caught: &str, blocked: &str) -> Vec<u8> {
+        format!("NSpid:\t{pids}\nThreads:\t{threads}\nSigCgt:\t{caught}\nSigBlk:\t{blocked}\n")
+            .into_bytes()
     }
 
     #[test]
-    fn term_caught_or_blocked_by_the_namespace_init_is_ready() {
-        assert_eq!(term_ready(&status("60 1", "0440", "0"), 60), Some(false));
-        assert_eq!(term_ready(&status("60 1", "4440", "0"), 60), Some(true));
-        assert_eq!(term_ready(&status("60 7 1", "0", "4000"), 60), Some(true));
+    fn process_wide_term_handler_is_ready_for_any_thread_count() {
+        assert_eq!(
+            term_ready(&status("60 1", "1", "4440", "0"), 60),
+            Some(true)
+        );
+        assert_eq!(
+            term_ready(&status("60 1", "4", "4440", "0"), 60),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn blocked_term_is_ready_only_with_one_thread() {
+        assert_eq!(
+            term_ready(&status("60 1", "1", "0440", "0"), 60),
+            Some(false)
+        );
+        assert_eq!(
+            term_ready(&status("60 7 1", "1", "0", "4000"), 60),
+            Some(true)
+        );
+        assert_eq!(
+            term_ready(&status("60 7 1", "2", "0", "4000"), 60),
+            Some(false)
+        );
     }
 
     #[test]
     fn unverified_or_non_init_targets_do_not_wait() {
         for pids in ["60", "60 2", "61 1", "1"] {
-            assert_eq!(term_ready(&status(pids, "0", "0"), 60), None);
+            assert_eq!(term_ready(&status(pids, "1", "0", "0"), 60), None);
         }
-        assert_eq!(term_ready(&status("60 1", "?", "0"), 60), None);
-        assert_eq!(term_ready(b"NSpid: 60 1\nSigCgt: 0\n", 60), None);
+    }
+
+    #[test]
+    fn malformed_or_missing_mask_and_thread_fields_cannot_make_blocked_term_ready() {
+        for threads in ["0", "?", "1 extra", ""] {
+            assert_eq!(term_ready(&status("60 1", threads, "0", "4000"), 60), None);
+        }
+        assert_eq!(term_ready(&status("60 1", "1", "?", "4000"), 60), None);
+        assert_eq!(term_ready(&status("60 1", "1", "0", "?"), 60), None);
+        assert_eq!(
+            term_ready(b"NSpid: 60 1\nSigCgt: 0\nSigBlk: 4000\n", 60),
+            None
+        );
     }
 }
