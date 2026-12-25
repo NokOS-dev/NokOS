@@ -253,10 +253,10 @@ impl Containers {
 
     /// The helper command that runs `cmd` in running container `id`
     /// (`Exec`, `ExecSync`).
-    pub fn exec_command(
+    pub async fn exec_command(
         &self,
         id: &str,
-        cmd: &[String],
+        cmd: Vec<String>,
         tty: bool,
     ) -> Result<std::process::Command, Status> {
         let id = self.resolve(id)?;
@@ -264,7 +264,8 @@ impl Containers {
             return Err(Status::invalid_argument("no command"));
         }
         self.require_started(&id)?;
-        self.backend.exec(&id, cmd, tty).map_err(backend_status)
+        let backend = Arc::clone(&self.backend);
+        blocking(move || backend.exec(&id, &cmd, tty).map_err(backend_status)).await
     }
 
     /// Fails unless container `id` (a full ID) was started and runs.

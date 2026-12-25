@@ -221,10 +221,17 @@ where
                         return;
                     }
                 };
-            let code = match streaming
-                .containers
-                .exec_command(&r.container_id, &r.cmd, r.tty)
-            {
+            let Some(prepared) = exec::prepare(
+                &mut new,
+                streaming
+                    .containers
+                    .exec_command(&r.container_id, r.cmd, r.tty),
+            )
+            .await
+            else {
+                return;
+            };
+            let code = match prepared {
                 Ok(command) => exec::run(&tx, &mut new, &mut streams, command, r.tty).await,
                 Err(status) => Err(status.message().to_owned()),
             };

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::process::Command;
 
 use tokio::io::{DuplexStream, duplex};
+use tokio::sync::oneshot;
 
 use super::super::remotecommand::{self, Wanted};
 use super::super::spdy::{self, test_client::Client, test_client::Got};
@@ -66,17 +67,59 @@ async fn pipes_carry_input_output_and_the_exit_code() {
 }
 
 #[tokio::test]
+async fn disconnect_cancels_command_preparation() {
+    let (streams, mut new) = mpsc::channel(1);
+    let (entered, started) = oneshot::channel();
+    let (release, pending) = oneshot::channel();
+    let session = tokio::spawn(async move {
+        prepare(&mut new, async {
+            entered.send(()).unwrap();
+            pending.await.unwrap();
+            Ok(sh("exit 0"))
+        })
+        .await
+    });
+    started.await.unwrap();
+    drop(streams);
+    let prepared = tokio::time::timeout(Duration::from_secs(1), session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(prepared.is_none());
+    assert!(release.send(()).is_err());
+}
+
+#[test]
+fn closed_session_prevents_spawn() {
+    let (streams, new) = mpsc::channel(1);
+    drop(streams);
+    let mut command = tokio::process::Command::new("/nonexistent/nok-cri-exec");
+    assert_eq!(
+        spawn(&mut command, &new).unwrap_err(),
+        "the connection closed"
+    );
+}
+
+#[tokio::test]
 async fn a_client_that_goes_away_ends_the_command() {
     let wanted = Wanted {
         stdin: false,
         stderr: false,
         ..PIPES
     };
-    let (mut client, server) = serve(sh("exec sleep 30"), wanted);
+    let (mut client, server) = serve(sh("echo ready; exec sleep 30"), wanted);
     client.open(1, &[("streamtype", "error")], false).await;
     client.open(3, &[("streamtype", "stdout")], false).await;
-    client.next().await;
-    client.next().await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(frame) = client.next().await {
+            if matches!(frame, Got::Data(3, data, _) if data == b"ready\n") {
+                return;
+            }
+        }
+        panic!("the command did not start");
+    })
+    .await
+    .unwrap();
     client.close().await;
     let code = tokio::time::timeout(Duration::from_secs(10), server)
         .await

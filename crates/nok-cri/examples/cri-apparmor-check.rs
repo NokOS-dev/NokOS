@@ -36,6 +36,7 @@ mod linux {
     use std::collections::VecDeque;
     use std::fs;
     use std::io::{self, Read, Seek, SeekFrom};
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use std::time::{Duration, Instant};
@@ -43,7 +44,9 @@ mod linux {
     use nok_cri::v1::security_profile::ProfileType;
     use nok_cri::v1::*;
     use prost::Message;
-    use rustix::process::{Signal, getppid, kill_process};
+    use rustix::process::{
+        Pid, PidfdFlags, Signal, getppid, kill_process, pidfd_open, pidfd_send_signal,
+    };
     use tonic::client::Grpc;
     use tonic::codegen::http::uri::PathAndQuery;
     use tonic::transport::{Channel, Endpoint};
@@ -160,6 +163,19 @@ mod linux {
         Ok(())
     }
 
+    async fn stop(client: &mut Grpc<Channel>, id: &str) -> Result<()> {
+        let _: StopContainerResponse = rpc(
+            client,
+            "/runtime.v1.RuntimeService/StopContainer",
+            StopContainerRequest {
+                container_id: id.to_owned(),
+                timeout: 0,
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn remove(client: &mut Grpc<Channel>, id: &str) -> Result<()> {
         let _: RemoveContainerResponse = rpc(
             client,
@@ -230,6 +246,59 @@ mod linux {
             },
         )
         .await
+    }
+
+    // Pause only this guest fixture's init while it still holds the Start FIFO.
+    async fn pause_init(id: &str) -> Result<OwnedFd> {
+        let state = nok_runtime::state::decode(&fs::read(format!(
+            "{}/{id}.json",
+            nok_runtime::state::DIR
+        ))?)?;
+        let pid = Pid::from_raw(i32::try_from(state.pid)?).ok_or("invalid fixture PID")?;
+        let pidfd = pidfd_open(pid, PidfdFlags::empty())?;
+        assert_eq!(
+            nok_common::proc_stat::read_start_time(state.pid),
+            Some(state.start_time)
+        );
+        pidfd_send_signal(&pidfd, Signal::STOP)?;
+        let status = format!("/proc/{pid}/status");
+        loop {
+            if fs::read_to_string(&status)?
+                .lines()
+                .any(|line| line.starts_with("State:\tT"))
+            {
+                return Ok(pidfd);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn verify_wrong_profile(client: &mut Grpc<Channel>, id: &str) -> Result<()> {
+        // Make the saved expectation disagree with the running fixture's label.
+        // Both profiles are approved and the kernel policy stays loaded.
+        let path = Path::new(nok_runtime::STATE_DIR)
+            .join(id)
+            .join("config.json");
+        let original = fs::read(&path)?;
+        let mut config: nok_runtime::config::Config = serde_json::from_slice(&original)?;
+        let Some(nok_runtime::apparmor::AppArmor::Profile { name, .. }) =
+            &mut config.process.apparmor
+        else {
+            return Err("expected an AppArmor profile in the fixture config".into());
+        };
+        assert_eq!(name, AUDIT);
+        *name = DENY.into();
+        nok_common::fs::write_atomic_private(&path, &serde_json::to_vec(&config)?)?;
+        let result = exec(client, id).await;
+        nok_common::fs::write_atomic_private(&path, &original)?;
+        assert!(result.is_err_and(|e| {
+            e.code() == tonic::Code::FailedPrecondition
+                && e.message()
+                    .contains(&format!("expected enforced AppArmor profile {DENY:?}"))
+                && e.message()
+                    .contains(&format!("kernel returned \"{AUDIT} (enforce)"))
+        }));
+        Ok(())
     }
 
     fn audit_log() -> Result<fs::File> {
@@ -510,6 +579,35 @@ mod linux {
             remove(&mut client, &id).await?;
         }
 
+        let stalled = pod
+            .create(
+                &mut client,
+                "stalled",
+                LinuxContainerSecurityContext::default(),
+                "apparmor-wait",
+                vec![],
+            )
+            .await?
+            .container_id;
+        pause_init(&stalled).await?;
+        start(&mut client, &stalled).await?;
+        let requested = Instant::now();
+        let result =
+            tokio::time::timeout(Duration::from_secs(1), exec(&mut client, &stalled)).await?;
+        assert!(
+            result.as_ref().is_err_and(|e| {
+                e.code() == tonic::Code::FailedPrecondition
+                    && e.message().contains("kernel returned \"unconfined")
+            }),
+            "{result:?}"
+        );
+        assert!(
+            requested.elapsed() >= Duration::from_millis(125),
+            "ExecSync rejected the paused init without waiting for its transition"
+        );
+        stop(&mut client, &stalled).await?;
+        remove(&mut client, &stalled).await?;
+
         let id = pod
             .create(
                 &mut client,
@@ -520,16 +618,30 @@ mod linux {
             )
             .await?
             .container_id;
+        let paused = pause_init(&id).await?;
         start(&mut client, &id).await?;
+        let first = {
+            let mut early = std::pin::pin!(exec(&mut client, &id));
+            if let Ok(result) =
+                tokio::time::timeout(Duration::from_millis(40), early.as_mut()).await
+            {
+                return Err(format!(
+                    "ExecSync completed before the AppArmor transition: {result:?}"
+                )
+                .into());
+            }
+            pidfd_send_signal(&paused, Signal::CONT)?;
+            early.await?
+        };
         wait_log(
             "recovery",
             &format!("apparmor-probe: {AUDIT} (enforce) allowed"),
         )
         .await?;
         let label = format!("apparmor-probe: {AUDIT} (enforce) allowed");
-        let first = exec(&mut client, &id).await?;
         assert_eq!(first.exit_code, 0);
         assert!(String::from_utf8(first.stdout)?.contains(&label));
+        verify_wrong_profile(&mut client, &id).await?;
         println!("cri-apparmor: profile requests and kernel enforcement ok");
 
         let parent = getppid().ok_or("test has no nokd parent")?;
@@ -544,7 +656,10 @@ mod linux {
 
         tools::remove(AUDIT)?;
         let result = exec(&mut client, &id).await;
-        assert!(result.is_err_and(|error| error.message().contains("not loaded in enforce mode")));
+        assert!(result.is_err_and(|error| {
+            error.code() == tonic::Code::FailedPrecondition
+                && error.message().contains("not loaded in enforce mode")
+        }));
         let result = pod
             .create(
                 &mut client,
@@ -555,15 +670,7 @@ mod linux {
             )
             .await;
         assert!(result.is_err_and(|error| error.message().contains("not loaded in enforce mode")));
-        let _: StopContainerResponse = rpc(
-            &mut client,
-            "/runtime.v1.RuntimeService/StopContainer",
-            StopContainerRequest {
-                container_id: id.clone(),
-                timeout: 0,
-            },
-        )
-        .await?;
+        stop(&mut client, &id).await?;
         remove(&mut client, &id).await?;
         let _: RemovePodSandboxResponse = rpc(
             &mut client,

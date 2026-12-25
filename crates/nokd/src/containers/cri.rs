@@ -95,16 +95,27 @@ impl Cri {
     }
 }
 
+fn approved_apparmor(
+    runtime: &Runtime,
+    container: &Container,
+    policy: &Policy,
+) -> Result<Option<String>, BackendError> {
+    let profile = runtime
+        .apparmor(container)
+        .map_err(|e| run_error(container.id(), e))?;
+    policy.verify(profile.as_ref())?;
+    Ok(match profile {
+        Some(AppArmor::Profile { name, .. }) => Some(name),
+        _ => None,
+    })
+}
+
 pub(super) fn verify_apparmor(
     runtime: &Runtime,
     container: &Container,
     policy: &Policy,
 ) -> Result<(), BackendError> {
-    let profile = runtime
-        .apparmor(container)
-        .map_err(|e| run_error(container.id(), e))?;
-    policy.verify(profile.as_ref())?;
-    if let Some(AppArmor::Profile { name, .. }) = profile
+    if let Some(name) = approved_apparmor(runtime, container, policy)?
         && runtime.status(container) == Status::Running
     {
         runtime
@@ -349,16 +360,41 @@ impl Backend for Cri {
     }
 
     fn exec(&self, id: &str, cmd: &[String], tty: bool) -> Result<Command, BackendError> {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(10);
         let node = &self.0;
-        let table = lock(&node.table);
-        let entry = table
-            .get(id)
-            .filter(|e| e.cri)
-            .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
-        verify_apparmor(&node.runtime, &entry.container, &self.1)?;
-        node.runtime
-            .exec_command(&entry.container, cmd, tty)
-            .map_err(|e| run_error(id, e))
+        let mut target = None;
+        loop {
+            let remaining = {
+                let table = lock(&node.table);
+                let container = &table
+                    .get(id)
+                    .filter(|e| e.cri)
+                    .ok_or_else(|| BackendError::NotFound(id.to_owned()))?
+                    .container;
+                let identity = (container.pid(), container.start_time());
+                if *target.get_or_insert(identity) != identity {
+                    return Err(BackendError::Precondition(format!(
+                        "container {id} changed during exec setup"
+                    )));
+                }
+                let remaining = match approved_apparmor(&node.runtime, container, &self.1)? {
+                    Some(name) if node.runtime.status(container) == Status::Running => node
+                        .runtime
+                        .exec_apparmor_wait(container, &name)
+                        .map_err(|e| BackendError::Precondition(e.to_string()))?,
+                    _ => None,
+                };
+                let Some(remaining) = remaining else {
+                    return node
+                        .runtime
+                        .exec_command(container, cmd, tty)
+                        .map_err(|e| run_error(id, e));
+                };
+                remaining
+            };
+            // Stop and the exit watcher can take the table while init approaches exec.
+            std::thread::sleep(remaining.min(RETRY_INTERVAL));
+        }
     }
 
     fn stdin(&self, id: &str) -> Option<OwnedFd> {
