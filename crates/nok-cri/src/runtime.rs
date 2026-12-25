@@ -568,7 +568,7 @@ fn status(network_ready: bool) -> StatusResponse {
             }),
         }],
         features: Some(RuntimeFeatures {
-            supplemental_groups_policy: false,
+            supplemental_groups_policy: true,
             user_namespaces_host_network: false,
             mount_options: false,
         }),
