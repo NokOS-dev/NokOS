@@ -284,6 +284,11 @@ fn become_nokd(helper: Option<&str>, args: &[&str]) -> ! {
     if helper == Some("cri-stats-check") {
         command.env("NOK_LOG", "info,nokd::containers::cri::stop_start=debug");
     }
+    if helper == Some("critest") {
+        command
+            .env("NOK_CRITEST_EXEC_TIMEOUT_TRACE", "1")
+            .env("NOK_LOG", "info,cri_exec_timeout=debug");
+    }
     for (flag, file) in [
         ("--ca", "ca.crt"),
         ("--cert", "node.crt"),
