@@ -18,7 +18,7 @@ use nok_image::config::parse_config;
 use nok_image::snapshot::Snapshotter;
 use nok_image::store::read_blob;
 use nok_runtime::apparmor::AppArmor;
-use nok_runtime::config::{Config, Resources};
+use nok_runtime::config::{Config, NamespaceType, Resources};
 use nok_runtime::{Container, Error as RunError, Runtime, Status, Stdio};
 use rustix::fs::{Mode, OFlags, ResolveFlags};
 use rustix::process::Signal;
@@ -28,12 +28,21 @@ use crate::apparmor::Policy;
 use super::logs;
 use super::node::{Entry, Node, lock};
 
+mod stop_start;
+use stop_start::RecentTerm;
+
 /// How long a killed container may take to be reaped before it is deleted.
 const REAP_WAIT: Duration = Duration::from_secs(10);
 
 /// The node, as nok-cri's backend.
 #[derive(Debug)]
 pub struct Cri(Arc<Node>, Policy);
+
+#[derive(Debug)]
+pub(super) enum LocalPidInit {
+    Created,
+    Started(Instant),
+}
 
 fn failed(context: &str) -> impl FnOnce(String) -> BackendError + '_ {
     move |e| BackendError::Failed(format!("{context}: {e}"))
@@ -232,6 +241,12 @@ impl Backend for Cri {
                 container,
                 record: None,
                 cri: true,
+                local_pid_init: config
+                    .linux
+                    .namespaces
+                    .iter()
+                    .any(|ns| ns.typ == NamespaceType::Pid && ns.path.is_none())
+                    .then_some(LocalPidInit::Created),
                 log,
             },
         );
@@ -251,7 +266,11 @@ impl Backend for Cri {
             .ok_or_else(|| BackendError::NotFound(id.to_owned()))?;
         node.runtime
             .start(&mut entry.container)
-            .map_err(|e| run_error(id, e))
+            .map_err(|e| run_error(id, e))?;
+        if matches!(entry.local_pid_init, Some(LocalPidInit::Created)) {
+            entry.local_pid_init = Some(LocalPidInit::Started(Instant::now()));
+        }
+        Ok(())
     }
 
     fn signal(&self, id: &str, signal: i32) -> Result<(), BackendError> {
@@ -266,9 +285,21 @@ impl Backend for Cri {
         if node.runtime.status(&entry.container) == Status::Stopped {
             return Ok(());
         }
+        if let Some(target) = RecentTerm::capture(entry, signal) {
+            drop(table);
+            return target.send().map_err(|source| {
+                run_error(
+                    id,
+                    RunError::Io {
+                        context: "pidfd_send_signal".into(),
+                        source: source.into(),
+                    },
+                )
+            });
+        }
         match node.runtime.kill(&entry.container, signal) {
             Ok(()) | Err(RunError::Ended(_)) => Ok(()),
-            Err(e) => Err(run_error(id, e)),
+            Err(error) => Err(run_error(id, error)),
         }
     }
 
