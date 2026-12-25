@@ -9,12 +9,11 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use bytes::Bytes;
+use rustix::process::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-#[cfg(target_os = "linux")]
-use tracing::Instrument;
 
 use super::remotecommand::{Size, Streams, sizes};
 use super::spdy::{Incoming, Sender};
@@ -53,28 +52,27 @@ fn code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+pub(crate) type TerminationAttempt = (Pid, rustix::io::Result<Pid>, rustix::io::Result<()>);
+
 /// Kills the helper and its command: SIGKILL to the process group the
 /// helper leads (in a new group with pipes, its own session with a tty).
 /// Only the helper if it leads none, so a stray group is never hit.
-fn terminate(child: &Child) {
-    use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
+fn terminate(child: &Child) -> Option<TerminationAttempt> {
+    use rustix::process::{Signal, getpgid, kill_process, kill_process_group};
     let pid = child
         .id()
         .and_then(|id| i32::try_from(id).ok())
-        .and_then(Pid::from_raw);
-    if let Some(pid) = pid {
-        let pgid = getpgid(Some(pid));
-        let result = if pgid == Ok(pid) {
-            kill_process_group(pid, Signal::KILL)
-        } else {
-            kill_process(pid, Signal::KILL)
-        };
-        if timeout_fixture() {
-            tracing::debug!(target: "cri_exec_timeout", %pid, ?pgid, ?result, "helper SIGKILL");
-        }
-    }
+        .and_then(Pid::from_raw)?;
+    let pgid = getpgid(Some(pid));
+    let result = if pgid == Ok(pid) {
+        kill_process_group(pid, Signal::KILL)
+    } else {
+        kill_process(pid, Signal::KILL)
+    };
+    Some((pid, pgid, result))
 }
 
+#[cfg(target_os = "linux")]
 fn timeout_fixture() -> bool {
     tracing::Span::current()
         .metadata()
@@ -85,7 +83,9 @@ fn timeout_fixture() -> bool {
 async fn wait_or_hang_up(child: &mut Child, new: &mut mpsc::Receiver<Incoming>) -> io::Result<i32> {
     tokio::select! {
         status = child.wait() => return status.map(code),
-        () = session_ended(new) => terminate(child),
+        () = session_ended(new) => {
+            let _ = terminate(child);
+        },
     }
     child.wait().await.map(code)
 }
@@ -349,29 +349,20 @@ pub async fn run_sync(
             Ok(status) => status,
             Err(_) => {
                 #[cfg(target_os = "linux")]
-                let probe = child.id().filter(|_| timeout_fixture()).map(|pid| {
-                    let probe = crate::exec_timeout_diagnostics::ExecTimeout::capture(pid);
-                    probe.snapshot("before helper SIGKILL");
-                    probe
-                });
-                terminate(&child);
-                let waited = child.wait().await;
-                if timeout_fixture() {
-                    tracing::debug!(target: "cri_exec_timeout", ?waited, "helper wait returned");
-                }
+                let probe = child
+                    .id()
+                    .filter(|_| timeout_fixture())
+                    .map(crate::exec_timeout_diagnostics::ExecTimeout::capture);
                 #[cfg(target_os = "linux")]
-                if let Some(probe) = probe {
-                    probe.snapshot("after helper wait");
-                    tokio::spawn(
-                        async move {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            probe.snapshot("after helper wait + 100 ms");
-                            tokio::time::sleep(Duration::from_secs(10)).await;
-                            probe.snapshot("after helper wait + 10.1 s");
-                        }
-                        .in_current_span(),
-                    );
+                let signal_started_at = probe.as_ref().map(|_| tokio::time::Instant::now());
+                let signal = terminate(&child);
+                let waited = child.wait().await;
+                #[cfg(target_os = "linux")]
+                if let Some((probe, signal_started_at)) = probe.zip(signal_started_at) {
+                    probe.after_wait(signal_started_at, signal, waited);
                 }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (signal, waited);
                 return Err(SyncError::Timeout(limit));
             }
         },
