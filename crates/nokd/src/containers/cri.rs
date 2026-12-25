@@ -134,6 +134,47 @@ pub(super) fn verify_apparmor(
     Ok(())
 }
 
+impl Cri {
+    fn prepare_exec(
+        &self,
+        id: &str,
+        prepare: impl FnOnce(&Runtime, &Container) -> Result<Command, nok_runtime::Error>,
+    ) -> Result<Command, BackendError> {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(10);
+        let node = &self.0;
+        let mut target = None;
+        loop {
+            let remaining = {
+                let table = lock(&node.table);
+                let container = &table
+                    .get(id)
+                    .filter(|e| e.cri)
+                    .ok_or_else(|| BackendError::NotFound(id.to_owned()))?
+                    .container;
+                let identity = (container.pid(), container.start_time());
+                if *target.get_or_insert(identity) != identity {
+                    return Err(BackendError::Precondition(format!(
+                        "container {id} changed during exec setup"
+                    )));
+                }
+                let remaining = match approved_apparmor(&node.runtime, container, &self.1)? {
+                    Some(name) if node.runtime.status(container) == Status::Running => node
+                        .runtime
+                        .exec_apparmor_wait(container, &name)
+                        .map_err(|e| BackendError::Precondition(e.to_string()))?,
+                    _ => None,
+                };
+                let Some(remaining) = remaining else {
+                    return prepare(&node.runtime, container).map_err(|e| run_error(id, e));
+                };
+                remaining
+            };
+            // Stop and the exit watcher can take the table while init approaches exec.
+            std::thread::sleep(remaining.min(RETRY_INTERVAL));
+        }
+    }
+}
+
 impl Backend for Cri {
     fn apparmor(&self, profile: Profile) -> Result<Option<AppArmor>, BackendError> {
         self.1.select(profile)
@@ -391,41 +432,15 @@ impl Backend for Cri {
     }
 
     fn exec(&self, id: &str, cmd: &[String], tty: bool) -> Result<Command, BackendError> {
-        const RETRY_INTERVAL: Duration = Duration::from_millis(10);
-        let node = &self.0;
-        let mut target = None;
-        loop {
-            let remaining = {
-                let table = lock(&node.table);
-                let container = &table
-                    .get(id)
-                    .filter(|e| e.cri)
-                    .ok_or_else(|| BackendError::NotFound(id.to_owned()))?
-                    .container;
-                let identity = (container.pid(), container.start_time());
-                if *target.get_or_insert(identity) != identity {
-                    return Err(BackendError::Precondition(format!(
-                        "container {id} changed during exec setup"
-                    )));
-                }
-                let remaining = match approved_apparmor(&node.runtime, container, &self.1)? {
-                    Some(name) if node.runtime.status(container) == Status::Running => node
-                        .runtime
-                        .exec_apparmor_wait(container, &name)
-                        .map_err(|e| BackendError::Precondition(e.to_string()))?,
-                    _ => None,
-                };
-                let Some(remaining) = remaining else {
-                    return node
-                        .runtime
-                        .exec_command(container, cmd, tty)
-                        .map_err(|e| run_error(id, e));
-                };
-                remaining
-            };
-            // Stop and the exit watcher can take the table while init approaches exec.
-            std::thread::sleep(remaining.min(RETRY_INTERVAL));
-        }
+        self.prepare_exec(id, |runtime, container| {
+            runtime.exec_command(container, cmd, tty)
+        })
+    }
+
+    fn exec_sync(&self, id: &str, cmd: &[String]) -> Result<Command, BackendError> {
+        self.prepare_exec(id, |runtime, container| {
+            runtime.exec_sync_command(container, cmd)
+        })
     }
 
     fn stdin(&self, id: &str) -> Option<OwnedFd> {

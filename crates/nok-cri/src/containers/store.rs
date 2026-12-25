@@ -259,13 +259,29 @@ impl Containers {
         cmd: Vec<String>,
         tty: bool,
     ) -> Result<std::process::Command, Status> {
+        let id = self.exec_target(id, &cmd)?;
+        let backend = Arc::clone(&self.backend);
+        blocking(move || backend.exec(&id, &cmd, tty).map_err(backend_status)).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn exec_sync_command(
+        &self,
+        id: &str,
+        cmd: Vec<String>,
+    ) -> Result<std::process::Command, Status> {
+        let id = self.exec_target(id, &cmd)?;
+        let backend = Arc::clone(&self.backend);
+        blocking(move || backend.exec_sync(&id, &cmd).map_err(backend_status)).await
+    }
+
+    fn exec_target(&self, id: &str, cmd: &[String]) -> Result<String, Status> {
         let id = self.resolve(id)?;
         if cmd.is_empty() {
             return Err(Status::invalid_argument("no command"));
         }
         self.require_started(&id)?;
-        let backend = Arc::clone(&self.backend);
-        blocking(move || backend.exec(&id, &cmd, tty).map_err(backend_status)).await
+        Ok(id)
     }
 
     /// Fails unless container `id` (a full ID) was started and runs.

@@ -101,6 +101,15 @@ pub trait Backend: Send + Sync + 'static {
         Err(BackendError::NotFound(id.to_owned()))
     }
 
+    /// Prepares the supervised Linux ExecSync helper. Backends must explicitly
+    /// implement the private control protocol before receiving its socket.
+    #[cfg(target_os = "linux")]
+    fn exec_sync(&self, _id: &str, _cmd: &[String]) -> Result<Command, BackendError> {
+        Err(BackendError::NotSupported(
+            "supervised ExecSync is unavailable".to_owned(),
+        ))
+    }
+
     /// A writer of container `id`'s standard input (`Attach`); `None` if it
     /// has none or it was closed.
     fn stdin(&self, id: &str) -> Option<OwnedFd> {
