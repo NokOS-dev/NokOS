@@ -40,6 +40,10 @@ mod exec;
 mod pod_init;
 
 #[cfg(target_os = "linux")]
+#[path = "vm-check/stop_start.rs"]
+mod stop_start;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
     use std::io::{self, BufRead, Read, Write};
@@ -172,6 +176,10 @@ mod linux {
             + report("exit code", exit_code(&runtime))
             + report("stdin", stdin(&runtime))
             + report("stop", stop(&runtime))
+            + report(
+                "stop after start",
+                super::stop_start::check(&runtime).map_err(|e| e.to_string()),
+            )
             + report("kill before start", kill_before_start(&runtime))
             + report("setup error", setup_error(&runtime))
             + report("exists", exists(&runtime))
@@ -1050,6 +1058,13 @@ mod linux {
                 std::thread::sleep(Duration::from_secs(60));
                 0
             }
+            "stop-start" => match super::stop_start::payload() {
+                Ok(code) => code,
+                Err(error) => {
+                    eprintln!("stop-start payload: {error}");
+                    1
+                }
+            },
             "reopen-log" => {
                 for (number, label) in ["before", "failed", "after", "recovered"]
                     .iter()

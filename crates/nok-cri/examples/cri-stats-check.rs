@@ -18,7 +18,7 @@ mod reopen;
 #[cfg(target_os = "linux")]
 mod linux {
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use nok_cri::v1::*;
     use nok_runtime::cgroup::{Stats, read_stats};
@@ -459,15 +459,7 @@ mod linux {
         check_list_pods(client, pod, &sandbox, &id, image).await?;
         check_update(client, &id, &cgroup).await?;
 
-        let _: StopContainerResponse = rpc(
-            client,
-            "/runtime.v1.RuntimeService/StopContainer",
-            StopContainerRequest {
-                container_id: id.clone(),
-                timeout: 0,
-            },
-        )
-        .await?;
+        check_stop_grace(client, &id).await?;
         let stopped_update = update(client, &id, LinuxContainerResources::default()).await;
         if !matches!(&stopped_update, Err(e) if e.code() == tonic::Code::FailedPrecondition) {
             return Err(format!("expected stopped update failure: {stopped_update:?}").into());
@@ -514,6 +506,57 @@ mod linux {
             }
         }
         println!("cri-stats: PodSandboxStats ok");
+        Ok(())
+    }
+
+    async fn check_stop_grace(client: &mut Grpc<Channel>, id: &str) -> Result<()> {
+        // The sleeper is PID 1 and does not receive TERM. Check the actual
+        // CRI force path with a short grace and the client's independent timeout.
+        let grace = Duration::from_secs(1);
+        let start = Instant::now();
+        let _: StopContainerResponse = rpc(
+            client,
+            "/runtime.v1.RuntimeService/StopContainer",
+            StopContainerRequest {
+                container_id: id.into(),
+                timeout: 1,
+            },
+        )
+        .await?;
+        let elapsed = start.elapsed();
+        let status = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let response: ContainerStatusResponse = rpc(
+                    client,
+                    "/runtime.v1.RuntimeService/ContainerStatus",
+                    ContainerStatusRequest {
+                        container_id: id.into(),
+                        verbose: false,
+                    },
+                )
+                .await?;
+                let status = response.status.ok_or("missing container status")?;
+                if status.state() == ContainerState::ContainerExited {
+                    return Ok::<_, Box<dyn std::error::Error>>(status);
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await??;
+        let signal_kill_exit = 128 + 9;
+        if elapsed < grace || status.exit_code != signal_kill_exit || status.finished_at <= 0 {
+            return Err(format!(
+                "StopContainer id={id} grace={grace:?} reply={elapsed:?} status={status:?}"
+            )
+            .into());
+        }
+        println!(
+            "cri-stats: StopContainer grace ok id={id} grace_ms={} reply_ms={} recorded_exit={} finished_at={}",
+            grace.as_millis(),
+            elapsed.as_millis(),
+            status.exit_code,
+            status.finished_at,
+        );
         Ok(())
     }
 
