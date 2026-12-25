@@ -38,7 +38,7 @@ pub(super) fn wait() -> io::Result<()> {
     let mut byte = [0];
     match rustix::io::read(&socket, &mut byte) {
         Ok(0) => Err(io::ErrorKind::ConnectionAborted.into()),
-        Ok(_) if byte == [b'G'] => Ok(()),
+        Ok(_) if byte == *b"G" => Ok(()),
         Ok(_) => Err(io::ErrorKind::InvalidData.into()),
         Err(error) => Err(error.into()),
     }
