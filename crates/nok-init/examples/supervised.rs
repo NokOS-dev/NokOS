@@ -281,6 +281,9 @@ fn become_nokd(helper: Option<&str>, args: &[&str]) -> ! {
             .expect("helper process");
     }
     let mut command = Command::new("/usr/bin/nokd-real");
+    if helper == Some("cri-stats-check") {
+        command.env("NOK_LOG", "info,nokd::containers::cri::stop_start=debug");
+    }
     for (flag, file) in [
         ("--ca", "ca.crt"),
         ("--cert", "node.crt"),

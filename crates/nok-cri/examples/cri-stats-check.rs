@@ -16,6 +16,10 @@ fn main() {
 mod reopen;
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/stop_start.rs"]
+mod stop_start;
+
+#[cfg(target_os = "linux")]
 mod linux {
     use std::path::Path;
     use std::time::Duration;
@@ -154,6 +158,8 @@ mod linux {
                 image.clone(),
             )
             .await?;
+            super::stop_start::check(&mut client, &pod.pod_sandbox_id, &sandbox, image.clone())
+                .await?;
             super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await
         }
         .await;

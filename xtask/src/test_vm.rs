@@ -562,6 +562,8 @@ const CASES: &[Case] = &[
             "cri-stats: UpdateContainerResources ok",
             "cri-stats: ListContainerStats ok",
             "cri-stats: PodSandboxStats ok",
+            "early SIGTERM waiting for PID 1 readiness",
+            "cri-stats: StopContainer after start ok",
             "cri-stats: ReopenContainerLog old/new logs ok",
             "cri-stats: ReopenContainerLog after nokd restart ok",
             "cri-stats: all passed",
