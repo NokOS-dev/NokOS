@@ -62,6 +62,8 @@ const PID: &str = "pid";
 
 /// How long [`Runtime::delete`] waits for a cgroup to empty after killing it.
 const CGROUP_EMPTY_WAIT: Duration = Duration::from_secs(2);
+/// Time after releasing the FIFO in which init may still be approaching exec.
+const APPARMOR_START_WINDOW: Duration = Duration::from_millis(250);
 
 /// The program that runs as the helper, before the container directory and
 /// cgroup arguments.
@@ -148,6 +150,8 @@ pub struct Container {
     /// whose `exit` is then set.
     pidfd: Option<OwnedFd>,
     started: bool,
+    /// Monotonic deadline for the initial AppArmor transition in this daemon.
+    apparmor_start_deadline: Option<Instant>,
     exit: Option<Exit>,
     oom_killed: bool,
     /// Unix times in seconds.
@@ -395,6 +399,7 @@ impl Runtime {
             start_time: start_time.unwrap_or_default(),
             pidfd: Some(pidfd),
             started: false,
+            apparmor_start_deadline: None,
             exit: None,
             oom_killed: false,
             created: unix_now(),
@@ -456,8 +461,10 @@ impl Runtime {
             rustix::io::Errno::NXIO => Error::Ended(container.id.clone()),
             e => errno("open exec.fifo")(e),
         })?;
+        let start = Instant::now();
         rustix::io::write(&fifo, b"s").map_err(errno("write exec.fifo"))?;
         container.started = true;
+        container.apparmor_start_deadline = Some(start + APPARMOR_START_WINDOW);
         container.started_at = Some(unix_now());
         self.persist(container)
     }
@@ -529,13 +536,42 @@ impl Runtime {
         Ok(config.process.apparmor)
     }
 
-    /// Verify the recovered process's kernel label without changing it.
+    /// Verify the process's current kernel label without changing it.
     pub fn verify_apparmor(&self, container: &Container, name: &str) -> Result<(), Error> {
+        let label = self.apparmor_label(container, name)?;
+        apparmor::verify_label(&label, name).map_err(Error::Setup)
+    }
+
+    /// Returns the remaining startup wait only for a still-unconfined init.
+    /// Exec must repeat policy and label verification before proceeding.
+    pub fn exec_apparmor_wait(
+        &self,
+        container: &Container,
+        name: &str,
+    ) -> Result<Option<Duration>, Error> {
+        let label = self.apparmor_label(container, name)?;
+        if label.trim_end() == "unconfined"
+            && let Some(deadline) = container.apparmor_start_deadline
+            && let Some(remaining) = deadline.checked_duration_since(Instant::now())
+            && !remaining.is_zero()
+        {
+            return Ok(Some(remaining));
+        }
+        apparmor::verify_label(&label, name).map_err(Error::Setup)?;
+        Ok(None)
+    }
+
+    fn apparmor_label(&self, container: &Container, name: &str) -> Result<String, Error> {
+        let pidfd = container.live_pidfd()?;
         let pid = container.pid.as_raw_nonzero().get().unsigned_abs();
         if proc_stat::read_start_time(pid) != Some(container.start_time) {
             return Err(Error::Ended(container.id.clone()));
         }
-        apparmor::verify_current(pid, name).map_err(Error::Setup)
+        let label = apparmor::current_label(pid, name);
+        if readable(pidfd, Some(Duration::ZERO)) {
+            return Err(Error::Ended(container.id.clone()));
+        }
+        label.map_err(Error::Setup)
     }
 
     pub fn kill(&self, container: &Container, signal: Signal) -> Result<(), Error> {
