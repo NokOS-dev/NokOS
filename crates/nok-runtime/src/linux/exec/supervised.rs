@@ -1,5 +1,8 @@
 //! A gated command forked after joining all namespaces and applying OCI security.
 
+#[cfg(feature = "execsync-preregister-fixture")]
+mod pre_register_fixture;
+
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -22,12 +25,16 @@ pub(super) struct Registration {
     command: OwnedFd,
     null: File,
     fd_dir: Dir,
+    #[cfg(feature = "execsync-preregister-fixture")]
+    pause_before_register: bool,
 }
 
 impl Registration {
     /// Publish a receive endpoint before any command exists. The command can
     /// register through its own socket even if the helper dies after fork.
-    pub(super) fn prepare() -> io::Result<Self> {
+    pub(super) fn prepare(
+        #[cfg(feature = "execsync-preregister-fixture")] command_args: &[String],
+    ) -> io::Result<Self> {
         match exec_sync::receive(io::stdin(), false)? {
             Some(packet) if packet.message == Message::Begin => {}
             _ => return Err(io::ErrorKind::ConnectionAborted.into()),
@@ -44,6 +51,8 @@ impl Registration {
                 command,
                 null,
                 fd_dir,
+                #[cfg(feature = "execsync-preregister-fixture")]
+                pause_before_register: pre_register_fixture::matches(command_args),
             }),
             _ => Err(io::ErrorKind::ConnectionAborted.into()),
         }
@@ -93,6 +102,8 @@ pub(super) fn run(
         command: socket,
         null,
         fd_dir,
+        #[cfg(feature = "execsync-preregister-fixture")]
+        pause_before_register,
     } = registration;
     // The listing was opened on host procfs before setns and is consumed
     // here, before any process with these descriptors enters the target PID
@@ -108,6 +119,10 @@ pub(super) fn run(
             // The helper is in a separate group in the same private session.
             setpgid(None, None)?;
             let pidfd = pidfd_open(getpid(), PidfdFlags::empty())?;
+            #[cfg(feature = "execsync-preregister-fixture")]
+            if pause_before_register {
+                pre_register_fixture::wait()?;
+            }
             exec_sync::send(&socket, Message::Register, &[pidfd.as_fd()])?;
             drop(pidfd);
             match exec_sync::receive(&socket, false)? {

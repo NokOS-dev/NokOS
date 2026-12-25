@@ -148,8 +148,11 @@ fn run(
     let supervisor = (args.mode == Mode::Sync)
         .then(|| {
             let fresh = fresh().map_err(|e| cannot(format!("runtime-init: {e}")))?;
-            let sockets = supervised::Registration::prepare()
-                .map_err(|e| cannot(format!("ExecSync control: {e}")))?;
+            let sockets = supervised::Registration::prepare(
+                #[cfg(feature = "execsync-preregister-fixture")]
+                args.command,
+            )
+            .map_err(|e| cannot(format!("ExecSync control: {e}")))?;
             Ok::<_, Failure>((fresh, sockets))
         })
         .transpose()?;
