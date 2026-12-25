@@ -25,6 +25,23 @@ const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 pub const MAX_SYNC_OUTPUT: usize = 4 * 1024 * 1024;
 const BUF: usize = 32 * 1024;
 
+async fn session_ended(new: &mut mpsc::Receiver<Incoming>) {
+    // Streams opened after the ones asked for are dropped.
+    while new.recv().await.is_some() {}
+}
+
+/// Drops the prepared command if the streaming session closes.
+pub(super) async fn prepare(
+    new: &mut mpsc::Receiver<Incoming>,
+    command: impl Future<Output = Result<std::process::Command, tonic::Status>>,
+) -> Option<Result<std::process::Command, tonic::Status>> {
+    tokio::select! {
+        biased;
+        () = session_ended(new) => None,
+        result = command => (!new.is_closed()).then_some(result),
+    }
+}
+
 /// The exit code the client sees: a helper killed by a signal is
 /// 128 + its number, as a shell says.
 fn code(status: ExitStatus) -> i32 {
@@ -54,13 +71,9 @@ fn terminate(child: &Child) {
 
 /// Waits for the helper; if the session ends first, terminates it.
 async fn wait_or_hang_up(child: &mut Child, new: &mut mpsc::Receiver<Incoming>) -> io::Result<i32> {
-    let ended = async {
-        // Streams opened after the ones asked for are dropped.
-        while new.recv().await.is_some() {}
-    };
     tokio::select! {
         status = child.wait() => return status.map(code),
-        () = ended => terminate(child),
+        () = session_ended(new) => terminate(child),
     }
     child.wait().await.map(code)
 }
@@ -120,6 +133,18 @@ fn piped(wanted: bool) -> Stdio {
     }
 }
 
+fn spawn(
+    command: &mut tokio::process::Command,
+    new: &mpsc::Receiver<Incoming>,
+) -> Result<Child, String> {
+    if new.is_closed() {
+        return Err("the connection closed".to_owned());
+    }
+    command
+        .spawn()
+        .map_err(|e| format!("start the exec helper: {e}"))
+}
+
 async fn run_pipes(
     tx: &Sender,
     new: &mut mpsc::Receiver<Incoming>,
@@ -132,9 +157,7 @@ async fn run_pipes(
         .stdin(piped(streams.stdin.is_some()))
         .stdout(piped(streams.stdout.is_some()))
         .stderr(piped(streams.stderr.is_some()));
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("start the exec helper: {e}"))?;
+    let mut child = spawn(&mut command, new)?;
     drop(command);
     let mut others = Vec::new();
     if let (Some(writer), Some(stream)) = (child.stdin.take(), streams.stdin.as_mut()) {
@@ -207,10 +230,10 @@ async fn run_tty(
         .stdin(copy(&slave)?)
         .stdout(copy(&slave)?)
         .stderr(slave);
-    let spawned = command.spawn();
+    let spawned = spawn(&mut command, new);
     // Our copies of the slave must go, or the master never sees the end.
     drop(command);
-    let mut child = spawned.map_err(|e| format!("start the exec helper: {e}"))?;
+    let mut child = spawned?;
     // One descriptor each, so a pending read does not hold up a write.
     let writer = copy(&master)?;
     let sizer = copy(&master)?;

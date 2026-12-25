@@ -431,7 +431,8 @@ impl RuntimeService for Runtime {
         let request = request.into_inner();
         let command = self
             .containers
-            .exec_command(&request.container_id, &request.cmd, false)?;
+            .exec_command(&request.container_id, request.cmd, false)
+            .await?;
         // Seconds; zero or less is no limit.
         let timeout = u64::try_from(request.timeout)
             .ok()

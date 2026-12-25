@@ -154,6 +154,7 @@ impl Runtime {
                 None
             },
             started: state.status != Status::Created,
+            apparmor_start_deadline: None,
             exit: state.exit,
             oom_killed: state.oom_killed,
             created: state.created,
