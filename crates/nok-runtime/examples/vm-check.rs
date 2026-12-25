@@ -1007,6 +1007,32 @@ mod linux {
         }
     }
 
+    fn receive_start_term() -> Result<i32, Box<dyn std::error::Error>> {
+        use nix::sys::signal::{SigSet, Signal};
+        use nix::sys::signalfd::{SfdFlags, SignalFd};
+        use rustix::process::{Pid, getpid};
+
+        if getpid() != Pid::INIT {
+            return Err("expected fixture PID 1".into());
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while !Path::new("/tmp/stop-start-arm").try_exists()? {
+            if Instant::now() >= until {
+                return Err("TERM receiver was never released".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut mask = SigSet::empty();
+        mask.add(Signal::SIGTERM);
+        mask.thread_block()?;
+        let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC)?;
+        let received = signals.read_signal()?.ok_or("missing TERM")?;
+        if received.ssi_signo != Signal::SIGTERM as u32 {
+            return Err(format!("received unexpected signal {}", received.ssi_signo).into());
+        }
+        Ok(42)
+    }
+
     /// Inside the container.
     fn payload(mode: &str) -> i32 {
         match mode {
@@ -1050,6 +1076,13 @@ mod linux {
                 std::thread::sleep(Duration::from_secs(60));
                 0
             }
+            "stop-start" => match receive_start_term() {
+                Ok(code) => code,
+                Err(error) => {
+                    eprintln!("stop-start payload: {error}");
+                    1
+                }
+            },
             "reopen-log" => {
                 for (number, label) in ["before", "failed", "after", "recovered"]
                     .iter()

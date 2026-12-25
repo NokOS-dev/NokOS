@@ -22,6 +22,7 @@ use nok_runtime::{Container, Error as RunError, Runtime, Status};
 use rustix::process::Signal;
 use tokio::sync::Semaphore;
 
+use super::cri::LocalPidInit;
 use super::logs;
 use super::record::{Record, Records};
 use super::watch::Watcher;
@@ -41,6 +42,8 @@ pub(super) struct Entry {
     pub(super) record: Option<Record>,
     /// Kubelet's (WBS 3.8): the management API neither shows nor touches it.
     pub(super) cri: bool,
+    /// Tracks the initial TERM window for a newly created CRI PID namespace.
+    pub(super) local_pid_init: Option<LocalPidInit>,
     pub(super) log: Option<LogHandle>,
 }
 
@@ -195,6 +198,7 @@ impl Node {
                     container,
                     record,
                     cri,
+                    local_pid_init: None,
                     log,
                 },
             );
@@ -315,6 +319,7 @@ impl Node {
                 container,
                 record,
                 cri: false,
+                local_pid_init: None,
                 log: None,
             },
         );
