@@ -4,6 +4,8 @@
 //! committed, so that building does not need protoc.
 
 pub mod containers;
+#[cfg(target_os = "linux")]
+mod exec_timeout_diagnostics;
 pub mod images;
 pub mod network;
 pub mod nri;

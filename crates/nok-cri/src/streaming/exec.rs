@@ -9,6 +9,7 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use bytes::Bytes;
+use rustix::process::Pid;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Child;
 use tokio::sync::mpsc;
@@ -51,29 +52,40 @@ fn code(status: ExitStatus) -> i32 {
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+pub(crate) type TerminationAttempt = (Pid, rustix::io::Result<Pid>, rustix::io::Result<()>);
+
 /// Kills the helper and its command: SIGKILL to the process group the
 /// helper leads (in a new group with pipes, its own session with a tty).
 /// Only the helper if it leads none, so a stray group is never hit.
-fn terminate(child: &Child) {
-    use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
+fn terminate(child: &Child) -> Option<TerminationAttempt> {
+    use rustix::process::{Signal, getpgid, kill_process, kill_process_group};
     let pid = child
         .id()
         .and_then(|id| i32::try_from(id).ok())
-        .and_then(Pid::from_raw);
-    if let Some(pid) = pid {
-        if getpgid(Some(pid)) == Ok(pid) {
-            let _ = kill_process_group(pid, Signal::KILL);
-        } else {
-            let _ = kill_process(pid, Signal::KILL);
-        }
-    }
+        .and_then(Pid::from_raw)?;
+    let pgid = getpgid(Some(pid));
+    let result = if pgid == Ok(pid) {
+        kill_process_group(pid, Signal::KILL)
+    } else {
+        kill_process(pid, Signal::KILL)
+    };
+    Some((pid, pgid, result))
+}
+
+#[cfg(target_os = "linux")]
+fn timeout_fixture() -> bool {
+    tracing::Span::current()
+        .metadata()
+        .is_some_and(|info| info.target() == "cri_exec_timeout" && info.name() == "timeout_fixture")
 }
 
 /// Waits for the helper; if the session ends first, terminates it.
 async fn wait_or_hang_up(child: &mut Child, new: &mut mpsc::Receiver<Incoming>) -> io::Result<i32> {
     tokio::select! {
         status = child.wait() => return status.map(code),
-        () = session_ended(new) => terminate(child),
+        () = session_ended(new) => {
+            let _ = terminate(child);
+        },
     }
     child.wait().await.map(code)
 }
@@ -336,8 +348,21 @@ pub async fn run_sync(
         Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
             Ok(status) => status,
             Err(_) => {
-                terminate(&child);
-                let _ = child.wait().await;
+                #[cfg(target_os = "linux")]
+                let probe = child
+                    .id()
+                    .filter(|_| timeout_fixture())
+                    .map(crate::exec_timeout_diagnostics::ExecTimeout::capture);
+                #[cfg(target_os = "linux")]
+                let signal_started_at = probe.as_ref().map(|_| tokio::time::Instant::now());
+                let signal = terminate(&child);
+                let waited = child.wait().await;
+                #[cfg(target_os = "linux")]
+                if let Some((probe, signal_started_at)) = probe.zip(signal_started_at) {
+                    probe.after_wait(signal_started_at, signal, waited);
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (signal, waited);
                 return Err(SyncError::Timeout(limit));
             }
         },

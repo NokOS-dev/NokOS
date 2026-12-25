@@ -15,6 +15,8 @@ use super::convert::{Context, convert, log_path, update_resources};
 use super::error::{ConvertError, clean_absolute};
 use super::mounts::{Files, resolv_conf};
 use super::record::{self, MountRecord, Record};
+#[cfg(target_os = "linux")]
+use crate::exec_timeout_diagnostics as exec_trace;
 use crate::nri::api::ContainerState as NriState;
 use crate::nri::{Event, Hook, Nri, attempt::Attempt};
 use crate::sandbox::Pods;
@@ -531,7 +533,40 @@ impl Containers {
     ) -> Result<bool, Status> {
         let backend = Arc::clone(&self.backend);
         let target = id.to_owned();
-        match blocking(move || backend.signal(&target, signal).map_err(backend_status)).await {
+        #[cfg(target_os = "linux")]
+        let diagnostic = signal == SIGKILL
+            && exec_trace::enabled()
+            && self.record(id).is_ok_and(|record| {
+                record
+                    .name
+                    .starts_with("container-for-execSync-timeout-test-")
+            });
+        match blocking(move || {
+            #[cfg(target_os = "linux")]
+            let before = diagnostic.then(|| {
+                let sampled_unix_us = exec_trace::sampled_unix_us();
+                let identity = backend.state(&target).and_then(|state| {
+                    let pid = state.pid;
+                    nok_common::proc_stat::read_start_time(pid).map(|start_ticks| (pid, start_ticks))
+                });
+                (sampled_unix_us, identity)
+            });
+            let result = backend.signal(&target, signal).map_err(backend_status);
+            #[cfg(target_os = "linux")]
+            if let Some((sampled_unix_us, identity)) = before {
+                let outcome = result.as_ref().map_err(Status::code).copied();
+                let deadline = tokio::time::Instant::now() + exec_trace::QUIET_WINDOW;
+                exec_trace::report_after(deadline, move || {
+                    tracing::debug!(
+                        target: "cri_exec_timeout",
+                        id = %target, signal, ?sampled_unix_us, ?identity, ?outcome, "container init SIGKILL"
+                    );
+                });
+            }
+            result
+        })
+        .await
+        {
             Ok(()) => {}
             Err(error) if error.code() == Code::NotFound => return Ok(true),
             Err(error) => return Err(error),
@@ -540,6 +575,25 @@ impl Containers {
         while self.running(id) {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                #[cfg(target_os = "linux")]
+                if diagnostic {
+                    let sampled_unix_us = exec_trace::sampled_unix_us();
+                    let process = self
+                        .backend
+                        .state(id)
+                        .and_then(|state| exec_trace::process(state.pid));
+                    let id = id.to_owned();
+                    let elapsed = started.elapsed();
+                    let deadline = tokio::time::Instant::now() + exec_trace::QUIET_WINDOW;
+                    exec_trace::report_after(deadline, move || {
+                        let process = process.as_ref().map(exec_trace::ProcessSample::describe);
+                        tracing::debug!(
+                            target: "cri_exec_timeout",
+                            %id, signal, ?sampled_unix_us, ?timeout, ?elapsed, ?process,
+                            "container init wait expired"
+                        );
+                    });
+                }
                 return Ok(false);
             }
             tokio::time::sleep(POLL.min(remaining)).await;
