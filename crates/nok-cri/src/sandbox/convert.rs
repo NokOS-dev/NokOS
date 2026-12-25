@@ -9,7 +9,7 @@ use nok_runtime::sandbox::{SandboxSpec, sysctl_path};
 
 use super::record::{Mode, Record, SandboxState};
 use crate::network::PortMapping;
-use crate::v1::{NamespaceMode, NamespaceOption, PodSandboxConfig};
+use crate::v1::{NamespaceMode, NamespaceOption, PodSandboxConfig, SupplementalGroupsPolicy};
 
 /// Longest `cgroup_parent` accepted.
 const MAX_CGROUP_PARENT: usize = 4096;
@@ -27,6 +27,8 @@ pub enum ConvertError {
     Mode(&'static str, &'static str),
     #[error("user namespaces are not supported")]
     UserNamespace,
+    #[error("unknown supplemental groups policy {0}")]
+    GroupsPolicy(i32),
     #[error("AppArmor confinement is not supported for processless sandboxes: {0}")]
     AppArmor(String),
     #[error("invalid cgroup parent {0:?}")]
@@ -48,6 +50,12 @@ pub fn convert(
         return Err(ConvertError::IncompleteMetadata);
     }
     let linux = config.linux.clone().unwrap_or_default();
+    // Sandboxes have no workload process. The policy is applied to the
+    // container security context, but a sandbox must still reject an unknown value.
+    if let Some(security) = &linux.security_context {
+        SupplementalGroupsPolicy::try_from(security.supplemental_groups_policy)
+            .map_err(|_| ConvertError::GroupsPolicy(security.supplemental_groups_policy))?;
+    }
     if let Some(profile) = linux
         .security_context
         .as_ref()
@@ -201,6 +209,31 @@ mod tests {
             pid: pid as i32,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn processless_sandbox_validates_groups_policy() {
+        let mut pod = config(None);
+        let security = |pod: &mut PodSandboxConfig, value| {
+            pod.linux
+                .as_mut()
+                .unwrap()
+                .security_context
+                .as_mut()
+                .unwrap()
+                .supplemental_groups_policy = value;
+        };
+        let (default_spec, default_record) = convert(&pod, "").unwrap();
+        security(&mut pod, SupplementalGroupsPolicy::Strict as i32);
+        let (strict_spec, strict_record) = convert(&pod, "").unwrap();
+        assert_eq!(strict_spec, default_spec);
+        assert_eq!(strict_record, default_record);
+
+        security(&mut pod, 42);
+        assert!(matches!(
+            convert(&pod, ""),
+            Err(ConvertError::GroupsPolicy(42))
+        ));
     }
 
     #[test]
