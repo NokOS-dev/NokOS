@@ -29,3 +29,4 @@
 | [024](024-NRI-수명주기-연동.md) | NRI 수명주기 연동 | 승인됨 |
 | [025](025-AppArmor-프로필-적용.md) | AppArmor 프로필 적용 | 승인됨 |
 | [026](026-Pod-PID-namespace-공유.md) | Pod PID namespace 공유 | 1차 내부 도우미 구현 승인됨 |
+| [032](032-CRI-Localhost-seccomp-정책.md) | CRI Localhost seccomp 정책 | 제안됨 |
