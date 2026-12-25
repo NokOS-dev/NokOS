@@ -194,9 +194,17 @@ fn main() {
                 .expect("prepare AppArmor test policy");
             assert!(status.success(), "AppArmor policy preparation failed");
         }
-        become_nokd((run == 1).then_some("cri-apparmor-check"), &[]);
+        become_nokd_with_env(
+            (run == 1).then_some("cri-apparmor-check"),
+            &[],
+            &[("NOK_TEST_MANAGED_EXECSYNC", "1")],
+        );
     } else if words.contains(&"nok.test=cri-stats") {
-        become_nokd((run == 1).then_some("cri-stats-check"), &[]);
+        become_nokd_with_env(
+            (run == 1).then_some("cri-stats-check"),
+            &[],
+            &[("NOK_TEST_MANAGED_EXECSYNC", "1")],
+        );
     } else if words.contains(&"nok.test=nri") {
         become_nokd((run == 1).then_some("nri-check"), &[]);
     } else if words.contains(&"nok.test=net-dhcp") {
@@ -239,8 +247,12 @@ fn main() {
 }
 
 /// Keeps the PID, so nok-init supervises the real nokd.
-#[expect(clippy::zombie_processes, reason = "the machine reboots first")]
 fn become_nokd(helper: Option<&str>, args: &[&str]) -> ! {
+    become_nokd_with_env(helper, args, &[])
+}
+
+#[expect(clippy::zombie_processes, reason = "the machine reboots first")]
+fn become_nokd_with_env(helper: Option<&str>, args: &[&str], env: &[(&str, &str)]) -> ! {
     let me = env::current_exe().expect("own path");
     if let Some(helper) = helper {
         Command::new(me)
@@ -249,6 +261,9 @@ fn become_nokd(helper: Option<&str>, args: &[&str]) -> ! {
             .expect("helper process");
     }
     let mut command = Command::new("/usr/bin/nokd-real");
+    command
+        .env_remove("NOK_TEST_MANAGED_EXECSYNC")
+        .envs(env.iter().copied());
     if helper == Some("cri-stats-check") {
         command.env("NOK_LOG", "info,nokd::containers::cri::stop_start=debug");
     }

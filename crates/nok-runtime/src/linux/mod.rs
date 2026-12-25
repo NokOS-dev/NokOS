@@ -557,10 +557,18 @@ impl Runtime {
         &self,
         container: &Container,
     ) -> Result<Option<crate::apparmor::AppArmor>, Error> {
+        Ok(Self::read_config(container)?.process.apparmor)
+    }
+
+    /// Check the persisted runtime specification of the exact container being
+    /// prepared by an opted-in CRI test VM.
+    pub fn exec_sync_test_eligible(&self, container: &Container) -> bool {
+        Self::read_config(container).is_ok_and(|config| config.exec_sync_test_eligible())
+    }
+
+    fn read_config(container: &Container) -> Result<Config, Error> {
         let bytes = fs::read(container.dir.join(CONFIG)).map_err(io_error("read config.json"))?;
-        let config: Config = serde_json::from_slice(&bytes)
-            .map_err(|e| Error::Setup(format!("parse config.json: {e}")))?;
-        Ok(config.process.apparmor)
+        serde_json::from_slice(&bytes).map_err(|e| Error::Setup(format!("parse config.json: {e}")))
     }
 
     /// Verify the process's current kernel label without changing it.

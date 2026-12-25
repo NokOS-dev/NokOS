@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use tonic::Status;
 
+#[cfg(target_os = "linux")]
+use super::backend::ExecSyncCommand;
 use super::backend::{Backend, BackendError, State};
 use super::convert::{Context, convert, log_path, update_resources};
 use super::error::{ConvertError, clean_absolute};
@@ -269,10 +271,18 @@ impl Containers {
         &self,
         id: &str,
         cmd: Vec<String>,
-    ) -> Result<std::process::Command, Status> {
+    ) -> Result<ExecSyncCommand, Status> {
         let id = self.exec_target(id, &cmd)?;
         let backend = Arc::clone(&self.backend);
-        blocking(move || backend.exec_sync(&id, &cmd).map_err(backend_status)).await
+        blocking(move || {
+            if super::exec_sync_test::enabled() {
+                backend.exec_sync(&id, &cmd)
+            } else {
+                backend.exec(&id, &cmd, false).map(ExecSyncCommand::Legacy)
+            }
+            .map_err(backend_status)
+        })
+        .await
     }
 
     fn exec_target(&self, id: &str, cmd: &[String]) -> Result<String, Status> {

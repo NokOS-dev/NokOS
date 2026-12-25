@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use nok_cri::containers::apparmor::Profile;
 use nok_cri::containers::convert::Prepared;
 use nok_cri::containers::user::MAX_FILE;
-use nok_cri::containers::{Backend, BackendError, State};
+use nok_cri::containers::{Backend, BackendError, ExecSyncCommand, State};
 use nok_image::config::parse_config;
 use nok_image::snapshot::Snapshotter;
 use nok_image::store::read_blob;
@@ -135,11 +135,11 @@ pub(super) fn verify_apparmor(
 }
 
 impl Cri {
-    fn prepare_exec(
+    fn prepare_exec<T>(
         &self,
         id: &str,
-        prepare: impl FnOnce(&Runtime, &Container) -> Result<Command, nok_runtime::Error>,
-    ) -> Result<Command, BackendError> {
+        prepare: impl FnOnce(&Runtime, &Container) -> Result<T, nok_runtime::Error>,
+    ) -> Result<T, BackendError> {
         const RETRY_INTERVAL: Duration = Duration::from_millis(10);
         let node = &self.0;
         let mut target = None;
@@ -437,9 +437,17 @@ impl Backend for Cri {
         })
     }
 
-    fn exec_sync(&self, id: &str, cmd: &[String]) -> Result<Command, BackendError> {
+    fn exec_sync(&self, id: &str, cmd: &[String]) -> Result<ExecSyncCommand, BackendError> {
         self.prepare_exec(id, |runtime, container| {
-            runtime.exec_sync_command(container, cmd)
+            if runtime.exec_sync_test_eligible(container) {
+                runtime
+                    .exec_sync_command(container, cmd)
+                    .map(ExecSyncCommand::Managed)
+            } else {
+                runtime
+                    .exec_command(container, cmd, false)
+                    .map(ExecSyncCommand::Legacy)
+            }
         })
     }
 

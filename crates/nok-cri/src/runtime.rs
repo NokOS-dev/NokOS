@@ -445,7 +445,14 @@ impl RuntimeService for Runtime {
             .filter(|s| *s > 0)
             .map(Duration::from_secs);
         #[cfg(target_os = "linux")]
-        let output = crate::streaming::exec_sync::run(command, timeout).await;
+        let output = match command {
+            crate::containers::ExecSyncCommand::Legacy(command) => {
+                exec::run_sync(command, timeout).await
+            }
+            crate::containers::ExecSyncCommand::Managed(command) => {
+                crate::streaming::exec_sync::run(command, timeout).await
+            }
+        };
         #[cfg(not(target_os = "linux"))]
         let output = exec::run_sync(command, timeout).await;
         let output = output.map_err(|e| match e {

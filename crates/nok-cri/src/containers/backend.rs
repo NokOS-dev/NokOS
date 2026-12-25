@@ -40,6 +40,14 @@ pub struct State {
     pub pid: u32,
 }
 
+/// Keep the selected helper paired with the runner that speaks its protocol.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub enum ExecSyncCommand {
+    Legacy(Command),
+    Managed(Command),
+}
+
 pub trait Backend: Send + Sync + 'static {
     /// Unpacks `image` (a name or ID, as kubelet gives it) and mounts the
     /// root filesystem of container `id`. Also reads the image's
@@ -101,13 +109,11 @@ pub trait Backend: Send + Sync + 'static {
         Err(BackendError::NotFound(id.to_owned()))
     }
 
-    /// Prepares the supervised Linux ExecSync helper. Backends must explicitly
-    /// implement the private control protocol before receiving its socket.
+    /// Selects a helper for an opted-in test VM. Backends without the private
+    /// control protocol continue using the ordinary non-TTY helper.
     #[cfg(target_os = "linux")]
-    fn exec_sync(&self, _id: &str, _cmd: &[String]) -> Result<Command, BackendError> {
-        Err(BackendError::NotSupported(
-            "supervised ExecSync is unavailable".to_owned(),
-        ))
+    fn exec_sync(&self, id: &str, cmd: &[String]) -> Result<ExecSyncCommand, BackendError> {
+        self.exec(id, cmd, false).map(ExecSyncCommand::Legacy)
     }
 
     /// A writer of container `id`'s standard input (`Attach`); `None` if it
