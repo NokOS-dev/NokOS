@@ -132,7 +132,8 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(c.process.user.gid, converted.user.gid);
         let groups: BTreeSet<_> = converted.user.groups.iter().collect();
         assert_eq!(groups.len(), converted.user.groups.len());
-        assert!(!groups.contains(&converted.user.gid));
+        assert!(groups.contains(&converted.user.gid));
+        assert_eq!(c.process.user.additional_gids, converted.user.groups);
         assert_eq!(
             c.linux.cgroups_path.as_deref(),
             Some("/kubepods/burstable/podu1/c1")
