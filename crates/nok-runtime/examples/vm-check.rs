@@ -189,6 +189,7 @@ mod linux {
             )
             + report("sandbox join", sandbox_join(&runtime))
             + report("exec", super::exec::exec(&runtime))
+            + report("exec owned reaping", super::exec::owned_reaping(&runtime))
             + report("sandbox connect", super::exec::connect())
             + report(
                 "pod-init",
@@ -849,8 +850,8 @@ mod linux {
     /// `config` with the defaults nokd gives (WBS 2.10, #74): containerd's
     /// capabilities, no_new_privs, RuntimeDefault seccomp, masked and
     /// read-only paths; running as `uid`.
-    fn secured(id: &str, uid: u32) -> Result<Config, String> {
-        let mut config = config(id, "secure");
+    pub(crate) fn secured(id: &str, mode: &str, uid: u32) -> Result<Config, String> {
+        let mut config = config(id, mode);
         config.process.user = User {
             uid,
             gid: uid,
@@ -888,7 +889,7 @@ mod linux {
 
     fn security(runtime: &Runtime, uid: u32) -> Result<(), String> {
         let id = format!("secure-{uid}");
-        let (exit, out) = run_with(runtime, &id, &secured(&id, uid)?, None)?;
+        let (exit, out) = run_with(runtime, &id, &secured(&id, "secure", uid)?, None)?;
         let want = secure_expected(uid);
         if exit != Exit::Code(0) || out.trim() != want {
             return Err(format!("{exit:?}, got {:?}, want {want:?}", out.trim()));
@@ -1041,6 +1042,15 @@ mod linux {
                 0
             }
             "exec-inspect" => super::exec::inspect(),
+            "exec-reap-normal" | "exec-reap-cancel" => {
+                match super::exec::reap_payload(mode == "exec-reap-cancel") {
+                    Ok(code) => code,
+                    Err(error) => {
+                        eprintln!("runtime-check: exec reaping {mode}: {error}");
+                        1
+                    }
+                }
+            }
             "apparmor-probe" | "apparmor-wait" => {
                 let label = fs::read_to_string("/proc/self/attr/apparmor/current")
                     .expect("probe AppArmor label");

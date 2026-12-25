@@ -418,6 +418,7 @@ const CASES: &[Case] = &[
             // Exec into a running container, a port in a Pod's network
             // (WBS 3.11).
             "runtime-check: exec ok",
+            "runtime-check: exec owned reaping ok",
             "runtime-check: sandbox connect ok",
             "runtime-check: pod-init isolation and orphan reaping ok",
             "runtime-check: pod-init interrupted handoffs ok",
