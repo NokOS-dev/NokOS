@@ -1,8 +1,8 @@
 # ADR-027: 비TTY ExecSync 직접 자식의 종료와 회수
 
-- 상태: 제안됨
+- 상태: 1차 운영 구현 범위 승인됨
 - 날짜: 2026-12-25
-- 결정자: 저장소 관리자 승인 대기
+- 결정자: 저장소 관리자 ([작업 대화 승인 기록][implementation-approval])
 
 ## 배경
 
@@ -73,7 +73,7 @@
 | nokd 재시작 | 살아 있는 helper가 EOF로 자식을 종료·회수하는지부터 확인한다. helper 사망·재부모화 경계에서 nokd도 종료한 사례를 따로 실행한다. 누가 각 프로세스를 실제로 종료·회수했는지, 컨테이너와 로그 복구가 유지됐는지 기록한다. 검증하지 못한 경로는 범위와 잔여 위험을 승인자에게 남긴다. |
 | 전체 KVM | 동일 head에서 기존 runtime VM, crictl 스트리밍, AppArmor·NRI, 클러스터 smoke와 정리 및 고정 cri-tools v1.37.0 Full critest를 실행한다. 137개 기준과 131개 통과 gate로 판정하고 inventory 이름 대조, 성공·실패·skip·미실행 수를 남긴다. 환경·콘솔 수집 오류와 실제 CRI 실패를 구분하고, 대상 시험 및 관련 Stop 회귀를 반복 확인한다. [ADR-022](022-G2-CRI-적합성-범위.md) |
 
-제한된 #148 spike와 #157 진단은 위 운영 설계를 검증하는 입력이다. 본 ADR은 제안 상태이며, 저장소 관리자 승인 후 운영 구현과 검증을 별도 PR에서 진행한다.
+제한된 #148 spike와 #157 진단은 위 운영 설계를 검증하는 입력이다. 저장소 관리자가 위 1차 구현 범위를 승인했으며, 운영 구현과 검증은 별도 PR에서 진행한다.
 
 ## 참고
 
@@ -84,6 +84,7 @@
 [issue135]: https://github.com/NokOS-dev/NokOS/issues/135
 [issue121]: https://github.com/NokOS-dev/NokOS/issues/121
 [adr023]: https://github.com/NokOS-dev/NokOS/blob/4de4b3860b861d59b44c7ac4663bfadeef6cb427/docs/adr/023-CRI-%EC%8B%9C%EC%9E%91%EA%B3%BC-Exec-%ED%9A%8C%EC%88%98.md
+[implementation-approval]: https://github.com/NokOS-dev/NokOS/issues/135#issuecomment-8067294790
 [spike-approval]: https://github.com/NokOS-dev/NokOS/issues/135#issuecomment-8031477303
 [spike]: https://github.com/NokOS-dev/NokOS/pull/148
 [spike-console]: https://github.com/NokOS-dev/NokOS/actions/runs/51582030791/artifacts/17769889175
