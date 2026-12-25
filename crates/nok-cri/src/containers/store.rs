@@ -531,7 +531,33 @@ impl Containers {
     ) -> Result<bool, Status> {
         let backend = Arc::clone(&self.backend);
         let target = id.to_owned();
-        match blocking(move || backend.signal(&target, signal).map_err(backend_status)).await {
+        #[cfg(target_os = "linux")]
+        let diagnostic = signal == SIGKILL
+            && crate::exec_timeout_diagnostics::enabled()
+            && self.record(id).is_ok_and(|record| {
+                record
+                    .name
+                    .starts_with("container-for-execSync-timeout-test-")
+            });
+        match blocking(move || {
+            #[cfg(target_os = "linux")]
+            let before = diagnostic.then(|| {
+                backend
+                    .state(&target)
+                    .and_then(|state| crate::exec_timeout_diagnostics::process(state.pid))
+            });
+            let result = backend.signal(&target, signal).map_err(backend_status);
+            #[cfg(target_os = "linux")]
+            if let Some(before) = before {
+                tracing::debug!(
+                    target: "cri_exec_timeout",
+                    id = %target, signal, ?before, ?result, "container init SIGKILL"
+                );
+            }
+            result
+        })
+        .await
+        {
             Ok(()) => {}
             Err(error) if error.code() == Code::NotFound => return Ok(true),
             Err(error) => return Err(error),
@@ -540,6 +566,18 @@ impl Containers {
         while self.running(id) {
             let remaining = timeout.saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                #[cfg(target_os = "linux")]
+                if diagnostic {
+                    let process = self
+                        .backend
+                        .state(id)
+                        .and_then(|state| crate::exec_timeout_diagnostics::process(state.pid));
+                    tracing::debug!(
+                        target: "cri_exec_timeout",
+                        %id, signal, ?timeout, elapsed = ?started.elapsed(), ?process,
+                        "container init wait expired"
+                    );
+                }
                 return Ok(false);
             }
             tokio::time::sleep(POLL.min(remaining)).await;

@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tonic::{Request, Response, Status};
+#[cfg(target_os = "linux")]
+use tracing::Instrument;
 
 use crate::containers::Containers;
 
@@ -429,6 +431,15 @@ impl RuntimeService for Runtime {
         request: Request<ExecSyncRequest>,
     ) -> Result<Response<ExecSyncResponse>, Status> {
         let request = request.into_inner();
+        #[cfg(target_os = "linux")]
+        let diagnostic = if request.timeout == 1
+            && request.cmd == ["sleep", "4321"]
+            && crate::exec_timeout_diagnostics::enabled()
+        {
+            tracing::debug_span!(target: "cri_exec_timeout", "timeout_fixture", id = %request.container_id)
+        } else {
+            tracing::Span::none()
+        };
         let command = self
             .containers
             .exec_command(&request.container_id, request.cmd, false)
@@ -438,12 +449,13 @@ impl RuntimeService for Runtime {
             .ok()
             .filter(|s| *s > 0)
             .map(Duration::from_secs);
-        let output = exec::run_sync(command, timeout)
-            .await
-            .map_err(|e| match e {
-                exec::SyncError::Timeout(_) => Status::deadline_exceeded(e.to_string()),
-                exec::SyncError::Failed(_) => Status::internal(e.to_string()),
-            })?;
+        let output = exec::run_sync(command, timeout);
+        #[cfg(target_os = "linux")]
+        let output = output.instrument(diagnostic);
+        let output = output.await.map_err(|e| match e {
+            exec::SyncError::Timeout(_) => Status::deadline_exceeded(e.to_string()),
+            exec::SyncError::Failed(_) => Status::internal(e.to_string()),
+        })?;
         Ok(Response::new(ExecSyncResponse {
             stdout: output.stdout,
             stderr: output.stderr,

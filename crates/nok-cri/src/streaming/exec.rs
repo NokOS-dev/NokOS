@@ -13,6 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+#[cfg(target_os = "linux")]
+use tracing::Instrument;
 
 use super::remotecommand::{Size, Streams, sizes};
 use super::spdy::{Incoming, Sender};
@@ -61,12 +63,22 @@ fn terminate(child: &Child) {
         .and_then(|id| i32::try_from(id).ok())
         .and_then(Pid::from_raw);
     if let Some(pid) = pid {
-        if getpgid(Some(pid)) == Ok(pid) {
-            let _ = kill_process_group(pid, Signal::KILL);
+        let pgid = getpgid(Some(pid));
+        let result = if pgid == Ok(pid) {
+            kill_process_group(pid, Signal::KILL)
         } else {
-            let _ = kill_process(pid, Signal::KILL);
+            kill_process(pid, Signal::KILL)
+        };
+        if timeout_fixture() {
+            tracing::debug!(target: "cri_exec_timeout", %pid, ?pgid, ?result, "helper SIGKILL");
         }
     }
+}
+
+fn timeout_fixture() -> bool {
+    tracing::Span::current()
+        .metadata()
+        .is_some_and(|info| info.target() == "cri_exec_timeout" && info.name() == "timeout_fixture")
 }
 
 /// Waits for the helper; if the session ends first, terminates it.
@@ -336,8 +348,30 @@ pub async fn run_sync(
         Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
             Ok(status) => status,
             Err(_) => {
+                #[cfg(target_os = "linux")]
+                let probe = child.id().filter(|_| timeout_fixture()).map(|pid| {
+                    let probe = crate::exec_timeout_diagnostics::ExecTimeout::capture(pid);
+                    probe.snapshot("before helper SIGKILL");
+                    probe
+                });
                 terminate(&child);
-                let _ = child.wait().await;
+                let waited = child.wait().await;
+                if timeout_fixture() {
+                    tracing::debug!(target: "cri_exec_timeout", ?waited, "helper wait returned");
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(probe) = probe {
+                    probe.snapshot("after helper wait");
+                    tokio::spawn(
+                        async move {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            probe.snapshot("after helper wait + 100 ms");
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            probe.snapshot("after helper wait + 10.1 s");
+                        }
+                        .in_current_span(),
+                    );
+                }
                 return Err(SyncError::Timeout(limit));
             }
         },
