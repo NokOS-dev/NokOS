@@ -287,7 +287,7 @@ impl Backend for Cri {
         }
         if let Some(target) = RecentTerm::capture(entry, signal) {
             drop(table);
-            return target.send().map_err(|source| {
+            return target.send(id).map_err(|source| {
                 run_error(
                     id,
                     RunError::Io {

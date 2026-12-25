@@ -52,7 +52,7 @@ pub(super) async fn check(
     // Poll the Stop RPC first. Keep TERM unarmed for part of the recent-start
     // window, then open the payload's private gate while Stop is in progress.
     let release = async {
-        tokio::time::sleep(Duration::from_millis(12)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
         if nok_common::proc_stat::read_start_time(process.pid) != Some(process.start_time) {
             return Err("fixture PID changed before its TERM receiver was released".into());
         }
@@ -102,11 +102,14 @@ pub(super) async fn check(
     let _: RemoveContainerResponse = rpc(
         client,
         "/runtime.v1.RuntimeService/RemoveContainer",
-        RemoveContainerRequest { container_id: id },
+        RemoveContainerRequest {
+            container_id: id.clone(),
+        },
     )
     .await?;
     println!(
-        "cri-stats: StopContainer after start ok gate_us={} reply_us={} observed_exit={}",
+        "cri-stats: StopContainer after start ok id={id} host_pid={} gate_us={} reply_us={} observed_exit={}",
+        process.pid,
         armed.as_micros(),
         stopped.as_micros(),
         status.exit_code

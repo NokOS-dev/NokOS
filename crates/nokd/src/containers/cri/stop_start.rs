@@ -46,8 +46,8 @@ impl RecentTerm {
         })
     }
 
-    pub(super) fn send(&self) -> rustix::io::Result<()> {
-        self.wait();
+    pub(super) fn send(&self, id: &str) -> rustix::io::Result<()> {
+        self.wait(id);
         // Send only through the original pidfd, even when the probe could
         // not confirm readiness or the table changed during the wait.
         match pidfd_send_signal(&self.pidfd, Signal::TERM) {
@@ -56,7 +56,7 @@ impl RecentTerm {
         }
     }
 
-    fn wait(&self) {
+    fn wait(&self, id: &str) {
         // Hold the proc directory open so its files cannot switch to a
         // different process if the numeric PID is reused during the probe.
         let Ok(proc) = open(
@@ -73,6 +73,7 @@ impl RecentTerm {
         {
             return;
         }
+        let mut reported_wait = false;
         let mut exited = [PollFd::new(&self.pidfd, PollFlags::IN)];
         while Instant::now() < self.until {
             let Ok(status) = read_proc(&proc, "status") else {
@@ -82,9 +83,21 @@ impl RecentTerm {
                 return;
             }
             let left = self.until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
             let Ok(delay) = Timespec::try_from(PROBE_INTERVAL.min(left)) else {
                 return;
             };
+            if !reported_wait {
+                tracing::debug!(
+                    %id,
+                    host_pid = self.pid,
+                    remaining_us = left.as_micros(),
+                    "early SIGTERM waiting for PID 1 readiness"
+                );
+                reported_wait = true;
+            }
             // A readable pidfd (including an already-exited task) or an
             // observation error ends the hint and hands control back to Stop.
             if !matches!(poll(&mut exited, Some(&delay)), Ok(0)) {
