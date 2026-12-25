@@ -42,21 +42,25 @@ impl<'a> Transition<'a> {
         if count != request.len() {
             return Err(format!("partial AppArmor reservation for {name:?}"));
         }
-        verify_label(attr(ATTR, OFlags::RDONLY)?, name)?;
+        verify_label(&read_label(attr(ATTR, OFlags::RDONLY)?, name)?, name)?;
         let attribute = attr(ATTR, OFlags::RDONLY)?;
         Ok(Self { attribute, name })
     }
 
     pub(super) fn verify(self) -> Result<(), String> {
-        verify_label(self.attribute, self.name)
+        verify_label(&read_label(self.attribute, self.name)?, self.name)
     }
 }
 
-fn verify_label(file: File, name: &str) -> Result<(), String> {
+fn read_label(file: File, name: &str) -> Result<String, String> {
     let mut label = String::new();
     file.take(512)
         .read_to_string(&mut label)
         .map_err(|e| format!("read AppArmor label for {name:?}: {e}"))?;
+    Ok(label)
+}
+
+pub(super) fn verify_label(label: &str, name: &str) -> Result<(), String> {
     if label.trim_end() == format!("{name} (enforce)") {
         Ok(())
     } else {
@@ -67,9 +71,13 @@ fn verify_label(file: File, name: &str) -> Result<(), String> {
 }
 
 pub(super) fn verify_current(pid: u32, name: &str) -> Result<(), String> {
+    verify_label(&current_label(pid, name)?, name)
+}
+
+pub(super) fn current_label(pid: u32, name: &str) -> Result<String, String> {
     let file = attr(
         &format!("/proc/{pid}/attr/apparmor/current"),
         OFlags::RDONLY,
     )?;
-    verify_label(file, name)
+    read_label(file, name)
 }
