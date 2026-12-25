@@ -171,7 +171,7 @@ fn collect(runtime: &Runtime, container: &mut Container) -> Result<Exit> {
     Ok(runtime.wait(container)?)
 }
 
-fn expect_byte(mut input: impl Read, expected: u8) -> Result<()> {
+fn expect_byte(input: &mut impl Read, expected: u8) -> Result<()> {
     let mut actual = [0];
     input.read_exact(&mut actual).map_err(|error| {
         format!(
@@ -192,7 +192,7 @@ pub fn payload() -> Result<i32> {
     let mut output = io::stdout().lock();
     output.write_all(&[ENTERED])?;
     output.flush()?;
-    expect_byte(io::stdin().lock(), ARM)?;
+    expect_byte(&mut io::stdin().lock(), ARM)?;
 
     let mut mask = SigSet::empty();
     mask.add(NixSignal::SIGTERM);
