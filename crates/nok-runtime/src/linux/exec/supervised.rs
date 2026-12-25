@@ -2,12 +2,13 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use nix::unistd::ForkResult;
 use rustix::event::{PollFd, PollFlags, poll};
+use rustix::fs::{Dir, Mode, OFlags, PROC_SUPER_MAGIC};
 use rustix::process::{
     Pid, PidfdFlags, Signal, WaitOptions, getpid, kill_process, pidfd_open, pidfd_send_signal,
     setsid, waitpid,
@@ -19,6 +20,7 @@ use crate::linux::helper::FreshHelper;
 pub(super) struct Registration {
     command: OwnedFd,
     null: File,
+    fd_dir: Dir,
 }
 
 impl Registration {
@@ -32,14 +34,51 @@ impl Registration {
         // A private session binds even a late self-registration to this request.
         setsid()?;
         let null = File::open("/dev/null")?;
+        let fd_dir = host_fd_dir()?;
         let (owner, command) = exec_sync::pair()?;
         exec_sync::send(io::stdin(), Message::Relay, &[owner.as_fd()])?;
         drop(owner);
         match exec_sync::receive(io::stdin(), false)? {
-            Some(packet) if packet.message == Message::Launch => Ok(Self { command, null }),
+            Some(packet) if packet.message == Message::Launch => Ok(Self {
+                command,
+                null,
+                fd_dir,
+            }),
             _ => Err(io::ErrorKind::ConnectionAborted.into()),
         }
     }
+}
+
+fn host_fd_dir() -> io::Result<Dir> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let dir = rustix::fs::open("/proc/self/fd", flags, Mode::empty())?;
+    if rustix::fs::fstatfs(&dir)?.f_type != PROC_SUPER_MAGIC {
+        return Err(io::Error::other(
+            "ExecSync fd inventory requires host procfs",
+        ));
+    }
+    Dir::new(dir).map_err(Into::into)
+}
+
+fn verify_fds(mut dir: Dir, allowed: &[RawFd]) -> io::Result<()> {
+    let directory = dir.fd()?.as_raw_fd();
+    for entry in &mut dir {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        let fd = std::str::from_utf8(name)
+            .ok()
+            .and_then(|name| name.parse::<RawFd>().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if fd != directory && !allowed.contains(&fd) {
+            return Err(io::Error::other(format!(
+                "unexpected descriptor {fd} before ExecSync fork"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn run(
@@ -49,13 +88,16 @@ pub(super) fn run(
 ) -> io::Result<i32> {
     use rustix::process::{DumpableBehavior, set_dumpable_behavior};
 
-    // The gated child inherits the container's mounts and OCI restrictions. It
-    // holds no container namespace fd or host procfs handle across this fork.
-    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
     let Registration {
         command: socket,
         null,
+        fd_dir,
     } = registration;
+    // The listing was opened on host procfs before setns and is consumed
+    // here, before any process with these descriptors enters the target PID
+    // namespace. CLOEXEC alone would only protect the eventual exec.
+    verify_fds(fd_dir, &[0, 1, 2, socket.as_raw_fd(), null.as_raw_fd()])?;
+    set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
     match fresh.fork()? {
         ForkResult::Child => {
             // Replace the helper's cancellation fd with the workload's stdin
