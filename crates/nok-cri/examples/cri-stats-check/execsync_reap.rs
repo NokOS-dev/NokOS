@@ -20,7 +20,11 @@ use nok_runtime::CGROUP_ROOT;
 use nok_runtime::state::{self, ContainerState as SavedState, Store};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
-use rustix::process::{Pid, PidfdFlags, Signal, getppid, pidfd_open, pidfd_send_signal};
+use rustix::process::{
+    Pid, PidfdFlags, Signal, getpgid, getppid, getsid, pidfd_open, pidfd_send_signal,
+};
+use tokio::io::AsyncWriteExt;
+use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use tonic::client::Grpc;
 use tonic::codegen::{Service, http::Uri};
@@ -35,6 +39,8 @@ const TICK: Duration = Duration::from_millis(5);
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const EXEC: &str = "/runtime.v1.RuntimeService/ExecSync";
 const POD_STATUS: &str = "/runtime.v1.RuntimeService/PodSandboxStatus";
+const PRE_REGISTER: &str = "pre-register-helper";
+const PRE_REGISTER_SOCKET: &str = "nok-execsync-pre-register.sock";
 
 pub(super) async fn check(
     client: &mut Client,
@@ -44,7 +50,15 @@ pub(super) async fn check(
     case(client, sandbox, image, "normal", normal).await?;
     case(client, sandbox, image, "timeout", timeout).await?;
     case(client, sandbox, image, "cancel", cancelled).await?;
-    case(client, sandbox, image, "helper", helper_exit).await
+    case(client, sandbox, image, "helper", helper_exit).await?;
+    case(
+        client,
+        sandbox,
+        image,
+        PRE_REGISTER,
+        pre_register_helper_exit,
+    )
+    .await
 }
 
 async fn case(
@@ -185,6 +199,99 @@ async fn helper_exit(fixture: &Fixture, _: &mut Client) -> Result<()> {
         outcome => return Err(format!("ExecSync with a killed helper: {outcome:?}").into()),
     }
     execution.gone("helper").await
+}
+
+async fn pre_register_helper_exit(fixture: &Fixture, _: &mut Client) -> Result<()> {
+    let nokd = getppid()
+        .filter(|pid| *pid != Pid::INIT)
+        .ok_or("no fixture nokd parent")?
+        .as_raw_nonzero()
+        .get()
+        .unsigned_abs();
+    let nokd = Process::pin_current(nokd)?;
+    fixture.init.require_live()?;
+    let socket = fixture.tmp.join(PRE_REGISTER_SOCKET);
+    let listener = UnixListener::bind(&socket)?;
+    let mut call = fixture.call(PRE_REGISTER, 0, connect().await?);
+    let mut peer = tokio::select! {
+        biased;
+        result = &mut call.0 => return Err(format!("ExecSync returned before pre-registration barrier: {result:?}").into()),
+        accepted = tokio::time::timeout(OBSERVE, listener.accept()) => accepted??.0,
+    };
+    drop(listener);
+    fs::remove_file(socket)?;
+
+    // SO_PEERCRED identifies the forked child in our (host) PID namespace.
+    let peer_pid = peer.peer_cred()?.pid().ok_or("missing barrier peer PID")?;
+    let command = Process::pin_current(u32::try_from(peer_pid)?)?;
+    let helper = Process::pin_current(command.parent()?.ok_or("missing barrier child parent")?)?;
+    let members = fixture.members()?;
+    let child_pid = Pid::from_raw(peer_pid).ok_or("invalid barrier peer PID")?;
+    let helper_pid =
+        Pid::from_raw(i32::try_from(helper.pid)?).ok_or("invalid barrier helper PID")?;
+    if !members.contains(&command.pid)
+        || !members.contains(&helper.pid)
+        || pid_namespace(command.pid)? != fixture.pidns
+        || getpgid(Some(child_pid))? != child_pid
+        || getsid(Some(child_pid))? != helper_pid
+        || helper.parent()? != Some(nokd.pid)
+        || helper.pid == fixture.init.pid
+        || command.pid == fixture.init.pid
+    {
+        return Err("unexpected ExecSync pre-registration peer, group or parentage".into());
+    }
+    let execution = Execution { command, helper };
+    nokd.require_live()?;
+    execution.require_active()?;
+    call.require_pending()?;
+    println!(
+        "cri-stats: ExecSync {PRE_REGISTER} barrier reached id={} child={}:{} helper={}:{} pidns={}",
+        fixture.id,
+        execution.command.pid,
+        execution.command.ticks,
+        execution.helper.pid,
+        execution.helper.ticks,
+        fixture.pidns
+    );
+    let signalled = Instant::now();
+    pidfd_send_signal(&execution.helper.fd, Signal::KILL)?;
+    tokio::time::timeout(OBSERVE, async {
+        while !execution.helper.ended()? {
+            tokio::time::sleep(TICK).await;
+        }
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+    .await??;
+    nokd.require_live()?;
+    if execution.command.parent()? != Some(nokd.pid) {
+        return Err("pre-registration child was not adopted by the original nokd".into());
+    }
+    call.require_pending()?;
+    // Only now can this exact child publish Register. The workload is still gated.
+    peer.write_all(b"G").await?;
+    println!(
+        "cri-stats: ExecSync {PRE_REGISTER} helper exited before Register adoptive_ppid={} elapsed_us={}",
+        nokd.pid,
+        signalled.elapsed().as_micros()
+    );
+    match call.finish().await? {
+        Err(error)
+            if error.code() == Code::Internal
+                && error.message().contains("helper killed by signal 9") => {}
+        outcome => {
+            return Err(format!("ExecSync with helper killed before Register: {outcome:?}").into());
+        }
+    }
+    execution.gone(PRE_REGISTER).await?;
+    fixture.init.require_live()?;
+    if fixture
+        .tmp
+        .join("execsync-reap-pre-register-helper.ran")
+        .try_exists()?
+    {
+        return Err("ExecSync workload ran after helper died before Register".into());
+    }
+    Ok(())
 }
 
 /// Held across the existing log fixture's one nokd restart.
@@ -389,25 +496,31 @@ impl Fixture {
         })
     }
 
-    async fn start(
-        &self,
-        label: &str,
-        timeout: i64,
-        mut client: Client,
-    ) -> Result<(Execution, Call)> {
+    async fn start(&self, label: &str, timeout: i64, client: Client) -> Result<(Execution, Call)> {
         let nokd = getppid()
             .filter(|pid| *pid != Pid::INIT)
             .ok_or("no fixture nokd parent")?;
-        let request = request(&self.id, command(label), timeout);
-        let mut task = Call(tokio::spawn(async move {
-            rpc(&mut client, EXEC, request).await
-        }));
+        let mut task = self.call(label, timeout, client);
         let execution = tokio::select! {
             biased;
             result = &mut task.0 => return Err(format!("{label}: ExecSync returned before observation: {result:?}").into()),
             observed = tokio::time::timeout(OBSERVE, self.observe(label, nokd)) => observed??,
         };
         Ok((execution, task))
+    }
+
+    fn call(&self, label: &str, timeout: i64, mut client: Client) -> Call {
+        let request = request(&self.id, command(label), timeout);
+        Call(tokio::spawn(async move {
+            rpc(&mut client, EXEC, request).await
+        }))
+    }
+
+    fn members(&self) -> Result<Vec<u32>> {
+        Ok(fs::read_to_string(&self.cgroup)?
+            .split_ascii_whitespace()
+            .map(str::parse)
+            .collect::<std::result::Result<_, _>>()?)
     }
 
     async fn observe(&self, label: &str, nokd: Pid) -> Result<Execution> {
@@ -424,10 +537,7 @@ impl Fixture {
                 if inner <= 1 {
                     return Err("ExecSync payload is not a child in the container namespace".into());
                 }
-                let members: Vec<u32> = fs::read_to_string(&self.cgroup)?
-                    .split_ascii_whitespace()
-                    .map(str::parse)
-                    .collect::<std::result::Result<_, _>>()?;
+                let members = self.members()?;
                 for &pid in &members {
                     if start_ticks(pid)? != Some(ticks) {
                         continue;
@@ -549,6 +659,10 @@ struct Process {
 }
 
 impl Process {
+    fn pin_current(pid: u32) -> Result<Self> {
+        Self::pin(pid, start_ticks(pid)?.ok_or("missing ExecSync process")?)
+    }
+
     fn pin(pid: u32, ticks: u64) -> Result<Self> {
         let raw = Pid::from_raw(i32::try_from(pid)?).ok_or("invalid ExecSync PID")?;
         let process = Self {

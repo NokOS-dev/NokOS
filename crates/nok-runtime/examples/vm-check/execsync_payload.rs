@@ -9,6 +9,9 @@ pub fn run(label: &str) -> i32 {
     let result: Result<i32, Box<dyn std::error::Error>> = match label {
         "output" => large_output().map(|()| 0).map_err(Into::into),
         "normal" | "timeout" | "cancel" | "peer" | "helper" | "restart" => gated(label),
+        "pre-register-helper" => fs::File::create_new("/tmp/execsync-reap-pre-register-helper.ran")
+            .map(|_| 125)
+            .map_err(Into::into),
         _ => Err("unknown ExecSync fixture label".into()),
     };
     match result {
