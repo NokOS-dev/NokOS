@@ -12,6 +12,10 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/execsync_reap.rs"]
+mod execsync_reap;
+
+#[cfg(target_os = "linux")]
 #[path = "cri-stats-check/reopen.rs"]
 mod reopen;
 
@@ -160,6 +164,7 @@ mod linux {
             .await?;
             super::stop_start::check(&mut client, &pod.pod_sandbox_id, &sandbox, image.clone())
                 .await?;
+            super::execsync_reap::check(&mut client, &sandbox, &image).await?;
             super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await
         }
         .await;
