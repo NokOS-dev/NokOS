@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tonic::Status;
 
 use super::backend::{Backend, BackendError, State};
-use super::convert::{Context, convert, log_path, update_resources};
+use super::convert::{Context, convert, log_path, update_resources, wanted_user};
 use super::error::{ConvertError, clean_absolute};
 use super::mounts::{Files, resolv_conf};
 use super::record::{self, MountRecord, Record};
@@ -353,6 +353,9 @@ impl Containers {
                 old.id, metadata.name, metadata.attempt
             )));
         }
+        wanted_user(config)
+            .and_then(|wanted| wanted.validate_ids())
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let log_path = log_path(&sandbox.log_directory, &config.log_path)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let resolv = resolv_conf(sandbox_config.and_then(|c| c.dns_config.as_ref()))
