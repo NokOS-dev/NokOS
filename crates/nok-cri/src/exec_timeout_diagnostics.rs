@@ -3,7 +3,7 @@
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 use std::sync::OnceLock;
@@ -147,7 +147,7 @@ impl ExecTimeout {
             // WNOWAIT observes a waitable exit without taking it from its owner.
             let wait = member.command.as_ref().map(|fd| {
                 waitid(
-                    WaitId::PidFd(fd),
+                    WaitId::PidFd(fd.as_fd()),
                     WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
                 )
                 .map(|status| status.map(|s| (s.exit_status(), s.terminating_signal())))
