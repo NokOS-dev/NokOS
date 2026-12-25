@@ -329,6 +329,16 @@ impl Fixture {
             }),
             image: Some(image),
             command: vec!["/bin/check".into(), "payload".into(), "sleep".into()],
+            linux: Some(LinuxContainerConfig {
+                security_context: Some(LinuxContainerSecurityContext {
+                    seccomp: Some(SecurityProfile {
+                        profile_type: security_profile::ProfileType::RuntimeDefault.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let created: CreateContainerResponse = rpc(
