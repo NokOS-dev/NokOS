@@ -16,6 +16,28 @@ pub(super) struct CommandChild {
     start: u64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ReapedStatus {
+    Code(i32),
+    Signal(i32),
+}
+
+impl ReapedStatus {
+    pub(super) fn exit_code(&self) -> i32 {
+        match *self {
+            Self::Code(code) => code,
+            Self::Signal(signal) => 128 + signal,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ReapedCommand {
+    pub(super) status: ReapedStatus,
+    /// The child had no exit status when recovery attempted to kill it.
+    pub(super) forced: bool,
+}
+
 fn invalid() -> io::Error {
     io::Error::other("ExecSync child identity could not be verified")
 }
@@ -97,10 +119,11 @@ impl CommandChild {
     }
 
     /// May only be called after the exact helper is known to have exited.
-    pub(super) async fn reclaim(self) -> io::Result<()> {
+    pub(super) async fn reclaim(self) -> io::Result<Option<ReapedCommand>> {
         let Some(parent) = self.parent()? else {
-            // Already reaped by the original parent.
-            return Ok(());
+            // The pidfd no longer names a process. This wait did not
+            // observe who reaped it or how the command ended.
+            return Ok(None);
         };
         if parent != getpid() {
             return Err(io::Error::other(
@@ -110,18 +133,21 @@ impl CommandChild {
         let options = WaitIdOptions::EXITED | WaitIdOptions::NOHANG;
         // ECHILD here is an error. A pidfd by itself confers no wait ownership.
         let fd = self.fd;
-        if wait_exit(fd.as_fd(), options | WaitIdOptions::NOWAIT)?.is_none() {
+        let forced = wait_exit(fd.as_fd(), options | WaitIdOptions::NOWAIT)?.is_none();
+        let status = if forced {
             match pidfd_send_signal(&fd, Signal::KILL) {
                 Ok(()) | Err(rustix::io::Errno::SRCH) => {}
                 Err(error) => return Err(error.into()),
             }
             // Only a live adopted child needs a blocking wait. The RPC has
             // its own deadline and the request still holds its owner slot.
-            return tokio::task::spawn_blocking(move || consume(fd.as_fd(), WaitIdOptions::EXITED))
+            tokio::task::spawn_blocking(move || consume(fd.as_fd(), WaitIdOptions::EXITED))
                 .await
-                .map_err(io::Error::other)?;
-        }
-        consume(fd.as_fd(), options)
+                .map_err(io::Error::other)??
+        } else {
+            consume(fd.as_fd(), options)?
+        };
+        Ok(Some(ReapedCommand { status, forced }))
     }
 }
 
@@ -137,10 +163,16 @@ fn wait_exit(
     }
 }
 
-fn consume(fd: BorrowedFd<'_>, options: WaitIdOptions) -> io::Result<()> {
-    wait_exit(fd, options)?
-        .map(|_| ())
-        .ok_or_else(|| io::Error::other("ExecSync adopted child has no exit state"))
+fn consume(fd: BorrowedFd<'_>, options: WaitIdOptions) -> io::Result<ReapedStatus> {
+    let status = wait_exit(fd, options)?
+        .ok_or_else(|| io::Error::other("ExecSync adopted child has no exit state"))?;
+    if let Some(code) = status.exit_status() {
+        Ok(ReapedStatus::Code(code))
+    } else if let Some(signal) = status.terminating_signal() {
+        Ok(ReapedStatus::Signal(signal))
+    } else {
+        Err(io::Error::other("unexpected ExecSync child wait status"))
+    }
 }
 
 #[cfg(test)]
@@ -224,7 +256,7 @@ mod tests {
         assert_eq!(adopted.parent().unwrap(), Some(getpid()));
         helper.wait().unwrap();
 
-        tokio::runtime::Builder::new_current_thread()
+        let reaped = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
@@ -232,8 +264,15 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), adopted.reclaim())
                     .await
                     .unwrap()
-                    .unwrap();
+                    .unwrap()
             });
+        assert_eq!(
+            reaped,
+            Some(ReapedCommand {
+                status: ReapedStatus::Signal(9),
+                forced: true
+            }),
+        );
         assert_eq!(host_pid(command_fd.as_fd()).unwrap(), None);
         assert_eq!(
             waitid(

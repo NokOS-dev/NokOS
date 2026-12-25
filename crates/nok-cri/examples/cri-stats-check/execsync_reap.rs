@@ -180,8 +180,9 @@ async fn helper_exit(fixture: &Fixture, _: &mut Client) -> Result<()> {
     // path. Kill only its pinned helper, never the group or the command.
     pidfd_send_signal(&execution.helper.fd, Signal::KILL)?;
     let outcome = call.finish().await?;
-    if outcome.as_ref().is_ok_and(|reply| reply.exit_code == 0) {
-        return Err("ExecSync with a killed helper reported success".into());
+    match outcome {
+        Err(error) if error.code() == Code::Internal => {}
+        outcome => return Err(format!("ExecSync with a killed helper: {outcome:?}").into()),
     }
     execution.gone("helper").await
 }

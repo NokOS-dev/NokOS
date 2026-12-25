@@ -347,11 +347,11 @@ pub async fn run_sync(
         None => child.wait().await,
     };
     let status = waited.map_err(|e| SyncError::Failed(format!("wait: {e}")))?;
-    Ok(sync_output(status, stdout, stderr).await)
+    Ok(sync_output(code(status), stdout, stderr).await)
 }
 
 pub(super) async fn sync_output(
-    status: ExitStatus,
+    code: i32,
     stdout: Option<JoinHandle<Vec<u8>>>,
     stderr: Option<JoinHandle<Vec<u8>>>,
 ) -> SyncOutput {
@@ -368,7 +368,7 @@ pub(super) async fn sync_output(
     SyncOutput {
         stdout: output(stdout).await.unwrap_or_default(),
         stderr: output(stderr).await.unwrap_or_default(),
-        code: code(status),
+        code,
     }
 }
 

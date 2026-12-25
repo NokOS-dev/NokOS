@@ -5,6 +5,7 @@ mod child;
 use std::future::pending;
 use std::io;
 use std::os::fd::OwnedFd;
+use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use tokio::sync::{Semaphore, oneshot};
 use tokio::time::{Instant, sleep_until};
 
 use super::exec::{SyncError, SyncOutput, collect, sync_output};
-use child::CommandChild;
+use child::{CommandChild, ReapedCommand};
 
 const REGISTER_LIMIT: Duration = Duration::from_secs(1);
 const CLEANUP_LIMIT: Duration = Duration::from_secs(1);
@@ -73,6 +74,7 @@ struct Gate {
     command: Option<Socket>,
     child: Option<CommandChild>,
     finished: bool,
+    released: bool,
 }
 
 impl Gate {
@@ -104,7 +106,7 @@ impl Gate {
         Ok(())
     }
 
-    fn release(&self, helper: Pid) -> io::Result<bool> {
+    fn release(&mut self, helper: Pid) -> io::Result<bool> {
         let (Some(socket), Some(child)) = (&self.command, &self.child) else {
             return Ok(false);
         };
@@ -112,6 +114,7 @@ impl Gate {
             return Ok(false);
         }
         exec_sync::send(socket, Message::Release, &[])?;
+        self.released = true;
         Ok(true)
     }
 
@@ -130,6 +133,42 @@ struct Session {
     gate: Gate,
 }
 
+struct Completion {
+    helper: ExitStatus,
+    released: bool,
+    reaped: Option<ReapedCommand>,
+}
+
+impl Completion {
+    fn exit_code(self) -> std::result::Result<i32, SyncError> {
+        if self.released
+            && let Some(command) = &self.reaped
+            && !command.forced
+        {
+            // An already ended command was consumed by nokd. Its observed
+            // status takes precedence over the helper's own exit.
+            return Ok(command.status.exit_code());
+        }
+        if let Some(signal) = self.helper.signal() {
+            return Err(failed(format!(
+                "helper killed by signal {signal}, command exit status unavailable"
+            )));
+        }
+        match self.helper.code() {
+            // Preserve command-not-found and setup errors from the helper,
+            // including before any command could register.
+            Some(code @ (126 | 127)) => Ok(code),
+            // A normally exiting helper forwards its waited command's code.
+            // For a signalled command this is a normal helper exit of 128+n.
+            Some(code) if self.released && self.reaped.is_none() => Ok(code),
+            _ => Err(failed(format!(
+                "command exit status unavailable (helper {})",
+                self.helper
+            ))),
+        }
+    }
+}
+
 impl Session {
     fn stop_helper(&self) -> io::Result<()> {
         match pidfd_send_signal(&self.helper_fd, Signal::KILL) {
@@ -138,7 +177,7 @@ impl Session {
         }
     }
 
-    async fn cleanup(mut self, started: Instant) -> io::Result<ExitStatus> {
+    async fn cleanup(mut self, started: Instant) -> io::Result<Completion> {
         self.gate.cancel();
         let limit = started + HELPER_CANCEL_LIMIT;
         // Do not consume the helper wait while the registration endpoint can
@@ -162,11 +201,19 @@ impl Session {
                 }
             }
         };
-        if let Some(child) = self.gate.child {
-            child.reclaim().await?;
+        let reaped = match self.gate.child {
+            Some(child) => child.reclaim().await?,
+            None => None,
+        };
+        if let Some(command) = &reaped {
+            tracing::debug!(?command, "reaped adopted ExecSync command");
         }
         gate?;
-        status
+        Ok(Completion {
+            helper: status?,
+            released: self.gate.released,
+            reaped,
+        })
     }
 }
 
@@ -283,15 +330,15 @@ async fn supervise(
     };
 
     let result = match end {
-        End::Helper => match cleaned {
-            Ok(status) if !reply.is_closed() => Ok(sync_output(status, stdout, stderr).await),
-            Ok(_) => {
-                drop_output(stdout, stderr);
-                return;
-            }
+        End::Helper if reply.is_closed() => {
+            drop_output(stdout, stderr);
+            return;
+        }
+        End::Helper => match cleaned.map_err(failed).and_then(Completion::exit_code) {
+            Ok(code) => Ok(sync_output(code, stdout, stderr).await),
             Err(error) => {
                 drop_output(stdout, stderr);
-                Err(failed(error))
+                Err(error)
             }
         },
         End::Cancel | End::Failed(_) => {
@@ -350,6 +397,7 @@ async fn start_helper(command: Command) -> io::Result<(Session, Instant)> {
         command: None,
         child: None,
         finished: false,
+        released: false,
     };
     Ok((
         Session {
@@ -367,6 +415,76 @@ mod tests {
     use std::os::fd::AsFd;
 
     use super::*;
+    use child::ReapedStatus;
+
+    #[test]
+    fn normal_helper_codes_are_distinct_from_helper_signals() {
+        for code in [0, 7, 126, 127, 137] {
+            let completion = Completion {
+                helper: ExitStatus::from_raw(code << 8),
+                released: true,
+                reaped: None,
+            };
+            assert_eq!(completion.exit_code().unwrap(), code);
+        }
+        let signalled_helper = Completion {
+            helper: ExitStatus::from_raw(9),
+            released: true,
+            reaped: None,
+        };
+        assert!(matches!(
+            signalled_helper.exit_code(),
+            Err(SyncError::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn unregistered_commands_only_preserve_known_startup_codes() {
+        for code in [126, 127] {
+            let completion = Completion {
+                helper: ExitStatus::from_raw(code << 8),
+                released: false,
+                reaped: None,
+            };
+            assert_eq!(completion.exit_code().unwrap(), code);
+        }
+        for raw in [0, 9, 137 << 8] {
+            let completion = Completion {
+                helper: ExitStatus::from_raw(raw),
+                released: false,
+                reaped: None,
+            };
+            assert!(matches!(completion.exit_code(), Err(SyncError::Failed(_))));
+        }
+    }
+
+    #[test]
+    fn uses_observed_command_status_after_helper_death_but_not_cleanup_kill() {
+        for status in [ReapedStatus::Code(7), ReapedStatus::Signal(15)] {
+            let expected = status.exit_code();
+            let completion = Completion {
+                helper: ExitStatus::from_raw(9),
+                released: true,
+                reaped: Some(ReapedCommand {
+                    status,
+                    forced: false,
+                }),
+            };
+            assert_eq!(completion.exit_code().unwrap(), expected);
+        }
+        let killed_during_recovery = Completion {
+            helper: ExitStatus::from_raw(9),
+            released: true,
+            reaped: Some(ReapedCommand {
+                status: ReapedStatus::Signal(9),
+                forced: true,
+            }),
+        };
+        assert!(matches!(
+            killed_during_recovery.exit_code(),
+            Err(SyncError::Failed(_))
+        ));
+    }
 
     #[tokio::test]
     async fn sequenced_socket_reads_a_late_registration_after_cancel() {
