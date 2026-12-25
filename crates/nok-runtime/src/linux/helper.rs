@@ -77,7 +77,7 @@ pub fn helper_main(args: &[String]) -> i32 {
     if let [mode, rest @ ..] = args
         && mode == "exec"
     {
-        return super::exec::helper_main(rest);
+        return super::exec::helper_main(rest, FreshHelper::check);
     }
     let [dir, cgroup] = args else {
         eprintln!("usage: runtime-init <container dir> <cgroup dir> | sandbox <sandbox dir>");

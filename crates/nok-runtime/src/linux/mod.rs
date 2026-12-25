@@ -491,6 +491,33 @@ impl Runtime {
         args: &[String],
         tty: bool,
     ) -> Result<Command, Error> {
+        self.prepare_exec_command(
+            container,
+            args,
+            if tty {
+                exec::Mode::Tty
+            } else {
+                exec::Mode::Pipes
+            },
+        )
+    }
+
+    /// The private helper with a dedicated control socket on stdin. Its
+    /// non-TTY workload still receives /dev/null as stdin.
+    pub fn exec_sync_command(
+        &self,
+        container: &Container,
+        args: &[String],
+    ) -> Result<Command, Error> {
+        self.prepare_exec_command(container, args, exec::Mode::Sync)
+    }
+
+    fn prepare_exec_command(
+        &self,
+        container: &Container,
+        args: &[String],
+        mode: exec::Mode,
+    ) -> Result<Command, Error> {
         if args.is_empty() {
             return Err(Error::Setup("exec: no command".to_owned()));
         }
@@ -513,13 +540,13 @@ impl Runtime {
                 &text(&container.cgroup)?,
                 container.pid.as_raw_nonzero().get(),
                 container.start_time,
-                tty,
+                mode,
                 args,
             ))
             .env_clear();
         // With a tty the helper starts a session, which a group leader
         // cannot.
-        if !tty {
+        if mode == exec::Mode::Pipes {
             std::os::unix::process::CommandExt::process_group(&mut command, 0);
         }
         Ok(command)
