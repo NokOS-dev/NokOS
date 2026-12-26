@@ -11,6 +11,7 @@
 //! the cgroup tree only use plain file operations, so they are tested on a
 //! directory that looks like one.
 
+pub mod io_metrics;
 pub mod metrics;
 pub mod parse;
 mod sys;
