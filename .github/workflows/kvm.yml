@@ -12,6 +12,10 @@ on:
         description: "Also run the test cluster with a NokOS worker after the boots (takes ~30 minutes)"
         type: boolean
         default: false
+      critest:
+        description: "Also run the full CRI validation suite in one NokOS VM"
+        type: boolean
+        default: false
       fuzz_minutes:
         description: "Also fuzz for this many minutes with fuzz.yml (0 = no); for trying a branch"
         type: number
@@ -90,7 +94,7 @@ jobs:
     needs: builder-image
     if: github.repository == 'NokOS-dev/NokOS'
     runs-on: [self-hosted, linux, x64, kvm]
-    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.cluster) && 110 || 60 }}
+    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' && inputs.critest) && 190 || (github.event_name == 'workflow_dispatch' && inputs.cluster) && 110 || 60 }}
     steps:
       - name: Restore workspace ownership (before checkout)
         run: bash -c "$RESTORE_OWNERSHIP"
@@ -161,10 +165,11 @@ jobs:
           path: target/cluster/*/console.log
           if-no-files-found: ignore
       - name: "Cluster: down"
+        id: cluster-down
         if: always() && github.event_name == 'workflow_dispatch' && inputs.cluster
         run: cargo xtask cluster down
       - name: NRI lifecycle with the pinned Go Stub
-        if: "!cancelled() && github.event_name == 'workflow_dispatch' && steps.image.outcome == 'success'"
+        if: "!cancelled() && github.event_name == 'workflow_dispatch' && steps.image.outcome == 'success' && steps.cluster-down.outcome != 'failure'"
         timeout-minutes: 10
         run: cargo xtask test nri
       - name: Upload NRI console
@@ -173,6 +178,27 @@ jobs:
         with:
           name: nri-vm-console
           path: target/xtask/test-nri/console.log
+          if-no-files-found: ignore
+      # After cluster down: the 3 GB validation VM never overlaps the cluster.
+      - name: Full critest validation (WBS 3.14)
+        if: >-
+          always() && !cancelled() && github.event_name == 'workflow_dispatch' && inputs.critest &&
+          steps.image.outcome == 'success' && steps.cluster-down.outcome != 'failure'
+        timeout-minutes: 70
+        run: cargo xtask test critest
+      - name: Upload critest console and reports
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.critest
+        uses: actions/upload-artifact@v4
+        with:
+          name: critest-results
+          path: |
+            target/xtask/test-critest/console.log
+            target/xtask/test-critest/inventory.json
+            target/xtask/test-critest/release-inventory.json
+            target/xtask/test-critest/nri-build-info.txt
+            target/xtask/test-critest/results.json
+            target/xtask/test-critest/summary.json
+            target/xtask/test-critest/environment-error.txt
           if-no-files-found: ignore
       - name: Restore workspace ownership
         if: always()
