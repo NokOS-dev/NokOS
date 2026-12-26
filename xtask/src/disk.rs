@@ -179,7 +179,7 @@ pub fn run(arch: Arch, qcow2: bool, check: bool) -> Result<()> {
 }
 
 /// Writes the ESP image and the disk image in `out`, from `out/rootfs.erofs`.
-fn assemble(out: &Path, kernel: &Path) -> Result<()> {
+pub(crate) fn assemble(out: &Path, kernel: &Path) -> Result<()> {
     let (partitions, sectors) = placed()?;
     let esp = out.join(ESP_IMAGE);
     let erofs = out.join(rootfs::IMAGE);

@@ -552,14 +552,27 @@ const CASES: &[Case] = &[
         absent: &["cri-apparmor: FAILED", "AppArmor policy unavailable"],
     },
     // The real CRI socket, Pod and container cgroups and log rotation (WBS 3.12).
+    // Keep the snapshots on a fresh guest STATE disk for block I/O accounting.
     Case {
         name: "cri-stats",
-        var: IN_MEMORY,
+        var: &[
+            "/dev/vda1 mounted on /var",
+            "/var is on the STATE partition",
+        ],
         service: &["nokd started", "CRI server listening on /run/nok/cri.sock"],
         messages: &[
             "cri-stats: ContainerStats ok",
+            "cri-stats: cgroup files memory.swap.current=",
+            "cri-stats: live swap and CPU control metrics ok",
+            "cri-stats: cgroup metrics and legacy ContainerStats ok",
+            "cri-stats: process and FD metrics ok",
+            "cri-stats: upper metrics write and delete ok",
+            "cri-stats: STATE block I/O charged to container",
+            "pod-network-metrics-check: all passed",
+            "cri-stats: metrics RPC schema and live container ok",
             "cri-stats: ListPodSandboxStats ok",
             "cri-stats: UpdateContainerResources ok",
+            "cri-stats: metrics RPC omits stopped container",
             "cri-stats: ListContainerStats ok",
             "cri-stats: PodSandboxStats ok",
             "early SIGTERM waiting for PID 1 readiness",
@@ -574,12 +587,13 @@ const CASES: &[Case] = &[
             "cri-stats: SupplementalGroupsPolicy advertised after restart",
             "cri-stats: SupplementalGroupsPolicy Merge after restart ok",
             "cri-stats: SupplementalGroupsPolicy Strict after restart ok",
+            "cri-stats: metrics RPC preserves attribution after nokd restart",
             "cri-stats: recursive read-only mounts ok",
             "cri-stats: all passed",
         ],
         end: None,
         outside: None,
-        state: None,
+        state: Some(StateDisk::New("cri-stats-state.img")),
         image: None,
         rdinit: Some("/tmpfs-root"),
         absent: &["cri-stats: FAILED", "registry settings are not used"],
@@ -1007,6 +1021,10 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         "cri-stats-check",
         "--example",
         "cri-apparmor-check",
+        "--package",
+        "nokd",
+        "--example",
+        "pod-network-metrics-check",
         "--target",
         Arch::X86_64.musl_target(),
     ]);
@@ -1065,6 +1083,11 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             "usr/bin/cri-stats-check",
             0o755,
             read(&examples.join("cri-stats-check"))?,
+        ),
+        (
+            "usr/bin/pod-network-metrics-check",
+            0o755,
+            read(&examples.join("pod-network-metrics-check"))?,
         ),
         (
             "usr/bin/nokd-real",
@@ -1238,20 +1261,21 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             )
         })
         .transpose()?;
-    // The disk image boots from the first disk and has the configuration drive
-    // as the second; the initramfs boots have only one disk.
-    let (drive, config) = match case.image {
+    // When a boot uses a data disk, attach its configuration drive second.
+    // Keep the standalone configuration drives at their existing first slot.
+    let disk = match case.image {
         Some(step) => {
             fs::copy(files.firmware.1, &vars)?;
-            (Some(disk_image(files.work, files.image, step)?), config)
+            Some(disk_image(files.work, files.image, step)?)
         }
-        None if config.is_some() => (config, None),
-        None => (
-            case.state
-                .map(|step| state_disk(files.work, step))
-                .transpose()?,
-            None,
-        ),
+        None => case
+            .state
+            .map(|step| state_disk(files.work, step))
+            .transpose()?,
+    };
+    let (drive, config) = match disk {
+        Some(disk) => (Some(disk), config),
+        None => (config, None),
     };
     let mut cmd = vm::direct_boot_command(&DirectBoot {
         arch: Arch::X86_64,
@@ -1835,6 +1859,7 @@ mod tests {
             steps,
             [
                 StateDisk::New("unpack-state.img"),
+                StateDisk::New("cri-stats-state.img"),
                 StateDisk::New(STATE_IMAGE),
                 StateDisk::Same,
                 StateDisk::Grow,

@@ -1059,6 +1059,27 @@ mod linux {
         Ok(())
     }
 
+    fn write_block_io_probe() -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags, open};
+
+        #[repr(C, align(4096))]
+        struct Block([u8; 4096]);
+
+        // Aligned O_DIRECT writes reach the ext4 backing device from this
+        // process rather than depending on buffered writeback attribution.
+        let fd = open(
+            "/tmp/nok-metrics-io",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::DIRECT,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        let mut file = fs::File::from(fd);
+        let block = Block([0x5a; 4096]);
+        for _ in 0..64 {
+            file.write_all(&block.0)?;
+        }
+        file.sync_all()
+    }
+
     /// Inside the container.
     fn payload(mode: &str) -> i32 {
         match mode {
@@ -1067,6 +1088,43 @@ mod linux {
                 0
             }
             "exec-inspect" => super::exec::inspect(),
+            "metrics-idle" => match std::net::UdpSocket::bind(("127.0.0.1", 0)) {
+                Ok(socket) => {
+                    std::thread::sleep(Duration::from_secs(60));
+                    drop(socket);
+                    0
+                }
+                Err(error) => {
+                    eprintln!("metrics socket: {error}");
+                    1
+                }
+            },
+            "metrics-io-write" => match write_block_io_probe() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{mode}: {error}");
+                    1
+                }
+            },
+            "metrics-write" | "metrics-unlink" => {
+                const PATH: &str = "/tmp/nok-metrics-usage";
+                let result = if mode == "metrics-write" {
+                    use std::io::Write as _;
+                    fs::File::create(PATH).and_then(|mut file| {
+                        file.write_all(&[0x5a; 64 * 1024])?;
+                        file.sync_all()
+                    })
+                } else {
+                    fs::remove_file(PATH)
+                };
+                match result {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("{mode}: {error}");
+                        1
+                    }
+                }
+            }
             "rro-probe" | "ro-probe" => match probe_read_only_mounts(mode) {
                 Ok(()) => 0,
                 Err(error) => {

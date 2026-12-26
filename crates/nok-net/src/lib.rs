@@ -5,6 +5,8 @@
 
 pub mod cni;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod interface_stats;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod lease;
 #[cfg(target_os = "linux")]

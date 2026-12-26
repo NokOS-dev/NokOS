@@ -12,8 +12,20 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/block_io.rs"]
+mod block_io;
+
+#[cfg(target_os = "linux")]
 #[path = "cri-stats-check/groups.rs"]
 mod groups;
+
+#[cfg(target_os = "linux")]
+#[path = "cri-stats-check/metrics.rs"]
+mod metrics;
+
+#[cfg(target_os = "linux")]
+#[path = "cri-stats-check/metrics_rpc.rs"]
+mod metrics_rpc;
 
 #[cfg(target_os = "linux")]
 #[path = "cri-stats-check/reopen.rs"]
@@ -173,10 +185,21 @@ mod linux {
             let mounts =
                 super::rro::start(&mut client, &pod.pod_sandbox_id, &sandbox, &image).await?;
             let recovered: Result<()> = async {
+                let before =
+                    super::metrics_rpc::sample_recovery(&mut client, &pod.pod_sandbox_id).await?;
                 super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await?;
                 mounts.check_recovered(&mut client).await?;
                 println!("cri-stats: recursive read-only mounts after nokd restart ok");
-                super::groups::check_recovered(&mut client, &groups).await
+                super::groups::check_recovered(&mut client, &groups).await?;
+                let after =
+                    super::metrics_rpc::sample_recovery(&mut client, &pod.pod_sandbox_id).await?;
+                if before != after {
+                    return Err(
+                        "metrics catalog or container start values changed after restart".into(),
+                    );
+                }
+                println!("cri-stats: metrics RPC preserves attribution after nokd restart");
+                Ok(())
             }
             .await;
             let cleaned = mounts.remove(&mut client).await;
@@ -211,12 +234,13 @@ mod linux {
                 attempt: 0,
             }),
             image: Some(image),
-            command: vec!["/bin/check".into(), "payload".into(), "sleep".into()],
+            command: vec!["/bin/check".into(), "payload".into(), "metrics-idle".into()],
             labels: [("test".into(), "cri-stats".into())].into(),
             log_path: "sleeper.log".into(),
             linux: Some(LinuxContainerConfig {
                 resources: Some(LinuxContainerResources {
                     memory_limit_in_bytes: MEMORY_LIMIT as i64,
+                    memory_swap_limit_in_bytes: MEMORY_LIMIT as i64,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -438,6 +462,13 @@ mod linux {
             return Err(format!("missing container: {missing:?}").into());
         }
         println!("cri-stats: ContainerStats ok");
+        super::metrics::check(&cgroup, before, &stats, &sandbox)?;
+        super::metrics::check_processes(&cgroup, &stats, &sandbox).await?;
+        super::metrics::check_filesystem(client, &stats, &sandbox).await?;
+        let identity = super::metrics::labels(&stats, &sandbox)?;
+        super::block_io::check(client, identity, &cgroup).await?;
+        super::metrics::check_network()?;
+        super::metrics_rpc::check(client, pod, identity).await?;
 
         let filter = ContainerStatsFilter {
             id: id.clone(),
@@ -497,6 +528,7 @@ mod linux {
             },
         )
         .await?;
+        super::metrics_rpc::check_stopped(client, &id).await?;
         let stopped_update = update(client, &id, LinuxContainerResources::default()).await;
         if !matches!(&stopped_update, Err(e) if e.code() == tonic::Code::FailedPrecondition) {
             return Err(format!("expected stopped update failure: {stopped_update:?}").into());

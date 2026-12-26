@@ -12,6 +12,8 @@ use tonic::{Request, Response, Status};
 
 use crate::containers::Containers;
 
+#[path = "runtime_metrics.rs"]
+mod metrics_service;
 #[path = "runtime_nri.rs"]
 mod nri_lifecycle;
 use crate::sandbox::{Pods, record::Record};
@@ -30,18 +32,19 @@ use crate::v1::{
     ContainerStatusRequest, ContainerStatusResponse, CreateContainerRequest,
     CreateContainerResponse, LinuxPodSandboxStats, LinuxRuntimeConfiguration,
     ListContainerStatsRequest, ListContainerStatsResponse, ListContainersRequest,
-    ListContainersResponse, ListPodSandboxRequest, ListPodSandboxResponse,
-    ListPodSandboxStatsRequest, ListPodSandboxStatsResponse, PodSandboxAttributes,
-    PodSandboxFilter, PodSandboxStats, PodSandboxStatsRequest, PodSandboxStatsResponse,
-    PodSandboxStatusRequest, PodSandboxStatusResponse, ProcessUsage, RemoveContainerRequest,
-    RemoveContainerResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
-    ReopenContainerLogRequest, ReopenContainerLogResponse, RunPodSandboxRequest,
-    RunPodSandboxResponse, RuntimeCondition, RuntimeConfigRequest, RuntimeConfigResponse,
-    RuntimeFeatures, RuntimeHandler, RuntimeHandlerFeatures, RuntimeStatus, StartContainerRequest,
-    StartContainerResponse, StatusRequest, StatusResponse, StopContainerRequest,
-    StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse, UInt64Value,
-    UpdateContainerResourcesRequest, UpdateContainerResourcesResponse, UpdateRuntimeConfigRequest,
-    UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
+    ListContainersResponse, ListMetricDescriptorsRequest, ListMetricDescriptorsResponse,
+    ListPodSandboxMetricsRequest, ListPodSandboxMetricsResponse, ListPodSandboxRequest,
+    ListPodSandboxResponse, ListPodSandboxStatsRequest, ListPodSandboxStatsResponse,
+    PodSandboxAttributes, PodSandboxFilter, PodSandboxStats, PodSandboxStatsRequest,
+    PodSandboxStatsResponse, PodSandboxStatusRequest, PodSandboxStatusResponse, ProcessUsage,
+    RemoveContainerRequest, RemoveContainerResponse, RemovePodSandboxRequest,
+    RemovePodSandboxResponse, ReopenContainerLogRequest, ReopenContainerLogResponse,
+    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeCondition, RuntimeConfigRequest,
+    RuntimeConfigResponse, RuntimeFeatures, RuntimeHandler, RuntimeHandlerFeatures, RuntimeStatus,
+    StartContainerRequest, StartContainerResponse, StatusRequest, StatusResponse,
+    StopContainerRequest, StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse,
+    UInt64Value, UpdateContainerResourcesRequest, UpdateContainerResourcesResponse,
+    UpdateRuntimeConfigRequest, UpdateRuntimeConfigResponse, VersionRequest, VersionResponse,
 };
 
 /// Version of the kubelet runtime API that kubelet itself sends; every CRI
@@ -65,6 +68,7 @@ pub struct Runtime {
     containers: Arc<Containers>,
     streaming: Option<Arc<Streaming>>,
     nri: Option<Arc<nri_lifecycle::Lifecycle>>,
+    metrics_slot: Arc<tokio::sync::Semaphore>,
     /// Whether `Status` was asked for: kubelet does so every few seconds, and
     /// the first time is logged (WBS 3.9).
     status_asked: AtomicBool,
@@ -77,6 +81,7 @@ impl Runtime {
             containers,
             streaming: None,
             nri: None,
+            metrics_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             status_asked: AtomicBool::new(false),
         }
     }
@@ -388,6 +393,23 @@ impl RuntimeService for Runtime {
             .stats(&request.into_inner().container_id)
             .await?;
         Ok(Response::new(ContainerStatsResponse { stats: Some(stats) }))
+    }
+
+    async fn list_metric_descriptors(
+        &self,
+        _request: Request<ListMetricDescriptorsRequest>,
+    ) -> Result<Response<ListMetricDescriptorsResponse>, Status> {
+        Ok(Response::new(ListMetricDescriptorsResponse {
+            descriptors: crate::metrics::descriptors(),
+        }))
+    }
+
+    async fn list_pod_sandbox_metrics(
+        &self,
+        _request: Request<ListPodSandboxMetricsRequest>,
+    ) -> Result<Response<ListPodSandboxMetricsResponse>, Status> {
+        let pod_metrics = self.collect_runtime_metrics().await?;
+        Ok(Response::new(ListPodSandboxMetricsResponse { pod_metrics }))
     }
 
     async fn list_container_stats(

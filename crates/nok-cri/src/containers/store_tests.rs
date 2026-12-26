@@ -83,6 +83,8 @@ struct Fake {
     fail_reopen: bool,
     reopened: Mutex<Vec<String>>,
     vanish_on_stats: Mutex<Option<String>>,
+    fail_metrics: bool,
+    pause_metrics: Mutex<Option<StatsPause>>,
 }
 
 impl Fake {
@@ -205,6 +207,34 @@ impl Backend for Fake {
             },
             ..Default::default()
         })
+    }
+
+    fn metrics(
+        &self,
+        labels: ContainerLabels<'_>,
+        _deadline: Instant,
+    ) -> Result<Option<Vec<crate::v1::Metric>>, Status> {
+        if !self
+            .state(labels.id)
+            .is_some_and(|state| state.status == nok_runtime::Status::Running)
+        {
+            return Ok(None);
+        }
+        let pause = self.pause_metrics.lock().unwrap().take();
+        if let Some((entered, resume)) = pause {
+            entered.notify_one();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        if self.fail_metrics {
+            return Err(Status::not_found("metrics input not found"));
+        }
+        Ok(Some(
+            crate::metrics::process_samples(
+                labels,
+                &nok_runtime::process_metrics::ProcessMetrics::default(),
+            )
+            .into(),
+        ))
     }
 
     fn reopen_log(&self, id: &str) -> Result<(), BackendError> {
@@ -835,6 +865,159 @@ async fn list_container_stats_propagates_read_failures_only_for_matches() {
         .unwrap_err();
     assert_eq!(error.code(), tonic::Code::Internal);
     assert_eq!(error.message(), "cgroup read failed");
+}
+
+#[tokio::test]
+async fn container_metrics_use_exact_sandbox_and_bound_nested_wire_size() {
+    use prost::Message;
+
+    let s = setup("metric-budgets", Fake::default()).await;
+    let first = s
+        .containers
+        .create(&s.sandbox, &config("first", "nginx"), None)
+        .await
+        .unwrap();
+    let second = s
+        .containers
+        .create(&s.sandbox, &config("second", "nginx"), None)
+        .await
+        .unwrap();
+    let _created = s
+        .containers
+        .create(&s.sandbox, &config("created", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&first).await.unwrap();
+    s.containers.start(&second).await.unwrap();
+    let list = |max, bytes| {
+        s.containers.metrics_for_pod(
+            &s.sandbox,
+            "default",
+            "web",
+            Instant::now() + Duration::from_secs(5),
+            max,
+            bytes,
+        )
+    };
+    let observed = list(3, usize::MAX).await.unwrap();
+    assert_eq!(observed.len(), 2);
+    for (id, name) in [(first, "first"), (second, "second")] {
+        let sample = observed
+            .iter()
+            .find(|sample| sample.container_id == id)
+            .unwrap();
+        assert_eq!(
+            sample.metrics[0].label_values,
+            [name, id.as_str(), "default", "web"]
+        );
+    }
+    let nested = crate::v1::PodSandboxMetrics {
+        container_metrics: observed.clone(),
+        ..Default::default()
+    }
+    .encoded_len();
+    assert_eq!(list(3, nested).await.unwrap(), observed);
+    assert_eq!(
+        list(3, nested - 1).await.unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    assert_eq!(
+        list(1, nested).await.unwrap_err().code(),
+        tonic::Code::ResourceExhausted
+    );
+    assert!(
+        s.containers
+            .metrics_for_pod(
+                &s.sandbox[..16],
+                "default",
+                "web",
+                Instant::now() + Duration::from_secs(5),
+                0,
+                0,
+            )
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn container_metrics_keep_provider_errors_only_for_the_same_record() {
+    let s = setup(
+        "metric-removal",
+        Fake {
+            fail_metrics: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let error = s
+        .containers
+        .metrics_for_pod(&s.sandbox, "default", "web", deadline, 1, 4096)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::NotFound);
+    assert_eq!(error.message(), "metrics input not found");
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (resume, paused) = std::sync::mpsc::channel();
+    *s.fake.pause_metrics.lock().unwrap() = Some((entered.clone(), paused));
+    let containers = s.containers.clone();
+    let sandbox = s.sandbox.clone();
+    let metrics = tokio::spawn(async move {
+        containers
+            .metrics_for_pod(&sandbox, "default", "web", deadline, 1, 4096)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    assert!(s.containers.records().remove(&id).is_some());
+    resume.send(()).unwrap();
+    assert!(metrics.await.unwrap().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn container_metrics_await_the_worker_after_its_deadline() {
+    let s = setup("metric-deadline", Fake::default()).await;
+    let id = s
+        .containers
+        .create(&s.sandbox, &config("app", "nginx"), None)
+        .await
+        .unwrap();
+    s.containers.start(&id).await.unwrap();
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (resume, paused) = std::sync::mpsc::channel();
+    *s.fake.pause_metrics.lock().unwrap() = Some((entered.clone(), paused));
+    let containers = s.containers.clone();
+    let sandbox = s.sandbox.clone();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let metrics = tokio::spawn(async move {
+        containers
+            .metrics_for_pod(&sandbox, "default", "web", deadline, 1, 4096)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    tokio::time::sleep_until((deadline + Duration::from_millis(25)).into()).await;
+    assert!(
+        !metrics.is_finished(),
+        "the blocking provider still holds the slot"
+    );
+    resume.send(()).unwrap();
+    assert_eq!(
+        metrics.await.unwrap().unwrap_err().code(),
+        tonic::Code::DeadlineExceeded
+    );
 }
 
 #[test]

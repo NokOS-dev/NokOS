@@ -560,8 +560,13 @@ async fn cri(parts: CriParts, nri: Option<nok_config::nri::Nri>, stopping: watch
 fn open_pods() -> anyhow::Result<Arc<nok_cri::sandbox::Pods>> {
     let sandboxes = nok_runtime::Sandboxes::system();
     sandboxes.prepare()?;
-    let pods = nok_cri::sandbox::Pods::open(nok_runtime::SANDBOX_DIR, Arc::new(sandboxes))?
-        .with_network(Arc::new(nokd::pod_network::CniNetwork::default()));
+    let sandboxes = Arc::new(sandboxes);
+    let pods = nok_cri::sandbox::Pods::open(nok_runtime::SANDBOX_DIR, sandboxes.clone())?
+        .with_network(Arc::new(nokd::pod_network::CniNetwork::default()))
+        .with_network_metrics(move |record| {
+            nokd::pod_network::metrics::samples(&sandboxes, record)
+                .map_err(|error| error.to_string())
+        });
     Ok(Arc::new(pods))
 }
 

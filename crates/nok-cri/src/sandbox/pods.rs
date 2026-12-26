@@ -19,6 +19,9 @@ use crate::nri::{Event, Hook, Nri, attempt::Attempt};
 use crate::streaming::portforward::Connect;
 use crate::v1::{PodSandbox, PodSandboxConfig, PodSandboxFilter};
 
+#[path = "pod_metrics.rs"]
+mod pod_metrics;
+
 /// Creates and removes the namespaces of sandboxes. Blocking.
 pub trait Backend: Send + Sync + 'static {
     /// Creates the sandbox directory `<root>/<id>` and its namespaces.
@@ -29,6 +32,13 @@ pub trait Backend: Send + Sync + 'static {
     /// cgroupfs path (relative to the cgroup filesystem root).
     fn stats(&self, _parent: &str) -> Result<Stats, String> {
         Err("this host cannot read Pod cgroups".to_owned())
+    }
+    /// Reads observations for a dedicated Pod cgroup.
+    fn metric_stats(
+        &self,
+        _parent: &str,
+    ) -> Result<Option<nok_runtime::cgroup::metrics::PodMetricStats>, String> {
+        Ok(None)
     }
     /// Connects to `port` on 127.0.0.1 in the sandbox's network
     /// (`PortForward`, WBS 3.11). Blocks.
@@ -58,6 +68,15 @@ impl Backend for nok_runtime::Sandboxes {
         nok_runtime::cgroup::read_stats(&path).map_err(|e| e.to_string())
     }
 
+    fn metric_stats(
+        &self,
+        parent: &str,
+    ) -> Result<Option<nok_runtime::cgroup::metrics::PodMetricStats>, String> {
+        pod_metrics::read_cgroup(parent)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
     fn connect(&self, id: &str, port: u16) -> Result<std::net::TcpStream, String> {
         nok_runtime::Sandboxes::connect(self, id, port).map_err(|e| e.to_string())
     }
@@ -82,6 +101,7 @@ pub struct Pods {
     root: PathBuf,
     backend: Arc<dyn Backend>,
     network: Arc<dyn PodNetwork>,
+    network_metrics: Option<Arc<pod_metrics::NetworkProvider>>,
     /// What the last readiness check found, to log only changes.
     network_ready: AtomicBool,
     records: Mutex<BTreeMap<String, Record>>,
@@ -118,6 +138,7 @@ impl Pods {
             root,
             backend,
             network: Arc::new(NoNetwork),
+            network_metrics: None,
             network_ready: AtomicBool::new(false),
             records: Mutex::new(records),
             pending: found.pending,

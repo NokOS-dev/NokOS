@@ -5,6 +5,7 @@
 
 pub mod containers;
 pub mod images;
+pub mod metrics;
 pub mod network;
 pub mod nri;
 pub mod runtime;

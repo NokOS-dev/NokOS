@@ -40,6 +40,9 @@ pub fn attachment(pod: &PodAttachment, netns_exists: bool) -> Attachment {
 }
 
 #[cfg(target_os = "linux")]
+pub mod metrics;
+
+#[cfg(target_os = "linux")]
 pub use linux::CniNetwork;
 
 #[cfg(test)]

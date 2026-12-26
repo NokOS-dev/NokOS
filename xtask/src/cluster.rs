@@ -24,6 +24,8 @@
 //! the logs of nok-init, nokd and kubelet. `--worker-os ubuntu` gives Ubuntu
 //! workers instead, for comparison.
 
+mod cadvisor;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,7 +37,7 @@ use clap::{Subcommand, ValueEnum};
 
 use crate::util::{self, Pinned};
 use crate::vm::Arch;
-use crate::{disk, ovmf, rootfs, test_vm};
+use crate::{disk, kernel, ovmf, rootfs, test_vm};
 
 /// The version of kubelet in the NokOS root filesystem (ADR-019).
 const K8S_VERSION: &str = "1.37.4";
@@ -82,6 +84,8 @@ const SMOKE: &str = include_str!("../../tests/cluster/smoke.yaml");
 
 #[derive(Debug, Subcommand)]
 pub enum ClusterCmd {
+    /// Build the test-only NokOS disk that enables kubelet CRI metrics (in the builder).
+    CadvisorImage,
     /// Create and start the cluster, then wait until every node is Ready.
     Up {
         /// Number of worker VMs.
@@ -102,6 +106,9 @@ pub enum ClusterCmd {
         /// Only write VM disks and configuration files; do not start VMs.
         #[arg(long)]
         render_only: bool,
+        /// Boot the separate kubelet CRI metrics test image on NokOS workers.
+        #[arg(long)]
+        cadvisor_metrics: bool,
     },
     /// Show VM processes and `kubectl get nodes`.
     Status,
@@ -109,6 +116,9 @@ pub enum ClusterCmd {
     Smoke {
         #[arg(long, default_value_t = 10)]
         timeout_min: u64,
+        /// Also validate the smoke Pod's CRI metrics on the test-image kubelet.
+        #[arg(long)]
+        cadvisor_metrics: bool,
     },
     /// Print serial console tails and node setup logs (for CI failures).
     Logs {
@@ -207,6 +217,7 @@ fn state_dir() -> PathBuf {
 
 pub fn run(cmd: ClusterCmd) -> Result<()> {
     match cmd {
+        ClusterCmd::CadvisorImage => cadvisor_image(),
         ClusterCmd::Up {
             workers,
             worker_os,
@@ -215,14 +226,19 @@ pub fn run(cmd: ClusterCmd) -> Result<()> {
             cpus,
             timeout_min,
             render_only,
+            cadvisor_metrics,
         } => up(
             &layout(workers, worker_os, cp_memory_mb, worker_memory_mb),
             cpus,
             Duration::from_secs(timeout_min * 60),
             render_only,
+            cadvisor_metrics,
         ),
         ClusterCmd::Status => status(),
-        ClusterCmd::Smoke { timeout_min } => smoke(Duration::from_secs(timeout_min * 60)),
+        ClusterCmd::Smoke {
+            timeout_min,
+            cadvisor_metrics,
+        } => smoke(Duration::from_secs(timeout_min * 60), cadvisor_metrics),
         ClusterCmd::Logs { lines } => logs(lines),
         ClusterCmd::Ssh { node, cmd } => {
             let node = saved_nodes()?
@@ -255,11 +271,16 @@ struct NokosFiles {
 }
 
 impl NokosFiles {
-    fn find() -> Result<Self> {
-        let image = std::path::absolute(rootfs::dir(Arch::X86_64).join(disk::IMAGE))?;
+    fn find(cadvisor_metrics: bool) -> Result<Self> {
+        let (out, command) = if cadvisor_metrics {
+            (cadvisor_image_dir(), "cluster cadvisor-image")
+        } else {
+            (rootfs::dir(Arch::X86_64), "disk")
+        };
+        let image = std::path::absolute(out.join(disk::IMAGE))?;
         if !image.is_file() {
             bail!(
-                "{} not found; build it with `cargo xtask builder run cargo xtask disk`",
+                "{} not found; build it with cargo xtask builder run cargo xtask {command}",
                 image.display()
             );
         }
@@ -272,10 +293,54 @@ impl NokosFiles {
     }
 }
 
-fn up(nodes: &[Node], cpus: u8, timeout: Duration, render_only: bool) -> Result<()> {
+fn cadvisor_image_dir() -> PathBuf {
+    rootfs::dir(Arch::X86_64).join("test-cadvisor")
+}
+
+fn cadvisor_image() -> Result<()> {
+    let arch = Arch::X86_64;
+    rootfs::check_arch(arch)?;
+    let out = cadvisor_image_dir();
+    fs::create_dir_all(&out)?;
+    let launcher = out.join("kubelet-launcher");
+    let mut rustc = Command::new("rustc");
+    rustc
+        .args(["--edition", "2024", "--target", arch.musl_target()])
+        .args([
+            "-C",
+            "linker=rust-lld",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "strip=symbols",
+        ])
+        .arg(util::workspace_root().join("xtask/src/cluster/cadvisor_kubelet.rs"))
+        .arg("-o")
+        .arg(&launcher);
+    util::run(rustc)?;
+    rootfs::make_with_kubelet_launcher(arch, &out, Some(&launcher))?;
+    let kernel = kernel::Profile::VirtX86_64.built_image(&std::path::absolute(util::target_dir())?);
+    disk::assemble(&out, &kernel)?;
+    println!(
+        "cluster cAdvisor test image: {}",
+        out.join(disk::IMAGE).display()
+    );
+    Ok(())
+}
+
+fn up(
+    nodes: &[Node],
+    cpus: u8,
+    timeout: Duration,
+    render_only: bool,
+    cadvisor_metrics: bool,
+) -> Result<()> {
     let start = Instant::now();
     let state = state_dir();
     let has_nokos = nodes.iter().any(|n| n.os == Os::Nokos);
+    if cadvisor_metrics && !has_nokos {
+        bail!("the cAdvisor metrics test image requires a NokOS worker");
+    }
     let mut nokos_files = None;
     if !render_only {
         util::require_kvm("cargo xtask cluster up")?;
@@ -300,7 +365,7 @@ fn up(nodes: &[Node], cpus: u8, timeout: Duration, render_only: bool) -> Result<
         }
         check_memory(nodes)?;
         if has_nokos {
-            nokos_files = Some(NokosFiles::find()?);
+            nokos_files = Some(NokosFiles::find(cadvisor_metrics)?);
         }
     }
     if state.exists() {
@@ -782,7 +847,7 @@ fn wait_ready(nodes: &[Node], deadline: Instant) -> Result<()> {
     }
 }
 
-fn smoke(timeout: Duration) -> Result<()> {
+fn smoke(timeout: Duration, cadvisor_metrics: bool) -> Result<()> {
     let cp = control_plane()?;
     // flannel and kube-proxy run on every node, the workers included (WBS 3.10).
     let admin = "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf";
@@ -828,8 +893,13 @@ fn smoke(timeout: Duration) -> Result<()> {
             &cp,
             &format!("{kubectl} get pods -l app=server -o jsonpath='{{.items[*].spec.nodeName}}'"),
         )?;
-        server_on_worker(&placed, &saved_nodes()?)?;
-        streaming(&cp, kubectl)
+        let nodes = saved_nodes()?;
+        server_on_worker(&placed, &nodes)?;
+        streaming(&cp, kubectl)?;
+        if cadvisor_metrics {
+            cadvisor::check(&state_dir(), &nodes)?;
+        }
+        Ok(())
     });
     let _ = ssh_run(&cp, &format!("{kubectl} get pods -o wide"));
     if result.is_err() {
