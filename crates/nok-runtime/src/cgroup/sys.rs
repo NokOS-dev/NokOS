@@ -242,10 +242,14 @@ fn apply_update(cgroup: &Path, mut files: Vec<(String, String)>) -> io::Result<(
 
 /// Reads at most [`MAX_INPUT`] + 1 bytes, so the parser sees an overlong file.
 fn read(path: &Path) -> io::Result<Vec<u8>> {
-    let mut data = Vec::new();
     fs::File::open(path)
-        .and_then(|f| f.take(MAX_INPUT as u64 + 1).read_to_end(&mut data))
-        .map_err(|e| with_path(path, e))?;
+        .and_then(read_bounded)
+        .map_err(|error| with_path(path, error))
+}
+
+pub(super) fn read_bounded(file: fs::File) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    file.take(MAX_INPUT as u64 + 1).read_to_end(&mut data)?;
     Ok(data)
 }
 
