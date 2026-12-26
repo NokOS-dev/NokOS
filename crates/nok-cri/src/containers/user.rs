@@ -321,3 +321,22 @@ mod tests {
         };
         let user = resolve(&wanted, None, PASSWD, GROUP).unwrap();
         assert_eq!((user.uid, user.gid), (1000, 2000));
+    }
+
+    #[test]
+    fn any_bytes_are_read_without_panic() {
+        for file in [
+            &b""[..],
+            b":::",
+            b"\xff\xfe:x:1:1",
+            b"a:x:99999999999:0",
+            b"\n\n:",
+        ] {
+            let _ = resolve_image_with(file);
+        }
+    }
+
+    fn resolve_image_with(file: &[u8]) -> Result<Resolved, UserError> {
+        resolve(&Wanted::default(), Some("a"), file, file)
+    }
+}
