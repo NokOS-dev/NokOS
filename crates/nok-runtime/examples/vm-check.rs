@@ -1059,6 +1059,27 @@ mod linux {
         Ok(())
     }
 
+    fn write_block_io_probe() -> io::Result<()> {
+        use rustix::fs::{Mode, OFlags, open};
+
+        #[repr(C, align(4096))]
+        struct Block([u8; 4096]);
+
+        // Aligned O_DIRECT writes reach the ext4 backing device from this
+        // process rather than depending on buffered writeback attribution.
+        let fd = open(
+            "/tmp/nok-metrics-io",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::DIRECT,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        let mut file = fs::File::from(fd);
+        let block = Block([0x5a; 4096]);
+        for _ in 0..64 {
+            file.write_all(&block.0)?;
+        }
+        file.sync_all()
+    }
+
     /// Inside the container.
     fn payload(mode: &str) -> i32 {
         match mode {
@@ -1075,6 +1096,13 @@ mod linux {
                 }
                 Err(error) => {
                     eprintln!("metrics socket: {error}");
+                    1
+                }
+            },
+            "metrics-io-write" => match write_block_io_probe() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{mode}: {error}");
                     1
                 }
             },
