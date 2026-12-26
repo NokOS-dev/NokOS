@@ -1121,6 +1121,11 @@ mod linux {
                 println!("got {}", line.trim());
                 0
             }
+            "rro-idle" => {
+                // Stay alive through the encompassing CRI fixture's 90-second deadline.
+                std::thread::sleep(Duration::from_secs(120));
+                0
+            }
             "sleep" | "groups-init" => {
                 if mode == "groups-init" {
                     println!("groups ready");
