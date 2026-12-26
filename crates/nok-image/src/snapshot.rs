@@ -20,6 +20,9 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+mod metrics;
+pub use metrics::UpperMetrics;
+
 /// Where container root filesystems go on a node.
 pub const ROOT: &str = "/var/lib/nok/containers";
 /// Longest container ID (as nok-runtime).
