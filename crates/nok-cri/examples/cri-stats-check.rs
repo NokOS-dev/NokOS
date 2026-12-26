@@ -16,6 +16,10 @@ fn main() {
 mod groups;
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/metrics.rs"]
+mod metrics;
+
+#[cfg(target_os = "linux")]
 #[path = "cri-stats-check/reopen.rs"]
 mod reopen;
 
@@ -438,6 +442,7 @@ mod linux {
             return Err(format!("missing container: {missing:?}").into());
         }
         println!("cri-stats: ContainerStats ok");
+        super::metrics::check(&cgroup, before, &stats, &sandbox)?;
 
         let filter = ContainerStatsFilter {
             id: id.clone(),
