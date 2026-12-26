@@ -13,8 +13,9 @@ fn invalid(message: String) -> io::Error {
 }
 
 /// Creates the parents of `cgroup` below `root` and turns on [`CONTROLLERS`]
-/// in `root` and in each of them, so `cgroup` gets the limit files. Leaves
-/// controllers that are already on alone (kubelet manages its own levels).
+/// along that path, so `cgroup` gets the limit files. Enables optional I/O
+/// accounting when permitted by all parents, without setting an I/O policy.
+/// Controllers already turned on by kubelet are preserved.
 ///
 /// No process may sit in a parent other than the root ("no internal
 /// processes"); turning a controller on there fails with `EBUSY`.
@@ -37,7 +38,7 @@ pub fn prepare_parents(root: &Path, cgroup: &Path) -> io::Result<()> {
         return Err(invalid("a container cannot use the root cgroup".to_owned()));
     };
     let mut dir = root.to_path_buf();
-    enable(&dir)?;
+    let mut io_enabled = enable(&dir, true)?;
     for part in parents {
         dir.push(part);
         match fs::create_dir(&dir) {
@@ -45,7 +46,7 @@ pub fn prepare_parents(root: &Path, cgroup: &Path) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(with_path(&dir, e)),
         }
-        enable(&dir)?;
+        io_enabled = enable(&dir, io_enabled)?;
     }
     Ok(())
 }
@@ -54,21 +55,33 @@ fn with_path(path: &Path, e: io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 
-/// Turns on the [`CONTROLLERS`] that are not on yet for `dir`'s children.
-fn enable(dir: &Path) -> io::Result<()> {
+const IO_CONTROLLER: &str = "io";
+
+/// Enables missing controllers and reports whether children can use I/O
+/// accounting. Failure of the optional controller never masks a failure of a
+/// required controller or makes previously supported container creation fail.
+fn enable(dir: &Path, try_io: bool) -> io::Result<bool> {
     let control = dir.join("cgroup.subtree_control");
     let on = fs::read_to_string(&control).map_err(|e| with_path(&control, e))?;
+    let io_already_on = on.split_whitespace().any(|name| name == IO_CONTROLLER);
+    let try_io = try_io && !io_already_on;
     let missing: Vec<&str> = CONTROLLERS
         .iter()
         .copied()
         .filter(|c| !on.split_whitespace().any(|w| w == *c))
         .collect();
-    if missing.is_empty() {
-        return Ok(());
+    if missing.is_empty() && !try_io {
+        return Ok(io_already_on);
     }
+
     let available_path = dir.join("cgroup.controllers");
-    let available =
-        fs::read_to_string(&available_path).map_err(|e| with_path(&available_path, e))?;
+    let available = match fs::read_to_string(&available_path) {
+        Ok(available) => available,
+        // The original path does not require this read when the required
+        // controllers are already enabled.
+        Err(_) if missing.is_empty() => return Ok(io_already_on),
+        Err(error) => return Err(with_path(&available_path, error)),
+    };
     if let Some(absent) = missing
         .iter()
         .find(|c| !available.split_whitespace().any(|w| w == **c))
@@ -78,8 +91,34 @@ fn enable(dir: &Path) -> io::Result<()> {
             format!("controller {absent} is not available in {}", dir.display()),
         ));
     }
-    let request: Vec<String> = missing.iter().map(|c| format!("+{c}")).collect();
-    write(&control, &request.join(" ")).map_err(|e| with_path(&control, e))
+    let try_io = try_io
+        && available
+            .split_whitespace()
+            .any(|name| name == IO_CONTROLLER);
+    apply_controller_ops(&missing, try_io, |request| write(&control, request))
+        .map(|io_added| io_already_on || io_added)
+        .map_err(|error| with_path(&control, error))
+}
+
+fn apply_controller_ops(
+    required: &[&str],
+    try_io: bool,
+    mut apply: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<bool> {
+    let mut request: Vec<String> = required.iter().map(|name| format!("+{name}")).collect();
+    if try_io {
+        request.push(format!("+{IO_CONTROLLER}"));
+        // cgroup.subtree_control applies all operations atomically. If the
+        // optional one is rejected, keep the original required operations.
+        if apply(&request.join(" ")).is_ok() {
+            return Ok(true);
+        }
+        request.pop();
+    }
+    if !request.is_empty() {
+        apply(&request.join(" "))?;
+    }
+    Ok(false)
 }
 
 /// Writes an existing file in one `write`, without creating it: cgroupfs
@@ -95,9 +134,8 @@ fn write(path: &Path, value: &str) -> io::Result<()> {
 
 /// Writes `files` (from [`super::limit_files`]) into `cgroup`, in order.
 ///
-/// The kernel has no swap (#68 decision 6), so `memory.swap.max` does not
-/// exist: a `0` there is what the container gets anyway and is skipped; any
-/// other value is an error.
+/// With kernels that lack `memory.swap.max`, 0 is the only accepted value:
+/// those kernels cannot offer swap to this cgroup.
 pub fn apply(cgroup: &Path, files: &[(String, String)]) -> io::Result<()> {
     for (name, value) in files {
         match write(&cgroup.join(name), value) {
@@ -413,7 +451,7 @@ mod tests {
         Tree::level(&tree.0.join("nok"), "cpuset cpu memory pids", "");
 
         prepare_parents(&tree.0, &tree.0.join("nok/ctr")).unwrap();
-        assert_eq!(tree.control(""), "+cpuset +cpu +memory +pids");
+        assert_eq!(tree.control(""), "+cpuset +cpu +memory +pids +io");
         assert_eq!(tree.control("nok"), "+cpuset +cpu +memory +pids");
         assert!(
             !tree.0.join("nok/ctr").exists(),
@@ -425,6 +463,57 @@ mod tests {
         assert_eq!(tree.control(""), "cpuset cpu memory pids", "left alone");
         assert_eq!(tree.control("kubepods"), "+cpuset");
         assert_eq!(tree.control("kubepods/pod1"), "cpuset cpu memory pids");
+    }
+
+    #[test]
+    fn optional_io_follows_availability_and_preserves_existing_policy() {
+        let tree = Tree::new("optional-io");
+        let managed = tree.0.join("nok");
+        fs::create_dir(&managed).unwrap();
+        Tree::level(
+            &tree.0,
+            "cpuset cpu io memory pids",
+            "cpuset cpu io memory pids",
+        );
+        Tree::level(
+            &managed,
+            "cpuset cpu io memory pids",
+            "cpuset cpu memory pids",
+        );
+        let limit = managed.join("io.weight");
+        fs::write(&limit, "default 200").unwrap();
+
+        prepare_parents(&tree.0, &managed.join("ctr")).unwrap();
+        assert_eq!(tree.control(""), "cpuset cpu io memory pids");
+        assert_eq!(tree.control("nok"), "+io");
+        assert_eq!(fs::read_to_string(limit).unwrap(), "default 200");
+
+        Tree::level(&tree.0, "cpuset cpu memory pids", "cpuset cpu memory pids");
+        Tree::level(&managed, "cpuset cpu memory pids", "cpuset cpu memory pids");
+        prepare_parents(&tree.0, &managed.join("ctr")).unwrap();
+        assert_eq!(tree.control("nok"), "cpuset cpu memory pids");
+    }
+
+    #[test]
+    fn io_rejection_retries_only_required_controller_ops() {
+        let mut requests = Vec::new();
+        let added = apply_controller_ops(&["cpu"], true, |request| {
+            requests.push(request.to_owned());
+            if request.ends_with("+io") {
+                Err(io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert!(!added);
+        assert_eq!(requests, ["+cpu +io", "+cpu"]);
+
+        let error = apply_controller_ops(&["cpu"], true, |_| {
+            Err(io::ErrorKind::PermissionDenied.into())
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

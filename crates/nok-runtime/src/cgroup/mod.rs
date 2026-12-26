@@ -20,8 +20,8 @@ pub use sys::{apply, children, prepare_parents, read_events, read_stats, update}
 use crate::config::{ConfigError, Resources};
 pub use parse::{Pressure, PressureLine};
 
-/// Controllers turned on for container cgroups. io and hugetlb come later
-/// (#68 decision 2).
+/// Required controllers for container cgroups. The I/O controller is
+/// enabled separately when available for accounting (ADR-029).
 pub const CONTROLLERS: &[&str] = &["cpuset", "cpu", "memory", "pids"];
 
 /// Default `cpu.max` period, in microseconds.
