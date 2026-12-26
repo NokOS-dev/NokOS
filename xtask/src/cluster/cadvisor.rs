@@ -15,7 +15,7 @@ use crate::util::{self, Pinned};
 
 const KUBECTL: Pinned = Pinned {
     url: "https://dl.k8s.io/release/v1.37.4/bin/linux/amd64/kubectl",
-    sha256: "dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca826",
+    sha256: "dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8",
     file: "kubectl-v1.37.4-linux-amd64",
 };
 const NAMESPACE: &str = "nok-smoke";
