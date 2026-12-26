@@ -112,6 +112,30 @@ mod linux {
                 && after.tx_bytes > before.tx_bytes,
             "loopback counters did not grow"
         );
+        let exported = metrics::samples(sandboxes, &private)?
+            .context("private network metrics were omitted")?;
+        let expected_labels = ["", PRIVATE, "lo", "default", PRIVATE];
+        for (name, expected) in [
+            ("container_network_receive_packets_total", after.rx_packets),
+            ("container_network_transmit_packets_total", after.tx_packets),
+        ] {
+            let metric = exported.iter().find(|metric| metric.name == name);
+            ensure!(
+                metric.is_some_and(|metric| {
+                    metric
+                        .label_values
+                        .iter()
+                        .map(String::as_str)
+                        .eq(expected_labels)
+                        && metric.value.is_some_and(|value| value.value >= expected)
+                }),
+                "unexpected loopback metric {name}: {metric:?}"
+            );
+        }
+        ensure!(
+            metrics::samples(sandboxes, &host)?.is_none(),
+            "host network metrics were emitted"
+        );
         println!(
             "pod-network-metrics-check: private lo ifindex={} rx_packets={}->{} tx_packets={}->{}; host network omitted",
             first.ifindex, before.rx_packets, after.rx_packets, before.tx_packets, after.tx_packets

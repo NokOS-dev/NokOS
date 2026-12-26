@@ -215,7 +215,7 @@ mod linux {
                 attempt: 0,
             }),
             image: Some(image),
-            command: vec!["/bin/check".into(), "payload".into(), "sleep".into()],
+            command: vec!["/bin/check".into(), "payload".into(), "metrics-idle".into()],
             labels: [("test".into(), "cri-stats".into())].into(),
             log_path: "sleeper.log".into(),
             linux: Some(LinuxContainerConfig {
@@ -444,7 +444,9 @@ mod linux {
         }
         println!("cri-stats: ContainerStats ok");
         super::metrics::check(&cgroup, before, &stats, &sandbox)?;
+        super::metrics::check_processes(&cgroup, &stats, &sandbox).await?;
         super::metrics::check_filesystem(client, &stats, &sandbox).await?;
+        super::metrics::check_network()?;
 
         let filter = ContainerStatsFilter {
             id: id.clone(),

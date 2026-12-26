@@ -1067,6 +1067,17 @@ mod linux {
                 0
             }
             "exec-inspect" => super::exec::inspect(),
+            "metrics-idle" => match std::net::UdpSocket::bind(("127.0.0.1", 0)) {
+                Ok(socket) => {
+                    std::thread::sleep(Duration::from_secs(60));
+                    drop(socket);
+                    0
+                }
+                Err(error) => {
+                    eprintln!("metrics socket: {error}");
+                    1
+                }
+            },
             "metrics-write" | "metrics-unlink" => {
                 const PATH: &str = "/tmp/nok-metrics-usage";
                 let result = if mode == "metrics-write" {

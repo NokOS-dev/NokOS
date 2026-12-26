@@ -561,7 +561,9 @@ const CASES: &[Case] = &[
             "cri-stats: cgroup files memory.swap.current=",
             "cri-stats: live swap and CPU control metrics ok",
             "cri-stats: cgroup metrics and legacy ContainerStats ok",
+            "cri-stats: process and FD metrics ok",
             "cri-stats: upper metrics write and delete ok",
+            "pod-network-metrics-check: all passed",
             "cri-stats: ListPodSandboxStats ok",
             "cri-stats: UpdateContainerResources ok",
             "cri-stats: ListContainerStats ok",
@@ -1011,6 +1013,10 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
         "cri-stats-check",
         "--example",
         "cri-apparmor-check",
+        "--package",
+        "nokd",
+        "--example",
+        "pod-network-metrics-check",
         "--target",
         Arch::X86_64.musl_target(),
     ]);
@@ -1069,6 +1075,11 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             "usr/bin/cri-stats-check",
             0o755,
             read(&examples.join("cri-stats-check"))?,
+        ),
+        (
+            "usr/bin/pod-network-metrics-check",
+            0o755,
+            read(&examples.join("pod-network-metrics-check"))?,
         ),
         (
             "usr/bin/nokd-real",

@@ -4,17 +4,20 @@ use std::os::fd::AsFd;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use nok_cri::metrics::{ContainerLabels, ContainerObservation, cgroup_samples, filesystem_samples};
+use nok_cri::metrics::{
+    ContainerLabels, ContainerObservation, cgroup_samples, filesystem_samples, process_samples,
+};
 use nok_cri::v1::{
     ContainerStats, ExecSyncRequest, ExecSyncResponse, MetricType, PodSandboxConfig,
 };
 use nok_image::snapshot::{Overlay, ROOT};
 use nok_runtime::cgroup::{Stats, metrics::read_metric_stats, read_stats};
+use nok_runtime::process_metrics::read_process_metrics;
 use rustix::fs::{Mode, OFlags, open};
 use tonic::client::Grpc;
 use tonic::transport::Channel;
 
-use super::linux::{Result, rpc};
+use super::linux::{POLL, Result, rpc};
 
 pub(super) fn check(
     cgroup: &Path,
@@ -37,6 +40,18 @@ pub(super) fn check(
         presence("memory.swap.current"),
         presence("memory.swap.max"),
         presence("io.stat"),
+    );
+
+    let io_listed = |path: &Path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|text| text.split_ascii_whitespace().any(|name| name == "io"))
+    };
+    let parent = cgroup.parent().ok_or("missing fixture cgroup parent")?;
+    println!(
+        "cri-stats: I/O controller root_available={:?} parent_enabled={:?}",
+        io_listed(Path::new("/sys/fs/cgroup/cgroup.controllers")),
+        io_listed(&parent.join("cgroup.subtree_control")),
     );
 
     let stats = read_metric_stats(fd.as_fd())?;
@@ -271,6 +286,60 @@ async fn filesystem_command(client: &mut Grpc<Channel>, id: &str, mode: &str) ->
     .await?;
     if response.exit_code != 0 {
         return Err(format!("{mode}: {:?}", String::from_utf8_lossy(&response.stderr)).into());
+    }
+    Ok(())
+}
+
+pub(super) async fn check_processes(
+    cgroup: &Path,
+    legacy: &ContainerStats,
+    sandbox: &PodSandboxConfig,
+) -> Result<()> {
+    let cgroup_root = Path::new("/sys/fs/cgroup");
+    let membership = Path::new("/").join(cgroup.strip_prefix(cgroup_root)?);
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let root = open(cgroup_root, flags, Mode::empty())?;
+    let group = open(cgroup, flags, Mode::empty())?;
+    let procfs = open("/proc", flags, Mode::empty())?;
+
+    // StartContainer returns before the workload has bound its loopback socket.
+    let counts = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let counts =
+                read_process_metrics(group.as_fd(), root.as_fd(), procfs.as_fd(), &membership)?;
+            if counts.sockets > 0 {
+                return Ok::<_, std::io::Error>(counts);
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await??;
+    if counts.processes != 1 || counts.file_descriptors <= counts.sockets {
+        return Err(format!("unexpected workload process metrics {counts:?}").into());
+    }
+
+    let identity = labels(legacy, sandbox)?;
+    let samples = process_samples(identity, &counts);
+    for (metric, (name, value)) in samples.iter().zip([
+        ("container_processes", counts.processes),
+        ("container_file_descriptors", counts.file_descriptors),
+        ("container_sockets", counts.sockets),
+    ]) {
+        if metric.name != name || metric.value.map(|value| value.value) != Some(value) {
+            return Err(format!("unexpected process metric {metric:?}").into());
+        }
+    }
+    println!(
+        "cri-stats: process and FD metrics ok processes={} descriptors={} socket_fds={}",
+        counts.processes, counts.file_descriptors, counts.sockets
+    );
+    Ok(())
+}
+
+pub(super) fn check_network() -> Result<()> {
+    let status = std::process::Command::new("/usr/bin/pod-network-metrics-check").status()?;
+    if !status.success() {
+        return Err(format!("Pod network metrics check exited with {status}").into());
     }
     Ok(())
 }
