@@ -16,7 +16,9 @@ fn main() {
         [program, args @ ..] if program.ends_with("/sudo") || program == "sudo" => {
             tools::sudo(args)
         }
-        [_, option] if option == "prepare" => tools::prepare().map(|()| 0),
+        [_, option] if option == "prepare" => tools::prepare(false).map(|()| 0),
+        [_, option] if option == "prepare-suite" => tools::prepare(true).map(|()| 0),
+        [_, option] if option == "check-suite" => tools::check_suite().map(|()| 0),
         [_] => linux::check().map(|()| 0),
         _ => Err("unexpected AppArmor test options".into()),
     };
