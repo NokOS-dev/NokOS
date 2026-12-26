@@ -51,6 +51,32 @@ fn config(name: &str) -> PodSandboxConfig {
     }
 }
 
+#[test]
+fn metrics_use_only_a_dedicated_kubelet_parent() {
+    use super::pod_metrics::dedicated_parent;
+    use crate::v1::LinuxPodSandboxConfig;
+
+    let mut spec = config("web");
+    spec.linux = Some(LinuxPodSandboxConfig {
+        cgroup_parent: "/kubepods/burstable/poduid-web".into(),
+        ..Default::default()
+    });
+    let (_, mut pod) = convert(&spec, "").unwrap();
+    pod.id = "web".into();
+    let mut records = BTreeMap::from([(pod.id.clone(), pod.clone())]);
+    assert!(dedicated_parent(&pod, &records));
+
+    let mut neighbor = pod.clone();
+    neighbor.id = "other".into();
+    records.insert(neighbor.id.clone(), neighbor);
+    assert!(!dedicated_parent(&pod, &records));
+
+    let mut shared = pod;
+    shared.cgroup_parent = "/kubepods/burstable".into();
+    records.insert(shared.id.clone(), shared.clone());
+    assert!(!dedicated_parent(&shared, &records));
+}
+
 #[tokio::test]
 async fn run_status_stop_remove() {
     let (root, fake) = setup("cycle");

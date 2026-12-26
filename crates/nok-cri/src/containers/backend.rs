@@ -5,11 +5,14 @@
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
 use nok_runtime::config::{Config, Resources};
 use nok_runtime::{Exit, Status};
 
 use super::convert::Prepared;
+use crate::metrics::ContainerLabels;
+use crate::v1::Metric;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BackendError {
@@ -91,6 +94,17 @@ pub trait Backend: Send + Sync + 'static {
     fn reopen_log(&self, id: &str) -> Result<(), BackendError>;
     /// Reads the container cgroup statistics.
     fn stats(&self, id: &str) -> Result<nok_runtime::cgroup::Stats, BackendError>;
+    /// Samples a verified running generation outside the runtime table lock.
+    /// None means the target was not running or its sampled generation ended.
+    /// Errors from a live generation must be returned, including provider failures.
+    fn metrics(
+        &self,
+        _labels: ContainerLabels<'_>,
+        _deadline: Instant,
+    ) -> Result<Option<Vec<Metric>>, tonic::Status> {
+        Err(tonic::Status::unimplemented("container metrics backend"))
+    }
+
     /// Kills and deletes the container and its root filesystem. A missing
     /// one is fine.
     fn remove(&self, id: &str) -> Result<(), BackendError>;

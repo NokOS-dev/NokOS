@@ -28,6 +28,7 @@ use crate::apparmor::Policy;
 use super::logs;
 use super::node::{Entry, Node, lock};
 
+mod metrics;
 mod stop_start;
 use stop_start::RecentTerm;
 
@@ -366,6 +367,14 @@ impl Backend for Cri {
         node.runtime
             .stats(&entry.container)
             .map_err(|e| run_error(id, e))
+    }
+
+    fn metrics(
+        &self,
+        labels: nok_cri::metrics::ContainerLabels<'_>,
+        deadline: Instant,
+    ) -> Result<Option<Vec<nok_cri::v1::Metric>>, tonic::Status> {
+        metrics::collect(&self.0, labels, deadline)
     }
 
     fn reopen_log(&self, id: &str) -> Result<(), BackendError> {

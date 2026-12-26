@@ -56,6 +56,14 @@ pub struct MetricStats {
     pub pids: PidsStats,
 }
 
+/// The CPU and memory counters shared by a dedicated Pod cgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PodMetricStats {
+    pub cpu_usage_usec: u64,
+    pub memory_current: u64,
+    pub memory_working_set: u64,
+}
+
 #[cfg(any(target_os = "linux", test))]
 mod read {
     use std::collections::HashSet;
@@ -107,6 +115,22 @@ mod read {
                 current: number(&read("pids.current")?, "pids.current")?,
                 limit: value(&read("pids.max")?, "pids.max")?,
             },
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn pod(read: impl Fn(&str) -> io::Result<Vec<u8>>) -> io::Result<PodMetricStats> {
+        let cpu = read("cpu.stat")?;
+        let memory = read("memory.stat")?;
+        let usage = get(&keys(&cpu, "cpu.stat")?, "usage_usec")
+            .ok_or_else(|| invalid("cpu.stat", "missing usage_usec"))?;
+        let inactive = get(&keys(&memory, "memory.stat")?, "inactive_file")
+            .ok_or_else(|| invalid("memory.stat", "missing inactive_file"))?;
+        let current = number(&read("memory.current")?, "memory.current")?;
+        Ok(PodMetricStats {
+            cpu_usage_usec: usage,
+            memory_current: current,
+            memory_working_set: current.saturating_sub(inactive),
         })
     }
 
@@ -179,22 +203,33 @@ mod read {
 /// caller. The caller owns the association between the FD and the workload.
 #[cfg(target_os = "linux")]
 pub fn read_metric_stats(cgroup: std::os::fd::BorrowedFd<'_>) -> std::io::Result<MetricStats> {
+    read::sample(|name| read_file(cgroup, name))
+}
+
+/// Reads only the counters reported for a dedicated Pod cgroup.
+#[cfg(target_os = "linux")]
+pub fn read_pod_metric_stats(
+    cgroup: std::os::fd::BorrowedFd<'_>,
+) -> std::io::Result<PodMetricStats> {
+    read::pod(|name| read_file(cgroup, name))
+}
+
+#[cfg(target_os = "linux")]
+fn read_file(cgroup: std::os::fd::BorrowedFd<'_>, name: &str) -> std::io::Result<Vec<u8>> {
     use rustix::fs::{Mode, OFlags, openat};
     use std::fs::File;
     use std::io;
 
-    read::sample(|name| {
-        let inner = || {
-            let fd = openat(
-                cgroup,
-                name,
-                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-                Mode::empty(),
-            )?;
-            super::sys::read_bounded(File::from(fd))
-        };
-        inner().map_err(|error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}")))
-    })
+    let open = || {
+        let fd = openat(
+            cgroup,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+        super::sys::read_bounded(File::from(fd))
+    };
+    open().map_err(|error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}")))
 }
 
 #[cfg(test)]

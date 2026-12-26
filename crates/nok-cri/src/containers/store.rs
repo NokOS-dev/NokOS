@@ -15,15 +15,16 @@ use super::convert::{Context, convert, log_path, update_resources, wanted_user};
 use super::error::{ConvertError, clean_absolute};
 use super::mounts::{Files, resolv_conf};
 use super::record::{self, MountRecord, Record};
+use crate::metrics::ContainerLabels;
 use crate::nri::api::ContainerState as NriState;
 use crate::nri::{Event, Hook, Nri, attempt::Attempt};
 use crate::sandbox::Pods;
 use crate::sandbox::record::SandboxState;
 use crate::stats::{cpu_usage, memory_usage};
 use crate::v1::{
-    Container, ContainerAttributes, ContainerConfig, ContainerFilter, ContainerState,
-    ContainerStateValue, ContainerStats, ContainerStatsFilter, ContainerStatus, PodSandboxConfig,
-    UpdateContainerResourcesRequest,
+    Container, ContainerAttributes, ContainerConfig, ContainerFilter, ContainerMetrics,
+    ContainerState, ContainerStateValue, ContainerStats, ContainerStatsFilter, ContainerStatus,
+    PodSandboxConfig, UpdateContainerResourcesRequest,
 };
 
 /// How often a stopping container is looked at.
@@ -73,6 +74,45 @@ where
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| Status::internal(format!("container task: {e}")))?
+}
+
+fn metrics_deadline() -> Status {
+    Status::deadline_exceeded("container metrics deadline exceeded")
+}
+
+fn check_metrics_deadline(deadline: Instant) -> Result<(), Status> {
+    if Instant::now() >= deadline {
+        return Err(metrics_deadline());
+    }
+    Ok(())
+}
+
+/// The small part of a CRI record needed to attribute a metrics sample.
+struct MetricTarget {
+    id: String,
+    name: String,
+    attempt: u32,
+    created_at: i64,
+}
+
+impl MetricTarget {
+    fn new(record: &Record) -> Self {
+        Self {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            attempt: record.attempt,
+            created_at: record.created_at,
+        }
+    }
+
+    fn still_matches(&self, records: &BTreeMap<String, Record>, pod_id: &str) -> bool {
+        records.get(&self.id).is_some_and(|record| {
+            record.sandbox_id == pod_id
+                && record.created_at == self.created_at
+                && record.name == self.name
+                && record.attempt == self.attempt
+        })
+    }
 }
 
 fn remove_dir(dir: &Path) {
@@ -687,6 +727,93 @@ impl Containers {
         let id = self.resolve(id)?;
         let backend = Arc::clone(&self.backend);
         blocking(move || backend.reopen_log(&id).map_err(backend_status)).await
+    }
+
+    /// Samples running containers for the exact sandbox ID. The admission
+    /// limit bounds candidate records, including ones that stop before sampling.
+    pub async fn metrics_for_pod(
+        &self,
+        pod_id: &str,
+        namespace: &str,
+        pod: &str,
+        deadline: Instant,
+        max_containers: usize,
+        response_limit: usize,
+    ) -> Result<Vec<ContainerMetrics>, Status> {
+        check_metrics_deadline(deadline)?;
+        let targets = {
+            let records = self.records();
+            let mut targets = Vec::new();
+            for record in records.values() {
+                check_metrics_deadline(deadline)?;
+                if record.sandbox_id == pod_id {
+                    if targets.len() == max_containers {
+                        return Err(Status::resource_exhausted(
+                            "container metrics target limit exceeded",
+                        ));
+                    }
+                    targets.push(MetricTarget::new(record));
+                }
+            }
+            targets
+        };
+
+        let mut sampled = Vec::new();
+        let mut remaining = response_limit;
+        for target in targets {
+            check_metrics_deadline(deadline)?;
+            if !target.still_matches(&self.records(), pod_id) {
+                continue;
+            }
+            let backend = Arc::clone(&self.backend);
+            let id = target.id.clone();
+            let name = target.name.clone();
+            let namespace = namespace.to_owned();
+            let pod = pod.to_owned();
+            let work = blocking(move || {
+                check_metrics_deadline(deadline)?;
+                backend.metrics(
+                    ContainerLabels {
+                        container: &name,
+                        id: &id,
+                        namespace: &namespace,
+                        pod: &pod,
+                    },
+                    deadline,
+                )
+            });
+            // Await the blocking worker even after the cooperative deadline
+            // expires, so the caller's collection slot covers the actual work.
+            let observed = work.await;
+            // A provider error still matters if the sampled CRI record exists.
+            if !target.still_matches(&self.records(), pod_id) {
+                continue;
+            }
+            let Some(metrics) = observed? else {
+                continue;
+            };
+            check_metrics_deadline(deadline)?;
+            let message = ContainerMetrics {
+                container_id: target.id.clone(),
+                metrics,
+            };
+            // PodSandboxMetrics.container_metrics is a repeated message at tag 3.
+            remaining = remaining
+                .checked_sub(prost::encoding::message::encoded_len(3, &message))
+                .ok_or_else(|| {
+                    Status::resource_exhausted("container metrics response limit exceeded")
+                })?;
+            sampled.push((target, message));
+        }
+
+        let records = self.records();
+        let metrics = sampled
+            .into_iter()
+            .filter(|(target, _)| target.still_matches(&records, pod_id))
+            .map(|(_, message)| message)
+            .collect();
+        check_metrics_deadline(deadline)?;
+        Ok(metrics)
     }
 
     /// Reads one container's cgroup without blocking the async executor.

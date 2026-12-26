@@ -24,6 +24,10 @@ mod groups;
 mod metrics;
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/metrics_rpc.rs"]
+mod metrics_rpc;
+
+#[cfg(target_os = "linux")]
 #[path = "cri-stats-check/reopen.rs"]
 mod reopen;
 
@@ -453,6 +457,7 @@ mod linux {
         let identity = super::metrics::labels(&stats, &sandbox)?;
         super::block_io::check(client, identity, &cgroup).await?;
         super::metrics::check_network()?;
+        super::metrics_rpc::check(client, pod, identity).await?;
 
         let filter = ContainerStatsFilter {
             id: id.clone(),
@@ -512,6 +517,7 @@ mod linux {
             },
         )
         .await?;
+        super::metrics_rpc::check_stopped(client, &id).await?;
         let stopped_update = update(client, &id, LinuxContainerResources::default()).await;
         if !matches!(&stopped_update, Err(e) if e.code() == tonic::Code::FailedPrecondition) {
             return Err(format!("expected stopped update failure: {stopped_update:?}").into());

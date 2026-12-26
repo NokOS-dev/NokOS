@@ -568,6 +568,8 @@ const CASES: &[Case] = &[
             "cri-stats: process and FD metrics ok",
             "cri-stats: upper metrics write and delete ok",
             "cri-stats: STATE block I/O charged to container",
+            "cri-stats: metrics RPC schema and live container ok",
+            "cri-stats: metrics RPC omits stopped container",
             "pod-network-metrics-check: all passed",
             "cri-stats: ListPodSandboxStats ok",
             "cri-stats: UpdateContainerResources ok",

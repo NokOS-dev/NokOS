@@ -1,8 +1,7 @@
-//! Planned CRI Metrics catalog and conversion of observed cgroup counters.
-//! The runtime does not publish the catalog until all providers are ready.
+//! CRI metrics schema and conversion helpers for observed kernel counters.
 
 use nok_runtime::cgroup::io_metrics::IoDeviceStats;
-use nok_runtime::cgroup::metrics::{Limit, MetricStats};
+use nok_runtime::cgroup::metrics::{Limit, MetricStats, PodMetricStats};
 
 use crate::v1::{Metric, MetricDescriptor, MetricType, UInt64Value};
 
@@ -118,6 +117,22 @@ const fn seconds(usec: u64) -> u64 {
     usec / 1_000_000
 }
 
+const MEMORY_WORKING_SET: Spec = Spec::gauge(
+    "container_memory_working_set_bytes",
+    "Current memory usage minus inactive file cache, in bytes.",
+);
+
+const MEMORY_USAGE: Spec = Spec::gauge(
+    "container_memory_usage_bytes",
+    "Current cgroup memory usage in bytes.",
+);
+
+const CPU_USAGE: Spec = Spec::counter(
+    "container_cpu_usage_seconds_total",
+    "Cumulative CPU time across all cores in seconds.",
+)
+.labels(CPU);
+
 // The same definition produces each descriptor and its values.
 const OBSERVED: &[(Spec, CgroupField)] = &[
     (
@@ -148,14 +163,7 @@ const OBSERVED: &[(Spec, CgroupField)] = &[
         ),
         |s| s.stats.cpu.system_usec.map(seconds),
     ),
-    (
-        Spec::counter(
-            "container_cpu_usage_seconds_total",
-            "Cumulative CPU time across all cores in seconds.",
-        )
-        .labels(CPU),
-        |s| s.stats.cpu.usage_usec.map(seconds),
-    ),
+    (CPU_USAGE, |s| s.stats.cpu.usage_usec.map(seconds)),
     (
         Spec::counter(
             "container_cpu_user_seconds_total",
@@ -205,20 +213,8 @@ const OBSERVED: &[(Spec, CgroupField)] = &[
         ),
         |s| s.stats.memory.anon,
     ),
-    (
-        Spec::gauge(
-            "container_memory_usage_bytes",
-            "Current cgroup memory usage in bytes.",
-        ),
-        |s| Some(s.stats.memory.current),
-    ),
-    (
-        Spec::gauge(
-            "container_memory_working_set_bytes",
-            "Current memory usage minus inactive file cache, in bytes.",
-        ),
-        |s| s.stats.memory.working_set(),
-    ),
+    (MEMORY_USAGE, |s| Some(s.stats.memory.current)),
+    (MEMORY_WORKING_SET, |s| s.stats.memory.working_set()),
     (
         Spec::counter(
             "container_oom_events_total",
@@ -416,8 +412,8 @@ const IO_COUNTERS: [Spec; 4] = [
     .labels(DEVICE),
 ];
 
-/// The schema under development. It is not the currently supported catalog.
-pub fn planned_descriptors() -> Vec<MetricDescriptor> {
+/// Fixed descriptor catalog for the runtime service.
+pub fn descriptors() -> Vec<MetricDescriptor> {
     let mut descriptors: Vec<_> = OBSERVED
         .iter()
         .map(|(spec, _)| spec.descriptor())
@@ -470,6 +466,17 @@ pub fn cgroup_samples(sample: &ContainerObservation<'_>) -> Vec<Metric> {
         Some(PAGE_FAULTS.metric(value?, &values))
     });
     counters.chain(faults).collect()
+}
+
+/// Converts only the counters with dedicated Pod cgroup attribution.
+pub(crate) fn pod_cgroup_samples(pod: PodLabels<'_>, stats: PodMetricStats) -> [Metric; 3] {
+    let common = ["", pod.id, pod.namespace, pod.pod];
+    let cpu = ["", "total", pod.id, pod.namespace, pod.pod];
+    [
+        CPU_USAGE.metric(seconds(stats.cpu_usage_usec), &cpu),
+        MEMORY_USAGE.metric(stats.memory_current, &common),
+        MEMORY_WORKING_SET.metric(stats.memory_working_set, &common),
+    ]
 }
 
 /// Backing filesystem capacity and allocated usage are separate gauges.
@@ -600,7 +607,7 @@ mod tests {
 
     #[test]
     fn planned_catalog_has_unique_sorted_names_and_labels() {
-        let descriptors = planned_descriptors();
+        let descriptors = descriptors();
         assert_eq!(descriptors.len(), 45);
         assert!(
             descriptors
@@ -805,7 +812,7 @@ mod tests {
         assert_eq!(value("container_start_time_seconds"), Some(80));
         assert_eq!(value("container_last_seen"), Some(100));
         assert_eq!(value("container_memory_swap"), None);
-        let descriptors = planned_descriptors();
+        let descriptors = descriptors();
         for metric in &samples {
             let spec = descriptors
                 .iter()
