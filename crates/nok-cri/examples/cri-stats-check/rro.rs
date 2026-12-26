@@ -129,6 +129,43 @@ pub(super) async fn start(
             }
         }
 
+        // A second, writable bind in the same target tree is incompatible.
+        // Reuse the same metadata for the valid request to check rollback.
+        let mut overlapping = request(CASES[0].0, true, true, PRIVATE);
+        overlapping
+            .config
+            .as_mut()
+            .ok_or("missing fixture container")?
+            .mounts
+            .push(Mount {
+                host_path: nested.to_string_lossy().into_owned(),
+                container_path: format!("{TARGET}/nested"),
+                propagation: PRIVATE as i32,
+                ..Default::default()
+            });
+        let reply: std::result::Result<CreateContainerResponse, _> = rpc(
+            client,
+            "/runtime.v1.RuntimeService/CreateContainer",
+            overlapping,
+        )
+        .await;
+        match reply {
+            Err(error)
+                if error
+                    .message()
+                    .contains("must stay private and recursively read-only") =>
+            {
+                println!("cri-stats: overlapping writable bind rejected");
+            }
+            Err(error) => {
+                return Err(format!("expected writable overlap rejection, got {error}").into());
+            }
+            Ok(created) => {
+                fixture.containers.push(created.container_id);
+                return Err("writable overlap unexpectedly succeeded".into());
+            }
+        }
+
         for (name, recursive, _, _) in CASES {
             let create = request(name, true, recursive, PRIVATE);
             let created: CreateContainerResponse =

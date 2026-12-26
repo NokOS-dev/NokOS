@@ -567,6 +567,7 @@ const CASES: &[Case] = &[
             "cri-stats: SupplementalGroupsPolicy advertised before restart",
             "cri-stats: SupplementalGroupsPolicy Merge before restart ok",
             "cri-stats: SupplementalGroupsPolicy Strict before restart ok",
+            "cri-stats: overlapping writable bind rejected",
             "cri-stats: ReopenContainerLog old/new logs ok",
             "cri-stats: ReopenContainerLog after nokd restart ok",
             "cri-stats: recursive read-only mounts after nokd restart ok",
