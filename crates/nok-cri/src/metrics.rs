@@ -1,7 +1,7 @@
 //! Planned CRI Metrics catalog and conversion of observed cgroup counters.
 //! The runtime does not publish the catalog until all providers are ready.
 
-use nok_runtime::cgroup::metrics::MetricStats;
+use nok_runtime::cgroup::metrics::{Limit, MetricStats};
 
 use crate::v1::{Metric, MetricDescriptor, MetricType, UInt64Value};
 
@@ -15,6 +15,26 @@ pub struct ContainerObservation<'a> {
     pub started: Option<u64>,
     pub observed: u64,
     pub stats: &'a MetricStats,
+}
+
+/// Label values for a container whose identity has already been checked.
+#[derive(Debug, Clone, Copy)]
+pub struct ContainerLabels<'a> {
+    pub container: &'a str,
+    pub id: &'a str,
+    pub namespace: &'a str,
+    pub pod: &'a str,
+}
+
+impl<'a> ContainerObservation<'a> {
+    fn labels(&self) -> ContainerLabels<'a> {
+        ContainerLabels {
+            container: self.container,
+            id: self.id,
+            namespace: self.namespace,
+            pod: self.pod,
+        }
+    }
 }
 
 const COMMON: &[&str] = &["container", "id", "namespace", "pod"];
@@ -70,6 +90,16 @@ impl Spec {
     const fn labels(mut self, keys: &'static [&'static str]) -> Self {
         self.keys = keys;
         self
+    }
+
+    fn metric(self, value: u64, labels: &[&str]) -> Metric {
+        Metric {
+            name: self.name.to_owned(),
+            timestamp: 0,
+            metric_type: self.kind as i32,
+            label_values: labels.iter().map(|label| (*label).to_owned()).collect(),
+            value: Some(UInt64Value { value }),
+        }
     }
 
     fn descriptor(self) -> MetricDescriptor {
@@ -223,20 +253,53 @@ const OBSERVED: &[(Spec, CgroupField)] = &[
         ),
         |s| Some(s.stats.pids.limit.unwrap_or(0)),
     ),
+    (
+        Spec::gauge(
+            "container_memory_mapped_file",
+            "Bytes of mapped file-backed memory charged to the cgroup.",
+        ),
+        |s| s.stats.memory.mapped_file,
+    ),
+    (
+        Spec::gauge(
+            "container_memory_swap",
+            "Bytes of swap in use by the cgroup.",
+        ),
+        |s| s.stats.memory.swap_current,
+    ),
+    (
+        Spec::gauge(
+            "container_spec_cpu_period",
+            "Configured CFS period in microseconds.",
+        ),
+        |s| s.stats.cpu.period_usec,
+    ),
+    (
+        Spec::gauge(
+            "container_spec_cpu_shares",
+            "Configured cgroup CPU weight expressed as v1 shares.",
+        ),
+        |s| s.stats.cpu.weight.and_then(cpu_shares),
+    ),
+    (
+        Spec::gauge(
+            "container_spec_memory_swap_limit_bytes",
+            "Configured finite cgroup swap limit in bytes.",
+        ),
+        |s| match s.stats.memory.swap_limit {
+            Some(Limit::Finite(limit)) => Some(limit),
+            _ => None,
+        },
+    ),
 ];
 
-// These definitions pin the descriptor schema. Their providers have to be
-// implemented and verified before the catalog is offered over CRI.
-const OTHER_PROVIDERS: &[Spec] = &[
-    Spec::counter(
-        "container_blkio_device_usage_total",
-        "Cumulative cgroup block I/O bytes by device and operation.",
-    )
-    .labels(BLOCK_IO),
-    Spec::gauge(
-        "container_file_descriptors",
-        "Open file descriptors held by processes in the cgroup.",
-    ),
+const PAGE_FAULTS: Spec = Spec::counter(
+    "container_memory_failures_total",
+    "Cumulative page faults by kind and measurement scope.",
+)
+.labels(PAGE_FAULT);
+
+const FILESYSTEM: [Spec; 4] = [
     Spec::gauge(
         "container_fs_inodes_free",
         "Free inodes in the writable layer's backing filesystem.",
@@ -252,6 +315,31 @@ const OTHER_PROVIDERS: &[Spec] = &[
         "Capacity in bytes of the writable layer's backing filesystem.",
     )
     .labels(DEVICE),
+    Spec::gauge(
+        "container_fs_usage_bytes",
+        "Bytes allocated to the workload's writable snapshot.",
+    )
+    .labels(DEVICE),
+];
+
+fn cpu_shares(weight: u64) -> Option<u64> {
+    (1..=10_000)
+        .contains(&weight)
+        .then(|| 2 + (weight - 1) * 262_142 / 9_999)
+}
+
+// These definitions pin the descriptor schema. Their providers have to be
+// implemented and verified before the catalog is offered over CRI.
+const OTHER_PROVIDERS: &[Spec] = &[
+    Spec::counter(
+        "container_blkio_device_usage_total",
+        "Cumulative cgroup block I/O bytes by device and operation.",
+    )
+    .labels(BLOCK_IO),
+    Spec::gauge(
+        "container_file_descriptors",
+        "Open file descriptors held by processes in the cgroup.",
+    ),
     Spec::counter(
         "container_fs_reads_bytes_total",
         "Cumulative bytes read from a block device by the cgroup.",
@@ -260,11 +348,6 @@ const OTHER_PROVIDERS: &[Spec] = &[
     Spec::counter(
         "container_fs_reads_total",
         "Cumulative block read operations by the cgroup.",
-    )
-    .labels(DEVICE),
-    Spec::gauge(
-        "container_fs_usage_bytes",
-        "Bytes allocated to the workload's writable snapshot.",
     )
     .labels(DEVICE),
     Spec::counter(
@@ -277,19 +360,6 @@ const OTHER_PROVIDERS: &[Spec] = &[
         "Cumulative block write operations by the cgroup.",
     )
     .labels(DEVICE),
-    Spec::counter(
-        "container_memory_failures_total",
-        "Cumulative page faults by kind and measurement scope.",
-    )
-    .labels(PAGE_FAULT),
-    Spec::gauge(
-        "container_memory_mapped_file",
-        "Bytes of mapped file-backed memory charged to the cgroup.",
-    ),
-    Spec::gauge(
-        "container_memory_swap",
-        "Bytes of swap in use by the cgroup.",
-    ),
     Spec::counter(
         "container_network_receive_bytes_total",
         "Bytes received by the sandbox interface.",
@@ -338,18 +408,6 @@ const OTHER_PROVIDERS: &[Spec] = &[
         "container_sockets",
         "Open socket file descriptors held by processes in the cgroup.",
     ),
-    Spec::gauge(
-        "container_spec_cpu_period",
-        "Configured CFS period in microseconds.",
-    ),
-    Spec::gauge(
-        "container_spec_cpu_shares",
-        "Configured cgroup CPU weight expressed as v1 shares.",
-    ),
-    Spec::gauge(
-        "container_spec_memory_swap_limit_bytes",
-        "Configured finite cgroup swap limit in bytes.",
-    ),
 ];
 
 /// The schema under development. It is not the currently supported catalog.
@@ -357,6 +415,8 @@ pub fn planned_descriptors() -> Vec<MetricDescriptor> {
     let mut descriptors: Vec<_> = OBSERVED
         .iter()
         .map(|(spec, _)| spec.descriptor())
+        .chain(FILESYSTEM.iter().map(|spec| spec.descriptor()))
+        .chain([PAGE_FAULTS.descriptor()])
         .chain(OTHER_PROVIDERS.iter().map(|spec| spec.descriptor()))
         .collect();
     descriptors.sort_unstable_by(|left, right| left.name.cmp(&right.name));
@@ -366,31 +426,66 @@ pub fn planned_descriptors() -> Vec<MetricDescriptor> {
 /// Converts real observations from the existing controllers. Missing keyed
 /// counters produce no sample; counters observed as zero are included.
 pub fn cgroup_samples(sample: &ContainerObservation<'_>) -> Vec<Metric> {
-    OBSERVED
+    let labels = sample.labels();
+    let common = [labels.container, labels.id, labels.namespace, labels.pod];
+    let by_cpu = [
+        labels.container,
+        "total",
+        labels.id,
+        labels.namespace,
+        labels.pod,
+    ];
+    let counters = OBSERVED.iter().filter_map(|(spec, value)| {
+        let values = if spec.keys == CPU {
+            by_cpu.as_slice()
+        } else {
+            common.as_slice()
+        };
+        Some(spec.metric(value(sample)?, values))
+    });
+
+    let faults = [
+        ("pgfault", sample.stats.memory.page_faults),
+        ("pgmajfault", sample.stats.memory.major_faults),
+    ]
+    .into_iter()
+    .filter_map(|(kind, value)| {
+        let values = [
+            labels.container,
+            kind,
+            labels.id,
+            labels.namespace,
+            labels.pod,
+            "hierarchy",
+        ];
+        Some(PAGE_FAULTS.metric(value?, &values))
+    });
+    counters.chain(faults).collect()
+}
+
+/// Backing filesystem capacity and allocated usage are separate gauges.
+#[cfg(target_os = "linux")]
+pub fn filesystem_samples(
+    labels: ContainerLabels<'_>,
+    sample: &nok_image::snapshot::UpperMetrics,
+) -> Vec<Metric> {
+    let device = format!("{}:{}", sample.device_major, sample.device_minor);
+    let values = [
+        labels.container,
+        device.as_str(),
+        labels.id,
+        labels.namespace,
+        labels.pod,
+    ];
+    FILESYSTEM
         .iter()
-        .filter_map(|(spec, value)| {
-            let value = value(sample)?;
-            let common = [sample.container, sample.id, sample.namespace, sample.pod];
-            let by_cpu = [
-                sample.container,
-                "total",
-                sample.id,
-                sample.namespace,
-                sample.pod,
-            ];
-            let values = if spec.keys == CPU {
-                by_cpu.as_slice()
-            } else {
-                common.as_slice()
-            };
-            Some(Metric {
-                name: spec.name.to_owned(),
-                timestamp: 0,
-                metric_type: spec.kind as i32,
-                label_values: values.iter().map(|value| (*value).to_owned()).collect(),
-                value: Some(UInt64Value { value }),
-            })
-        })
+        .zip([
+            sample.backing_free_inodes,
+            sample.backing_inodes,
+            sample.backing_bytes,
+            sample.allocated_bytes,
+        ])
+        .map(|(spec, value)| spec.metric(value, &values))
         .collect()
 }
 
@@ -414,6 +509,67 @@ mod tests {
             assert!(!spec.label_keys.is_empty());
             assert!(spec.label_keys.windows(2).all(|pair| pair[0] < pair[1]));
         }
+    }
+
+    #[test]
+    fn cgroup_controls_and_fault_samples_use_actual_values() {
+        let stats = MetricStats {
+            cpu: CpuMetrics {
+                period_usec: Some(100_000),
+                weight: Some(1),
+                ..Default::default()
+            },
+            memory: MemoryMetrics {
+                swap_current: Some(0),
+                swap_limit: Some(Limit::Finite(0)),
+                page_faults: Some(20),
+                major_faults: Some(2),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let observation = ContainerObservation {
+            container: "server",
+            id: "c01",
+            namespace: "default",
+            pod: "backend",
+            started: None,
+            observed: 100,
+            stats: &stats,
+        };
+        let samples = cgroup_samples(&observation);
+        let value = |name| {
+            samples
+                .iter()
+                .find(|sample| sample.name == name)
+                .and_then(|sample| sample.value)
+                .map(|value| value.value)
+        };
+        assert_eq!(value("container_spec_cpu_period"), Some(100_000));
+        assert_eq!(value("container_spec_cpu_shares"), Some(2));
+        assert_eq!(value("container_memory_swap"), Some(0));
+        assert_eq!(value("container_spec_memory_swap_limit_bytes"), Some(0));
+        assert_eq!(cpu_shares(10_000), Some(262_144));
+        assert_eq!(cpu_shares(0), None);
+        let faults: Vec<_> = samples
+            .iter()
+            .filter(|sample| sample.name == "container_memory_failures_total")
+            .collect();
+        assert_eq!(faults.len(), 2);
+        assert_eq!(
+            faults[0].label_values,
+            [
+                "server",
+                "pgfault",
+                "c01",
+                "default",
+                "backend",
+                "hierarchy"
+            ]
+        );
+        assert_eq!(faults[0].value.unwrap().value, 20);
+        assert_eq!(faults[1].label_values[1], "pgmajfault");
+        assert_eq!(faults[1].value.unwrap().value, 2);
     }
 
     #[test]
