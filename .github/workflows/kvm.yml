@@ -138,17 +138,29 @@ jobs:
       - name: "Cluster: clean up leftovers from an interrupted run"
         if: github.event_name == 'workflow_dispatch' && inputs.cluster
         run: cargo xtask cluster down
+      - name: "Cluster: build the isolated kubelet CRI metrics worker image"
+        if: github.event_name == 'workflow_dispatch' && inputs.cluster
+        timeout-minutes: 10
+        run: cargo xtask builder run cargo xtask cluster cadvisor-image
       - name: "Cluster: up (control plane 3 GB + NokOS worker 2 GB)"
         if: github.event_name == 'workflow_dispatch' && inputs.cluster
         timeout-minutes: 45
-        run: cargo xtask cluster up --workers 1 --worker-os nokos --timeout-min 40
+        run: cargo xtask cluster up --workers 1 --worker-os nokos --timeout-min 40 --cadvisor-metrics
       - name: "Cluster: status"
         if: github.event_name == 'workflow_dispatch' && inputs.cluster
         run: cargo xtask cluster status
-      - name: "Cluster: smoke test"
+      - name: "Cluster: smoke and authenticated kubelet cAdvisor metrics"
+        id: cluster-smoke
         if: github.event_name == 'workflow_dispatch' && inputs.cluster
         timeout-minutes: 15
-        run: cargo xtask cluster smoke --timeout-min 10
+        run: cargo xtask cluster smoke --timeout-min 10 --cadvisor-metrics
+      - name: "Cluster: upload cAdvisor fixture evidence"
+        if: steps.cluster-smoke.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-cadvisor-metrics
+          path: target/xtask/cluster-cadvisor/evidence.txt
+          if-no-files-found: error
       - name: "Cluster: logs on failure"
         if: failure() && github.event_name == 'workflow_dispatch' && inputs.cluster
         run: cargo xtask cluster logs --lines 100
