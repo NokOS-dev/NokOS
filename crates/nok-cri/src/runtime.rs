@@ -559,11 +559,11 @@ fn status(network_ready: bool) -> StatusResponse {
             ],
         }),
         info: HashMap::new(),
-        // Only the default handler, without optional features yet.
+        // Only the default runtime handler.
         runtime_handlers: vec![RuntimeHandler {
             name: String::new(),
             features: Some(RuntimeHandlerFeatures {
-                recursive_read_only_mounts: false,
+                recursive_read_only_mounts: cfg!(target_os = "linux"),
                 user_namespaces: false,
             }),
         }],
