@@ -454,6 +454,12 @@ impl RuntimeService for Runtime {
         request: Request<ExecSyncRequest>,
     ) -> Result<Response<ExecSyncResponse>, Status> {
         let request = request.into_inner();
+        #[cfg(target_os = "linux")]
+        let command = self
+            .containers
+            .exec_sync_command(&request.container_id, request.cmd)
+            .await?;
+        #[cfg(not(target_os = "linux"))]
         let command = self
             .containers
             .exec_command(&request.container_id, request.cmd, false)
@@ -463,12 +469,23 @@ impl RuntimeService for Runtime {
             .ok()
             .filter(|s| *s > 0)
             .map(Duration::from_secs);
-        let output = exec::run_sync(command, timeout)
-            .await
-            .map_err(|e| match e {
-                exec::SyncError::Timeout(_) => Status::deadline_exceeded(e.to_string()),
-                exec::SyncError::Failed(_) => Status::internal(e.to_string()),
-            })?;
+        #[cfg(target_os = "linux")]
+        let output = match command {
+            crate::containers::ExecSyncCommand::Legacy(command) => {
+                exec::run_sync(command, timeout).await
+            }
+            crate::containers::ExecSyncCommand::Managed(command) => {
+                crate::streaming::exec_sync::run(command, timeout).await
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
+        let output = exec::run_sync(command, timeout).await;
+        let output = output.map_err(|e| match e {
+            #[cfg(target_os = "linux")]
+            exec::SyncError::Busy => Status::resource_exhausted(e.to_string()),
+            exec::SyncError::Timeout(_) => Status::deadline_exceeded(e.to_string()),
+            exec::SyncError::Failed(_) => Status::internal(e.to_string()),
+        })?;
         Ok(Response::new(ExecSyncResponse {
             stdout: output.stdout,
             stderr: output.stderr,

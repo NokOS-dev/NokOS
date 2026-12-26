@@ -5,6 +5,8 @@
 
 pub mod attach;
 pub mod exec;
+#[cfg(target_os = "linux")]
+pub(crate) mod exec_sync;
 pub mod portforward;
 pub mod remotecommand;
 pub mod server;

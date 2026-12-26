@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use nok_cri::containers::apparmor::Profile;
 use nok_cri::containers::convert::Prepared;
 use nok_cri::containers::user::MAX_FILE;
-use nok_cri::containers::{Backend, BackendError, State};
+use nok_cri::containers::{Backend, BackendError, ExecSyncCommand, State};
 use nok_image::config::parse_config;
 use nok_image::snapshot::Snapshotter;
 use nok_image::store::read_blob;
@@ -133,6 +133,47 @@ pub(super) fn verify_apparmor(
             .map_err(|e| BackendError::Precondition(e.to_string()))?;
     }
     Ok(())
+}
+
+impl Cri {
+    fn prepare_exec<T>(
+        &self,
+        id: &str,
+        prepare: impl FnOnce(&Runtime, &Container) -> Result<T, nok_runtime::Error>,
+    ) -> Result<T, BackendError> {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(10);
+        let node = &self.0;
+        let mut target = None;
+        loop {
+            let remaining = {
+                let table = lock(&node.table);
+                let container = &table
+                    .get(id)
+                    .filter(|e| e.cri)
+                    .ok_or_else(|| BackendError::NotFound(id.to_owned()))?
+                    .container;
+                let identity = (container.pid(), container.start_time());
+                if *target.get_or_insert(identity) != identity {
+                    return Err(BackendError::Precondition(format!(
+                        "container {id} changed during exec setup"
+                    )));
+                }
+                let remaining = match approved_apparmor(&node.runtime, container, &self.1)? {
+                    Some(name) if node.runtime.status(container) == Status::Running => node
+                        .runtime
+                        .exec_apparmor_wait(container, &name)
+                        .map_err(|e| BackendError::Precondition(e.to_string()))?,
+                    _ => None,
+                };
+                let Some(remaining) = remaining else {
+                    return prepare(&node.runtime, container).map_err(|e| run_error(id, e));
+                };
+                remaining
+            };
+            // Stop and the exit watcher can take the table while init approaches exec.
+            std::thread::sleep(remaining.min(RETRY_INTERVAL));
+        }
+    }
 }
 
 impl Backend for Cri {
@@ -404,41 +445,23 @@ impl Backend for Cri {
     }
 
     fn exec(&self, id: &str, cmd: &[String], tty: bool) -> Result<Command, BackendError> {
-        const RETRY_INTERVAL: Duration = Duration::from_millis(10);
-        let node = &self.0;
-        let mut target = None;
-        loop {
-            let remaining = {
-                let table = lock(&node.table);
-                let container = &table
-                    .get(id)
-                    .filter(|e| e.cri)
-                    .ok_or_else(|| BackendError::NotFound(id.to_owned()))?
-                    .container;
-                let identity = (container.pid(), container.start_time());
-                if *target.get_or_insert(identity) != identity {
-                    return Err(BackendError::Precondition(format!(
-                        "container {id} changed during exec setup"
-                    )));
-                }
-                let remaining = match approved_apparmor(&node.runtime, container, &self.1)? {
-                    Some(name) if node.runtime.status(container) == Status::Running => node
-                        .runtime
-                        .exec_apparmor_wait(container, &name)
-                        .map_err(|e| BackendError::Precondition(e.to_string()))?,
-                    _ => None,
-                };
-                let Some(remaining) = remaining else {
-                    return node
-                        .runtime
-                        .exec_command(container, cmd, tty)
-                        .map_err(|e| run_error(id, e));
-                };
-                remaining
-            };
-            // Stop and the exit watcher can take the table while init approaches exec.
-            std::thread::sleep(remaining.min(RETRY_INTERVAL));
-        }
+        self.prepare_exec(id, |runtime, container| {
+            runtime.exec_command(container, cmd, tty)
+        })
+    }
+
+    fn exec_sync(&self, id: &str, cmd: &[String]) -> Result<ExecSyncCommand, BackendError> {
+        self.prepare_exec(id, |runtime, container| {
+            if runtime.exec_sync_test_eligible(container) {
+                runtime
+                    .exec_sync_command(container, cmd)
+                    .map(ExecSyncCommand::Managed)
+            } else {
+                runtime
+                    .exec_command(container, cmd, false)
+                    .map(ExecSyncCommand::Legacy)
+            }
+        })
     }
 
     fn stdin(&self, id: &str) -> Option<OwnedFd> {

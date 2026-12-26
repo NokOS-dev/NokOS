@@ -36,6 +36,10 @@ mod sandbox;
 mod exec;
 
 #[cfg(target_os = "linux")]
+#[path = "vm-check/execsync_payload.rs"]
+mod execsync_payload;
+
+#[cfg(target_os = "linux")]
 #[path = "vm-check/pod_init.rs"]
 mod pod_init;
 
@@ -100,6 +104,11 @@ mod linux {
                     std::process::exit(1);
                 }
                 return;
+            }
+            Some("payload") if args.get(2).is_some_and(|mode| mode == "execsync-reap") => {
+                std::process::exit(super::execsync_payload::run(
+                    args.get(3).map_or("", String::as_str),
+                ));
             }
             Some("payload") => std::process::exit(payload(args.get(2).map_or("", String::as_str))),
             _ => {}
