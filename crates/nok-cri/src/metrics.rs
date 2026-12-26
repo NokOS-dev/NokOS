@@ -1,6 +1,7 @@
 //! Planned CRI Metrics catalog and conversion of observed cgroup counters.
 //! The runtime does not publish the catalog until all providers are ready.
 
+use nok_runtime::cgroup::io_metrics::IoDeviceStats;
 use nok_runtime::cgroup::metrics::{Limit, MetricStats};
 
 use crate::v1::{Metric, MetricDescriptor, MetricType, UInt64Value};
@@ -386,14 +387,13 @@ fn cpu_shares(weight: u64) -> Option<u64> {
         .then(|| 2 + (weight - 1) * 262_142 / 9_999)
 }
 
-// These definitions pin the descriptor schema. Their providers have to be
-// implemented and verified before the catalog is offered over CRI.
-const OTHER_PROVIDERS: &[Spec] = &[
-    Spec::counter(
-        "container_blkio_device_usage_total",
-        "Cumulative cgroup block I/O bytes by device and operation.",
-    )
-    .labels(BLOCK_IO),
+const BLOCK_IO_USAGE: Spec = Spec::counter(
+    "container_blkio_device_usage_total",
+    "Cumulative cgroup block I/O bytes by device and operation.",
+)
+.labels(BLOCK_IO);
+
+const IO_COUNTERS: [Spec; 4] = [
     Spec::counter(
         "container_fs_reads_bytes_total",
         "Cumulative bytes read from a block device by the cgroup.",
@@ -425,7 +425,8 @@ pub fn planned_descriptors() -> Vec<MetricDescriptor> {
         .chain(NETWORK.iter().map(|spec| spec.descriptor()))
         .chain(PROCESS.iter().map(|spec| spec.descriptor()))
         .chain([PAGE_FAULTS.descriptor()])
-        .chain(OTHER_PROVIDERS.iter().map(|spec| spec.descriptor()))
+        .chain([BLOCK_IO_USAGE.descriptor()])
+        .chain(IO_COUNTERS.iter().map(|spec| spec.descriptor()))
         .collect();
     descriptors.sort_unstable_by(|left, right| left.name.cmp(&right.name));
     descriptors
@@ -495,6 +496,47 @@ pub fn filesystem_samples(
         ])
         .map(|(spec, value)| spec.metric(value, &values))
         .collect()
+}
+
+/// Converts the observed device counters for a verified container cgroup.
+pub fn io_samples(identity: ContainerLabels<'_>, devices: &[IoDeviceStats]) -> Vec<Metric> {
+    let mut samples = Vec::new();
+    for stats in devices {
+        let device = format!("{}:{}", stats.major, stats.minor);
+        let major = stats.major.to_string();
+        let minor = stats.minor.to_string();
+        for (operation, counter) in [("Read", stats.rbytes), ("Write", stats.wbytes)] {
+            if let Some(counter) = counter {
+                samples.push(BLOCK_IO_USAGE.metric(
+                    counter,
+                    &[
+                        identity.container,
+                        &device,
+                        identity.id,
+                        &major,
+                        &minor,
+                        identity.namespace,
+                        operation,
+                        identity.pod,
+                    ],
+                ));
+            }
+        }
+        let labels = [
+            identity.container,
+            &device,
+            identity.id,
+            identity.namespace,
+            identity.pod,
+        ];
+        samples.extend(
+            IO_COUNTERS
+                .iter()
+                .zip([stats.rbytes, stats.rios, stats.wbytes, stats.wios])
+                .filter_map(|(spec, value)| value.map(|counter| spec.metric(counter, &labels))),
+        );
+    }
+    samples
 }
 
 /// Converts process counts for a verified, live container cgroup.
@@ -570,6 +612,53 @@ mod tests {
             assert!(!spec.label_keys.is_empty());
             assert!(spec.label_keys.windows(2).all(|pair| pair[0] < pair[1]));
         }
+    }
+
+    #[test]
+    fn io_samples_preserve_observed_zero_and_omit_missing_counters() {
+        let identity = ContainerLabels {
+            container: "worker",
+            id: "cgroup",
+            namespace: "default",
+            pod: "web",
+        };
+        let samples = io_samples(
+            identity,
+            &[IoDeviceStats {
+                major: 253,
+                minor: 1,
+                rbytes: Some(0),
+                wbytes: Some(65_536),
+                rios: None,
+                wios: Some(2),
+            }],
+        );
+        let expected = [
+            ("container_blkio_device_usage_total", 0),
+            ("container_blkio_device_usage_total", 65_536),
+            ("container_fs_reads_bytes_total", 0),
+            ("container_fs_writes_bytes_total", 65_536),
+            ("container_fs_writes_total", 2),
+        ];
+        assert_eq!(samples.len(), expected.len());
+        for (sample, (name, value)) in samples.iter().zip(expected) {
+            assert_eq!(sample.name, name);
+            assert_eq!(sample.value, Some(UInt64Value { value }));
+            assert_eq!(sample.metric_type, MetricType::Counter as i32);
+            assert_eq!(sample.timestamp, 0);
+        }
+        assert_eq!(
+            samples[0].label_values,
+            [
+                "worker", "253:1", "cgroup", "253", "1", "default", "Read", "web"
+            ],
+        );
+        assert_eq!(samples[1].label_values[6], "Write");
+        assert_eq!(
+            samples[2].label_values,
+            ["worker", "253:1", "cgroup", "default", "web"],
+        );
+        assert!(io_samples(identity, &[]).is_empty());
     }
 
     #[test]
