@@ -621,6 +621,8 @@ impl Config {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MountOptions {
     pub readonly: bool,
+    /// Apply read-only to the entire private bind tree.
+    pub recursive_read_only: bool,
     pub nosuid: bool,
     pub nodev: bool,
     pub noexec: bool,
@@ -692,6 +694,7 @@ impl Mount {
             match option.as_str() {
                 "ro" => o.readonly = true,
                 "rw" => o.readonly = false,
+                "rro" => o.recursive_read_only = true,
                 "nosuid" => o.nosuid = true,
                 "nodev" => o.nodev = true,
                 "noexec" => o.noexec = true,
@@ -711,6 +714,20 @@ impl Mount {
             }
         }
         o.data = data.join(",");
+        if o.recursive_read_only
+            && (!o.readonly
+                || !o.recursive
+                || o.propagation != Some(Propagation::Private)
+                || o.nosuid
+                || o.nodev
+                || o.noexec
+                || o.noatime
+                || o.strictatime
+                || !o.data.is_empty())
+        {
+            return Err(self
+                .fail("rro requires a private recursive read-only bind without additional flags"));
+        }
         Ok(o)
     }
 }
@@ -959,6 +976,38 @@ mod tests {
         let mut c = config();
         c.oci_version = "2.0.0".to_owned();
         assert!(matches!(c.validate(), Err(ConfigError::Version(_))));
+    }
+
+    #[test]
+    fn recursive_read_only_mounts_require_a_private_read_only_bind() {
+        let options = |flags: &[&str]| {
+            Mount {
+                destination: "/data".to_owned(),
+                typ: Some("bind".to_owned()),
+                source: Some("/source".to_owned()),
+                options: flags.iter().map(|flag| (*flag).to_owned()).collect(),
+            }
+            .options()
+        };
+        assert!(
+            options(&["rbind", "rprivate", "ro", "rro"])
+                .unwrap()
+                .recursive_read_only
+        );
+        assert!(
+            !options(&["rbind", "rprivate", "ro"])
+                .unwrap()
+                .recursive_read_only
+        );
+        for invalid in [
+            &["rbind", "rslave", "ro", "rro"][..],
+            &["rbind", "rprivate", "rw", "rro"][..],
+            &["bind", "rprivate", "ro", "rro"][..],
+            &["rbind", "ro", "rro"][..],
+            &["rbind", "rprivate", "ro", "rro", "noexec"][..],
+        ] {
+            assert!(options(invalid).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]
