@@ -17,6 +17,7 @@ pub mod kernel;
 #[cfg(target_os = "linux")]
 mod linux;
 pub mod log;
+pub mod process_metrics;
 pub mod recover;
 pub mod sandbox;
 pub mod seccomp;
