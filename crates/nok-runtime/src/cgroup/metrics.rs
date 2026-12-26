@@ -1,4 +1,4 @@
-//! Presence-preserving counters from the CPU, memory, and pids controllers.
+//! Presence-preserving observations from the CPU, memory, and pids controllers.
 
 use super::PidsStats;
 
@@ -10,6 +10,8 @@ pub struct CpuMetrics {
     pub periods: Option<u64>,
     pub throttled_periods: Option<u64>,
     pub throttled_usec: Option<u64>,
+    pub period_usec: Option<u64>,
+    pub weight: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -24,6 +26,18 @@ pub struct MemoryMetrics {
     pub inactive_file: Option<u64>,
     pub limit_events: Option<u64>,
     pub oom_events: Option<u64>,
+    pub mapped_file: Option<u64>,
+    pub page_faults: Option<u64>,
+    pub major_faults: Option<u64>,
+    pub swap_current: Option<u64>,
+    /// None means the file was absent, not that it was unlimited.
+    pub swap_limit: Option<Limit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Limit {
+    Finite(u64),
+    Unlimited,
 }
 
 impl MemoryMetrics {
@@ -57,11 +71,11 @@ mod read {
         let cpu = keys(&cpu, "cpu.stat")?;
         let memory = keys(&memory, "memory.stat")?;
         let events = keys(&events, "memory.events")?;
-        let peak = match read("memory.peak") {
-            Ok(data) => Some(number(&data, "memory.peak")?),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
+        let peak = optional(&read, "memory.peak", number)?;
+        let period = optional(&read, "cpu.max", cpu_period)?;
+        let weight = optional(&read, "cpu.weight", cpu_weight)?;
+        let swap_current = optional(&read, "memory.swap.current", number)?;
+        let swap_limit = optional(&read, "memory.swap.max", limit)?;
         Ok(MetricStats {
             cpu: CpuMetrics {
                 usage_usec: get(&cpu, "usage_usec"),
@@ -70,6 +84,8 @@ mod read {
                 periods: get(&cpu, "nr_periods"),
                 throttled_periods: get(&cpu, "nr_throttled"),
                 throttled_usec: get(&cpu, "throttled_usec"),
+                period_usec: period,
+                weight,
             },
             memory: MemoryMetrics {
                 current: number(&read("memory.current")?, "memory.current")?,
@@ -81,12 +97,56 @@ mod read {
                 inactive_file: get(&memory, "inactive_file"),
                 limit_events: get(&events, "max"),
                 oom_events: get(&events, "oom"),
+                mapped_file: get(&memory, "file_mapped"),
+                page_faults: get(&memory, "pgfault"),
+                major_faults: get(&memory, "pgmajfault"),
+                swap_current,
+                swap_limit,
             },
             pids: PidsStats {
                 current: number(&read("pids.current")?, "pids.current")?,
                 limit: value(&read("pids.max")?, "pids.max")?,
             },
         })
+    }
+
+    fn optional<T>(
+        read: &impl Fn(&str) -> io::Result<Vec<u8>>,
+        name: &str,
+        parse: fn(&[u8], &str) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        match read(name) {
+            Ok(data) => parse(&data, name).map(Some),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn cpu_period(data: &[u8], name: &str) -> io::Result<u64> {
+        let text = std::str::from_utf8(data).map_err(|error| invalid(name, error))?;
+        let mut fields = text.split_ascii_whitespace();
+        let (Some(quota), Some(period), None) = (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(invalid(name, "expected quota and period"));
+        };
+        limit(quota.as_bytes(), name)?;
+        let period = number(period.as_bytes(), name)?;
+        if period == 0 {
+            return Err(invalid(name, "period must be positive"));
+        }
+        Ok(period)
+    }
+
+    fn cpu_weight(data: &[u8], name: &str) -> io::Result<u64> {
+        let weight = number(data, name)?;
+        if !(1..=10_000).contains(&weight) {
+            return Err(invalid(name, "weight must be in 1..=10000"));
+        }
+        Ok(weight)
+    }
+
+    fn limit(data: &[u8], name: &str) -> io::Result<Limit> {
+        Ok(value(data, name)?.map_or(Limit::Unlimited, Limit::Finite))
     }
 
     fn keys<'a>(data: &'a [u8], name: &str) -> io::Result<Vec<(&'a str, u64)>> {
@@ -173,6 +233,43 @@ mod tests {
                 limit: None
             }
         );
+    }
+
+    #[test]
+    fn reads_real_swap_and_cpu_controls_without_defaults() {
+        let with_controls = |name: &str| {
+            Ok(match name {
+                "cpu.max" => b"20000 100000
+"
+                .to_vec(),
+                "cpu.weight" => b"100
+"
+                .to_vec(),
+                "memory.swap.current" => b"0
+"
+                .to_vec(),
+                "memory.swap.max" => b"max
+"
+                .to_vec(),
+                "memory.stat" => b"file_mapped 12
+pgfault 80
+pgmajfault 1
+"
+                .to_vec(),
+                _ => return files(name),
+            })
+        };
+        let sample = read::sample(with_controls).unwrap();
+        assert_eq!(sample.cpu.period_usec, Some(100_000));
+        assert_eq!(sample.cpu.weight, Some(100));
+        assert_eq!(sample.memory.mapped_file, Some(12));
+        assert_eq!(sample.memory.page_faults, Some(80));
+        assert_eq!(sample.memory.major_faults, Some(1));
+        assert_eq!(sample.memory.swap_current, Some(0));
+        assert_eq!(sample.memory.swap_limit, Some(Limit::Unlimited));
+        let absent = read::sample(files).unwrap();
+        assert_eq!(absent.memory.swap_current, None);
+        assert_eq!(absent.memory.swap_limit, None);
     }
 
     #[test]
