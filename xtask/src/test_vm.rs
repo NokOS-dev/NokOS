@@ -587,6 +587,7 @@ const CASES: &[Case] = &[
             "cri-stats: SupplementalGroupsPolicy advertised after restart",
             "cri-stats: SupplementalGroupsPolicy Merge after restart ok",
             "cri-stats: SupplementalGroupsPolicy Strict after restart ok",
+            "cri-stats: metrics RPC preserves attribution after nokd restart",
             "cri-stats: recursive read-only mounts ok",
             "cri-stats: all passed",
         ],

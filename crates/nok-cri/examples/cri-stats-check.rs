@@ -185,10 +185,21 @@ mod linux {
             let mounts =
                 super::rro::start(&mut client, &pod.pod_sandbox_id, &sandbox, &image).await?;
             let recovered: Result<()> = async {
+                let before =
+                    super::metrics_rpc::sample_recovery(&mut client, &pod.pod_sandbox_id).await?;
                 super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await?;
                 mounts.check_recovered(&mut client).await?;
                 println!("cri-stats: recursive read-only mounts after nokd restart ok");
-                super::groups::check_recovered(&mut client, &groups).await
+                super::groups::check_recovered(&mut client, &groups).await?;
+                let after =
+                    super::metrics_rpc::sample_recovery(&mut client, &pod.pod_sandbox_id).await?;
+                if before != after {
+                    return Err(
+                        "metrics catalog or container start values changed after restart".into(),
+                    );
+                }
+                println!("cri-stats: metrics RPC preserves attribution after nokd restart");
+                Ok(())
             }
             .await;
             let cleaned = mounts.remove(&mut client).await;

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use nok_cri::metrics::ContainerLabels;
 use nok_cri::v1::{
     ListMetricDescriptorsRequest, ListMetricDescriptorsResponse, ListPodSandboxMetricsRequest,
-    ListPodSandboxMetricsResponse, MetricType,
+    ListPodSandboxMetricsResponse, Metric, MetricType,
 };
 use tonic::client::Grpc;
 use tonic::transport::Channel;
@@ -17,12 +17,7 @@ pub(super) async fn check(
     pod_id: &str,
     identity: ContainerLabels<'_>,
 ) -> Result<()> {
-    let schema: ListMetricDescriptorsResponse = rpc(
-        client,
-        "/runtime.v1.RuntimeService/ListMetricDescriptors",
-        ListMetricDescriptorsRequest {},
-    )
-    .await?;
+    let schema = schema(client).await?;
     let catalog: BTreeMap<_, _> = schema
         .descriptors
         .iter()
@@ -102,6 +97,50 @@ pub(super) async fn check_stopped(client: &mut Grpc<Channel>, id: &str) -> Resul
     }
     println!("cri-stats: metrics RPC omits stopped container");
     Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct RecoverySample {
+    schema: ListMetricDescriptorsResponse,
+    starts: BTreeMap<String, Metric>,
+}
+
+pub(super) async fn sample_recovery(
+    client: &mut Grpc<Channel>,
+    pod_id: &str,
+) -> Result<RecoverySample> {
+    let schema = schema(client).await?;
+    let response = scrape(client).await?;
+    let pod = response
+        .pod_metrics
+        .into_iter()
+        .find(|pod| pod.pod_sandbox_id == pod_id)
+        .ok_or("metrics RPC omitted the recovery sandbox")?;
+    let mut starts = BTreeMap::new();
+    for container in pod.container_metrics {
+        let sample = container
+            .metrics
+            .into_iter()
+            .find(|sample| sample.name == "container_start_time_seconds")
+            .ok_or("metrics RPC omitted a recovery container's start time")?;
+        if !sample.value.is_some_and(|value| value.value > 0) {
+            return Err("metrics RPC returned an invalid container start time".into());
+        }
+        starts.insert(container.container_id, sample);
+    }
+    if starts.is_empty() {
+        return Err("metrics RPC returned no running containers for recovery".into());
+    }
+    Ok(RecoverySample { schema, starts })
+}
+
+async fn schema(client: &mut Grpc<Channel>) -> Result<ListMetricDescriptorsResponse> {
+    Ok(rpc(
+        client,
+        "/runtime.v1.RuntimeService/ListMetricDescriptors",
+        ListMetricDescriptorsRequest {},
+    )
+    .await?)
 }
 
 async fn scrape(client: &mut Grpc<Channel>) -> Result<ListPodSandboxMetricsResponse> {
