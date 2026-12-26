@@ -356,6 +356,8 @@ impl Containers {
         wanted_user(config)
             .and_then(|wanted| wanted.validate_ids())
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        super::mounts::validate_recursive_read_only(config)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
         let log_path = log_path(&sandbox.log_directory, &config.log_path)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let resolv = resolv_conf(sandbox_config.and_then(|c| c.dns_config.as_ref()))
@@ -384,6 +386,7 @@ impl Containers {
                     container_path: m.container_path.clone(),
                     host_path: m.host_path.clone(),
                     readonly: m.readonly,
+                    recursive_read_only: m.recursive_read_only,
                     propagation: m.propagation,
                 })
                 .collect(),
