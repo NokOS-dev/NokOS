@@ -148,7 +148,10 @@ impl RuntimeService for Runtime {
         if !self.status_asked.swap(true, Ordering::Relaxed) {
             tracing::info!("CRI: first runtime status request");
         }
-        Ok(Response::new(status(self.pods.network_ready().await)))
+        Ok(Response::new(status(
+            self.pods.network_ready().await,
+            self.containers.supports_recursive_read_only(),
+        )))
     }
 
     async fn runtime_config(
@@ -530,7 +533,7 @@ fn version() -> VersionResponse {
 
 /// The runtime is ready whenever it answers. Kubelet keeps the node NotReady
 /// while the network is not.
-fn status(network_ready: bool) -> StatusResponse {
+fn status(network_ready: bool, recursive_read_only_mounts: bool) -> StatusResponse {
     let network = if network_ready {
         RuntimeCondition {
             r#type: NETWORK_READY.to_owned(),
@@ -559,11 +562,11 @@ fn status(network_ready: bool) -> StatusResponse {
             ],
         }),
         info: HashMap::new(),
-        // Only the default handler, without optional features yet.
+        // Only the default runtime handler.
         runtime_handlers: vec![RuntimeHandler {
             name: String::new(),
             features: Some(RuntimeHandlerFeatures {
-                recursive_read_only_mounts: false,
+                recursive_read_only_mounts,
                 user_namespaces: false,
             }),
         }],
@@ -660,11 +663,18 @@ pub(crate) mod tests {
         assert_eq!(network.reason, "NetworkPluginNotReady");
         assert_eq!(status.runtime_handlers.len(), 1);
         assert_eq!(status.runtime_handlers[0].name, "");
+        assert!(
+            !status.runtime_handlers[0]
+                .features
+                .as_ref()
+                .unwrap()
+                .recursive_read_only_mounts
+        );
     }
 
     #[test]
     fn status_reports_a_ready_network() {
-        let status = status(true);
+        let status = status(true, false);
         let network = condition(&status, "NetworkReady");
         assert!(network.status);
         assert!(network.reason.is_empty());

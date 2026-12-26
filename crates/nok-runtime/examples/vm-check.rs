@@ -1033,6 +1033,32 @@ mod linux {
         Ok(42)
     }
 
+    fn probe_read_only_mounts(mode: &str) -> Result<(), Box<dyn std::error::Error>> {
+        fn probe(dir: &str, seed: &[u8], name: &str) -> io::Result<&'static str> {
+            let dir = Path::new(dir);
+            if fs::read(dir.join("from-host"))? != seed {
+                return Err(io::Error::other(format!(
+                    "unexpected seed in {}",
+                    dir.display()
+                )));
+            }
+            match fs::write(dir.join(name), name.as_bytes()) {
+                Ok(()) => Ok("writable"),
+                Err(error)
+                    if error.raw_os_error() == Some(rustix::io::Errno::ROFS.raw_os_error()) =>
+                {
+                    Ok("EROFS")
+                }
+                Err(error) => Err(error),
+            }
+        }
+
+        let root = probe("/rro-check", b"host root", mode)?;
+        let nested = probe("/rro-check/nested", b"host tmpfs", mode)?;
+        println!("root={root} nested={nested}");
+        Ok(())
+    }
+
     /// Inside the container.
     fn payload(mode: &str) -> i32 {
         match mode {
@@ -1041,6 +1067,13 @@ mod linux {
                 0
             }
             "exec-inspect" => super::exec::inspect(),
+            "rro-probe" | "ro-probe" => match probe_read_only_mounts(mode) {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("{mode}: {error}");
+                    1
+                }
+            },
             "groups" => match fs::read_to_string("/proc/self/status") {
                 Ok(status) => {
                     for line in status.lines().filter(|line| {
@@ -1086,6 +1119,11 @@ mod linux {
                 let mut line = String::new();
                 let _ = io::stdin().lock().read_line(&mut line);
                 println!("got {}", line.trim());
+                0
+            }
+            "rro-idle" => {
+                // Stay alive through the encompassing CRI fixture's 90-second deadline.
+                std::thread::sleep(Duration::from_secs(120));
                 0
             }
             "sleep" | "groups-init" => {

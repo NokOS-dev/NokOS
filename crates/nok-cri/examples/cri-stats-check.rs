@@ -20,6 +20,10 @@ mod groups;
 mod reopen;
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/rro.rs"]
+mod rro;
+
+#[cfg(target_os = "linux")]
 #[path = "cri-stats-check/stop_start.rs"]
 mod stop_start;
 
@@ -154,7 +158,7 @@ mod linux {
             },
         )
         .await?;
-        let checked = async {
+        let checked: Result<()> = async {
             check_container(
                 &mut client,
                 &pod.pod_sandbox_id,
@@ -166,8 +170,20 @@ mod linux {
                 .await?;
             let groups =
                 super::groups::start(&mut client, &pod.pod_sandbox_id, &sandbox, &image).await?;
-            super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await?;
-            super::groups::check_recovered(&mut client, &groups).await
+            let mounts =
+                super::rro::start(&mut client, &pod.pod_sandbox_id, &sandbox, &image).await?;
+            let recovered: Result<()> = async {
+                super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await?;
+                mounts.check_recovered(&mut client).await?;
+                println!("cri-stats: recursive read-only mounts after nokd restart ok");
+                super::groups::check_recovered(&mut client, &groups).await
+            }
+            .await;
+            let cleaned = mounts.remove(&mut client).await;
+            recovered?;
+            cleaned?;
+            println!("cri-stats: recursive read-only mounts ok");
+            Ok(())
         }
         .await;
         let removed: std::result::Result<RemovePodSandboxResponse, _> = rpc(

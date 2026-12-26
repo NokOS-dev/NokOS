@@ -25,6 +25,8 @@ pub struct MountRecord {
     pub container_path: String,
     pub host_path: String,
     pub readonly: bool,
+    #[serde(default)]
+    pub recursive_read_only: bool,
     pub propagation: i32,
 }
 
@@ -79,6 +81,7 @@ impl Record {
                 container_path: m.container_path.clone(),
                 host_path: m.host_path.clone(),
                 readonly: m.readonly,
+                recursive_read_only: m.recursive_read_only,
                 propagation: m.propagation,
                 ..v1::Mount::default()
             })
@@ -167,6 +170,7 @@ pub(crate) mod tests {
                 container_path: "/data".into(),
                 host_path: "/var/lib/data".into(),
                 readonly: true,
+                recursive_read_only: true,
                 propagation: 0,
             }],
             uid: 1000,
@@ -191,6 +195,15 @@ pub(crate) mod tests {
         assert_eq!(records, vec![a.clone()]);
         assert_eq!(orphans, vec!["orphan".to_owned()]);
         assert_eq!(a.cri_mounts()[0].container_path, "/data");
+        assert!(a.cri_mounts()[0].recursive_read_only);
+
+        let mut old = serde_json::to_value(&a).unwrap();
+        old["mounts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("recursive_read_only");
+        let old: Record = serde_json::from_value(old).unwrap();
+        assert!(!old.cri_mounts()[0].recursive_read_only);
         assert_eq!(a.user().linux.expect("linux").supplemental_groups, vec![33]);
         let _ = fs::remove_dir_all(&root);
         assert!(scan(&root).expect("missing root").0.is_empty());
