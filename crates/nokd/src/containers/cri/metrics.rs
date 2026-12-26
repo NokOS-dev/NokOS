@@ -14,7 +14,8 @@ use nok_cri::v1::Metric;
 use nok_image::snapshot;
 use nok_runtime::cgroup::io_metrics::read_io_metrics;
 use nok_runtime::cgroup::metrics::{MetricStats, read_metric_stats};
-use nok_runtime::process_metrics::read_process_metrics_until;
+use nok_runtime::cgroup::parse;
+use nok_runtime::process_metrics::{ProcessMetrics, read_process_metrics_until};
 use nok_runtime::{CGROUP_ROOT, Status};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{
@@ -25,7 +26,7 @@ use rustix::process::Pid;
 use super::{Node, lock};
 
 const CGROUP2_MAGIC: FsWord = 0x6367_7270;
-const MAX_PROC_BYTES: u64 = 8 * 1024;
+const MAX_OBSERVATION_BYTES: u64 = 8 * 1024;
 const DIRECTORY: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::CLOEXEC);
@@ -106,7 +107,7 @@ impl Generation {
         paths: &Paths<'_>,
         pinned: &Directories,
         deadline: Instant,
-    ) -> io::Result<Vec<Metric>> {
+    ) -> io::Result<Option<Vec<Metric>>> {
         let started = self
             .started
             .filter(|started| *started != 0)
@@ -121,18 +122,36 @@ impl Generation {
             Ok(stats)
         })?;
         let processes = measure(deadline, "process metrics", || {
-            let counts = read_process_metrics_until(
+            read_process_metrics_until(
                 pinned.cgroup.as_fd(),
                 pinned.cgroup_root.as_fd(),
                 pinned.procfs.as_fd(),
                 &paths.membership,
                 deadline,
-            )?;
-            if counts.processes == 0 {
-                return Err(invalid("no observed process in the live container cgroup"));
-            }
-            Ok(counts)
-        })?;
+            )
+        });
+        let Some(processes) = process_observation(processes, || {
+            measure(deadline, "revalidate empty process observation", || {
+                let events = read_pinned_file(pinned.cgroup.as_fd(), c"cgroup.events")?;
+                let populated = cgroup_populated(&events)?;
+                if !populated {
+                    // An exiting init may still have a proc entry and an
+                    // unreadable pidfd. Keep attribution to the original
+                    // directories and rule out a move out of this cgroup.
+                    pinned.verify(paths)?;
+                    self.verify_process(pinned.init.as_fd(), &paths.membership)?;
+                }
+                Ok(populated)
+            })
+        })?
+        else {
+            tracing::debug!(
+                container_id = labels.id,
+                populated = 0,
+                "omitting metrics for an unpopulated container cgroup"
+            );
+            return Ok(None);
+        };
         let upper = measure(deadline, "snapshot upper metrics", || {
             snapshot::read_upper_metrics(pinned.upper.as_fd(), deadline)
         })?;
@@ -162,15 +181,15 @@ impl Generation {
         if let Some(devices) = devices {
             samples.extend(metrics::io_samples(labels, &devices));
         }
-        Ok(samples)
+        Ok(Some(samples))
     }
 
     fn verify_process(&self, init: BorrowedFd<'_>, membership: &Path) -> io::Result<()> {
-        let stat = read_proc(init, c"stat")?;
+        let stat = read_pinned_file(init, c"stat")?;
         if proc_stat::start_time(&stat) != Some(self.start_ticks) {
             return Err(invalid("container init start ticks changed"));
         }
-        let groups = read_proc(init, c"cgroup")?;
+        let groups = read_pinned_file(init, c"cgroup")?;
         let actual = groups
             .strip_prefix(b"0::")
             .and_then(|path| path.strip_suffix(b"\n"));
@@ -268,9 +287,9 @@ fn identity(fd: &OwnedFd) -> io::Result<(u64, u64)> {
     Ok((stat.st_dev, stat.st_ino))
 }
 
-fn read_proc(init: BorrowedFd<'_>, name: &CStr) -> io::Result<Vec<u8>> {
+fn read_pinned_file(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<Vec<u8>> {
     let fd = openat2(
-        init,
+        dir,
         name,
         OFlags::RDONLY | OFlags::CLOEXEC,
         Mode::empty(),
@@ -278,12 +297,35 @@ fn read_proc(init: BorrowedFd<'_>, name: &CStr) -> io::Result<Vec<u8>> {
     )?;
     let mut data = Vec::new();
     File::from(fd)
-        .take(MAX_PROC_BYTES + 1)
+        .take(MAX_OBSERVATION_BYTES + 1)
         .read_to_end(&mut data)?;
-    if data.len() as u64 > MAX_PROC_BYTES {
-        return Err(invalid("container init observation exceeded byte limit"));
+    if data.len() as u64 > MAX_OBSERVATION_BYTES {
+        return Err(invalid(format!("{name:?} exceeded observation byte limit")));
     }
     Ok(data)
+}
+
+fn cgroup_populated(events: &[u8]) -> io::Result<bool> {
+    let mut populated = parse::keyed(events)
+        .map_err(|error| invalid(format!("cgroup.events: {error}")))?
+        .into_iter()
+        .filter_map(|(key, value)| (key == "populated").then_some(value));
+    match (populated.next(), populated.next()) {
+        (Some(0), None) => Ok(false),
+        (Some(1), None) => Ok(true),
+        _ => Err(invalid("cgroup.events: expected one populated 0 or 1")),
+    }
+}
+
+fn process_observation(
+    observation: io::Result<ProcessMetrics>,
+    populated: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<Option<ProcessMetrics>> {
+    let counts = observation?;
+    if counts.processes == 0 && !populated()? {
+        return Ok(None);
+    }
+    Ok(Some(counts))
 }
 
 fn required_cgroup_fields(stats: &MetricStats) -> io::Result<()> {
@@ -371,7 +413,7 @@ pub(super) fn collect(
         let (_pinned, result) = observation?;
         let metrics = result?;
         check_deadline(deadline)?;
-        Ok(Some(metrics))
+        Ok(metrics)
     };
     read().map_err(|error: io::Error| {
         let message = format!("container {id} metrics: {error}");
@@ -382,4 +424,61 @@ pub(super) fn collect(
             tonic::Status::internal(message)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_process_observations_require_verified_population() {
+        let zero = ProcessMetrics::default();
+        assert_eq!(
+            process_observation(Ok(zero), || cgroup_populated(b"populated 0\nfrozen 0\n")).unwrap(),
+            None
+        );
+        assert_eq!(
+            process_observation(Ok(zero), || cgroup_populated(b"populated 1\nfrozen 0\n")).unwrap(),
+            Some(zero)
+        );
+        let observed = ProcessMetrics {
+            processes: 1,
+            file_descriptors: 2,
+            sockets: 1,
+        };
+        assert_eq!(
+            process_observation(Ok(observed), || panic!("unexpected population probe")).unwrap(),
+            Some(observed)
+        );
+    }
+
+    #[test]
+    fn failed_process_or_population_reads_are_not_empty_samples() {
+        let denied = io::ErrorKind::PermissionDenied;
+        assert_eq!(
+            process_observation(Err(denied.into()), || panic!("unexpected population probe"))
+                .unwrap_err()
+                .kind(),
+            denied
+        );
+        assert_eq!(
+            process_observation(Ok(ProcessMetrics::default()), || Err(denied.into()))
+                .unwrap_err()
+                .kind(),
+            denied
+        );
+        for invalid in [
+            b"frozen 0\n".as_slice(),
+            b"populated 2\n",
+            b"populated 0\npopulated 1\n",
+            b"populated min\n",
+        ] {
+            assert_eq!(
+                process_observation(Ok(ProcessMetrics::default()), || cgroup_populated(invalid))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
 }
