@@ -21,7 +21,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 mod metrics;
-pub use metrics::UpperMetrics;
+pub use metrics::{UpperMetrics, read_upper_metrics};
 
 /// Where container root filesystems go on a node.
 pub const ROOT: &str = "/var/lib/nok/containers";

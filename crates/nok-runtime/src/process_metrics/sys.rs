@@ -48,6 +48,24 @@ pub fn read_process_metrics(
     procfs: BorrowedFd<'_>,
     membership: &Path,
 ) -> io::Result<ProcessMetrics> {
+    read_process_metrics_until(
+        cgroup,
+        cgroup_root,
+        procfs,
+        membership,
+        Instant::now() + SAMPLE_TIME,
+    )
+}
+
+/// Samples the same verified subtree as [read_process_metrics], stopping
+/// between operations at the earlier of the caller's deadline and local limit.
+pub fn read_process_metrics_until(
+    cgroup: BorrowedFd<'_>,
+    cgroup_root: BorrowedFd<'_>,
+    procfs: BorrowedFd<'_>,
+    membership: &Path,
+    deadline: Instant,
+) -> io::Result<ProcessMetrics> {
     if !parse::cgroup_path(membership.as_os_str().as_bytes()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -58,12 +76,13 @@ pub fn read_process_metrics(
         procfs,
         cgroup_root,
         budget: Budget {
-            deadline: Instant::now() + SAMPLE_TIME,
+            deadline: deadline.min(Instant::now() + SAMPLE_TIME),
             entries: MAX_ENTRIES,
         },
         seen: HashSet::new(),
         counts: ProcessMetrics::default(),
     };
+    sample.budget.check()?;
     if fstatfs(cgroup_root)?.f_type != CGROUP2_MAGIC || fstatfs(procfs)?.f_type != PROC_SUPER_MAGIC
     {
         return Err(invalid("expected host cgroup v2 and procfs directories"));
@@ -460,6 +479,23 @@ mod tests {
         let pidfd = pidfd_open(pid, PidfdFlags::empty()).unwrap();
         assert!(child.wait().unwrap().success());
         assert!(exited(pidfd.as_fd()).unwrap());
+    }
+
+    #[test]
+    fn rejects_expired_request_before_opening_cgroup_files() {
+        let fd = open(".", DIRECTORY | OFlags::CLOEXEC, Mode::empty()).unwrap();
+        assert_eq!(
+            read_process_metrics_until(
+                fd.as_fd(),
+                fd.as_fd(),
+                fd.as_fd(),
+                Path::new("/nok/container"),
+                Instant::now(),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 
     #[test]

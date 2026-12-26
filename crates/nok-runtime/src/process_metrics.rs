@@ -12,7 +12,7 @@ pub struct ProcessMetrics {
 #[cfg(target_os = "linux")]
 mod sys;
 #[cfg(target_os = "linux")]
-pub use sys::read_process_metrics;
+pub use sys::{read_process_metrics, read_process_metrics_until};
 
 #[cfg(any(target_os = "linux", test))]
 mod parse {
