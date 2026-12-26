@@ -257,6 +257,7 @@ fn boot(
         serial_log: Some(log.clone()),
         forward: None,
         // Only the round that grows the disk reboots by itself.
+        ipv4_only: false,
         reboot: kind == Kind::Grown,
     });
     // QMP answers go to a file, read when a round times out.

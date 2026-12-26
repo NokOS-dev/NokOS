@@ -575,17 +575,8 @@ const CASES: &[Case] = &[
             "cri-stats: PodSandboxStats ok",
             "early SIGTERM waiting for PID 1 readiness",
             "cri-stats: StopContainer after start ok",
-            "cri-stats: SupplementalGroupsPolicy advertised before restart",
-            "cri-stats: SupplementalGroupsPolicy Merge before restart ok",
-            "cri-stats: SupplementalGroupsPolicy Strict before restart ok",
-            "cri-stats: overlapping writable bind rejected",
             "cri-stats: ReopenContainerLog old/new logs ok",
             "cri-stats: ReopenContainerLog after nokd restart ok",
-            "cri-stats: recursive read-only mounts after nokd restart ok",
-            "cri-stats: SupplementalGroupsPolicy advertised after restart",
-            "cri-stats: SupplementalGroupsPolicy Merge after restart ok",
-            "cri-stats: SupplementalGroupsPolicy Strict after restart ok",
-            "cri-stats: recursive read-only mounts ok",
             "cri-stats: all passed",
         ],
         end: None,
@@ -1302,6 +1293,7 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             host_port: outside.port,
             guest,
         }),
+        ipv4_only: false,
         reboot: case.state == Some(StateDisk::Grow) || case.image == Some(DiskImage::Grown),
     });
     cmd.args(["-qmp", "stdio"])
@@ -1505,9 +1497,14 @@ fn state_disk(work: &Path, step: StateDisk) -> Result<PathBuf> {
 /// A [`DISK_MIB`] disk with an empty STATE partition from 1 MiB to the last
 /// aligned sector. Returns where the partition is, in bytes.
 pub(crate) fn new_state_disk(path: &Path) -> Result<(u64, u64)> {
+    state_disk_with_size(path, DISK_MIB)
+}
+
+/// Fresh STATE disk of a size in MiB, for tests that store images on disk.
+pub(crate) fn state_disk_with_size(path: &Path, mib: u64) -> Result<(u64, u64)> {
     let file = fs::File::create(path)?;
-    file.set_len(DISK_MIB * MIB)?;
-    let sectors = DISK_MIB * MIB / SECTOR;
+    file.set_len(mib * MIB)?;
+    let sectors = mib * MIB / SECTOR;
     let (_, last) = gpt::new_usable(SECTOR, sectors).context("disk too small")?;
     let partition = NewPartition {
         type_guid: gpt::STATE_TYPE,

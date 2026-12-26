@@ -22,6 +22,7 @@ mod test_cri;
 mod test_cri_fake;
 #[cfg(target_os = "linux")]
 mod test_cri_streaming;
+mod test_critest;
 mod test_ctr;
 mod test_images;
 mod test_net;
@@ -220,6 +221,14 @@ enum TestCmd {
     /// Serve the CRI socket of nok-cri and check it with the pinned crictl
     /// (Linux x86_64 or aarch64, no VM).
     Cri,
+    /// Run the full upstream CRI validation suite in a dedicated NokOS VM (KVM).
+    Critest {
+        #[arg(long, default_value_t = 3300)]
+        timeout_secs: u64,
+        /// Compare the pinned Linux x86_64 test inventories without starting a VM.
+        #[arg(long)]
+        inventory_only: bool,
+    },
     /// Check the enabled NRI socket and lifecycle inside an isolated KVM guest.
     Nri,
 }
@@ -295,6 +304,7 @@ fn main() -> Result<()> {
                 memory_mb,
                 serial_log: None,
                 forward: api_port.map(vm::Forward::api),
+                ipv4_only: false,
                 reboot: false,
             });
             if dry_run {
@@ -325,6 +335,16 @@ fn main() -> Result<()> {
             keep_vars,
         }),
         Cmd::Test { what: TestCmd::Cri } => test_cri::run(),
+        Cmd::Test {
+            what:
+                TestCmd::Critest {
+                    inventory_only: true,
+                    ..
+                },
+        } => test_critest::inventory(),
+        Cmd::Test {
+            what: TestCmd::Critest { timeout_secs, .. },
+        } => test_critest::run(Duration::from_secs(timeout_secs)),
         Cmd::Test { what: TestCmd::Nri } => test_nri::run(),
         Cmd::Builder {
             action: BuilderAction::Image { fuzz },
