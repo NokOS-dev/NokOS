@@ -13,6 +13,8 @@ pub mod apparmor;
 pub mod capability;
 pub mod cgroup;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod exec_sync;
 pub mod kernel;
 #[cfg(target_os = "linux")]
 mod linux;

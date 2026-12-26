@@ -297,6 +297,9 @@ pub struct SyncOutput {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
+    #[cfg(target_os = "linux")]
+    #[error("too many outstanding ExecSync requests")]
+    Busy,
     #[error("command timed out after {0:?}")]
     Timeout(Duration),
     #[error("{0}")]
@@ -304,7 +307,7 @@ pub enum SyncError {
 }
 
 /// Up to [`MAX_SYNC_OUTPUT`] bytes of `from`; the rest is read and dropped.
-async fn collect(mut from: impl AsyncRead + Unpin) -> Vec<u8> {
+pub(super) async fn collect(mut from: impl AsyncRead + Unpin) -> Vec<u8> {
     let mut kept = Vec::new();
     let mut buf = vec![0u8; BUF];
     while let Ok(n @ 1..) = from.read(&mut buf).await {
@@ -344,6 +347,14 @@ pub async fn run_sync(
         None => child.wait().await,
     };
     let status = waited.map_err(|e| SyncError::Failed(format!("wait: {e}")))?;
+    Ok(sync_output(code(status), stdout, stderr).await)
+}
+
+pub(super) async fn sync_output(
+    code: i32,
+    stdout: Option<JoinHandle<Vec<u8>>>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
+) -> SyncOutput {
     let output = |task: Option<JoinHandle<Vec<u8>>>| async move {
         let mut task = task?;
         match tokio::time::timeout(OUTPUT_GRACE, &mut task).await {
@@ -354,11 +365,11 @@ pub async fn run_sync(
             }
         }
     };
-    Ok(SyncOutput {
+    SyncOutput {
         stdout: output(stdout).await.unwrap_or_default(),
         stderr: output(stderr).await.unwrap_or_default(),
-        code: code(status),
-    })
+        code,
+    }
 }
 
 #[cfg(test)]

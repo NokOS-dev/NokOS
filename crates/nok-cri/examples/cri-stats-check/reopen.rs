@@ -6,10 +6,11 @@ use std::path::Path;
 
 use nok_cri::v1::*;
 use nok_runtime::state::{self, Store};
-use rustix::process::{Pid, Signal, getppid, kill_process};
+use rustix::process::getppid;
 use tonic::client::Grpc;
 use tonic::transport::Channel;
 
+use super::execsync_reap::Restart;
 use super::linux::{POLL, Result, connect, rpc};
 
 async fn reopen(
@@ -74,7 +75,7 @@ pub(super) async fn check(
             name: "reopen".into(),
             attempt: 0,
         }),
-        image: Some(image),
+        image: Some(image.clone()),
         command: vec!["/bin/check".into(), "payload".into(), "reopen-log".into()],
         log_path: "reopen/0.log".into(),
         ..Default::default()
@@ -140,14 +141,13 @@ pub(super) async fn check(
 
     // This checker is the child of the supervised nokd. Keep the container
     // alive across SIGKILL and let nok-init restore its pipe descriptors.
-    let parent = getppid()
-        .filter(|pid| *pid != Pid::INIT)
-        .ok_or("no nokd parent")?;
-    kill_process(parent, Signal::KILL)?;
+    let restart = Restart::prepare(client, sandbox, &image).await?;
+    let parent = restart.kill_nokd()?;
     while getppid() == Some(parent) {
         tokio::time::sleep(POLL).await;
     }
     *client = connect().await?;
+    restart.finish(client).await?;
     let recovered = store.read(&id)?.ok_or("no recovered state")?;
     if (initial.pid, initial.start_time) != (recovered.pid, recovered.start_time) {
         return Err("container process changed on nokd restart".into());

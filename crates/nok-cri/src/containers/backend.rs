@@ -40,6 +40,14 @@ pub struct State {
     pub pid: u32,
 }
 
+/// Keep the selected helper paired with the runner that speaks its protocol.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub enum ExecSyncCommand {
+    Legacy(Command),
+    Managed(Command),
+}
+
 pub trait Backend: Send + Sync + 'static {
     /// Whether this backend can apply a private recursive read-only bind.
     fn supports_recursive_read_only(&self) -> bool {
@@ -104,6 +112,13 @@ pub trait Backend: Send + Sync + 'static {
     fn exec(&self, id: &str, cmd: &[String], tty: bool) -> Result<Command, BackendError> {
         let _ = (cmd, tty);
         Err(BackendError::NotFound(id.to_owned()))
+    }
+
+    /// Selects a helper for an opted-in test VM. Backends without the private
+    /// control protocol continue using the ordinary non-TTY helper.
+    #[cfg(target_os = "linux")]
+    fn exec_sync(&self, id: &str, cmd: &[String]) -> Result<ExecSyncCommand, BackendError> {
+        self.exec(id, cmd, false).map(ExecSyncCommand::Legacy)
     }
 
     /// A writer of container `id`'s standard input (`Attach`); `None` if it

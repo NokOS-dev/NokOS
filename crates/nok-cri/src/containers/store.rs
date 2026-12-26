@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use tonic::Status;
 
+#[cfg(target_os = "linux")]
+use super::backend::ExecSyncCommand;
 use super::backend::{Backend, BackendError, State};
 use super::convert::{Context, convert, log_path, update_resources, wanted_user};
 use super::error::{ConvertError, clean_absolute};
@@ -259,13 +261,37 @@ impl Containers {
         cmd: Vec<String>,
         tty: bool,
     ) -> Result<std::process::Command, Status> {
+        let id = self.exec_target(id, &cmd)?;
+        let backend = Arc::clone(&self.backend);
+        blocking(move || backend.exec(&id, &cmd, tty).map_err(backend_status)).await
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn exec_sync_command(
+        &self,
+        id: &str,
+        cmd: Vec<String>,
+    ) -> Result<ExecSyncCommand, Status> {
+        let id = self.exec_target(id, &cmd)?;
+        let backend = Arc::clone(&self.backend);
+        blocking(move || {
+            if super::exec_sync_test::enabled() {
+                backend.exec_sync(&id, &cmd)
+            } else {
+                backend.exec(&id, &cmd, false).map(ExecSyncCommand::Legacy)
+            }
+            .map_err(backend_status)
+        })
+        .await
+    }
+
+    fn exec_target(&self, id: &str, cmd: &[String]) -> Result<String, Status> {
         let id = self.resolve(id)?;
         if cmd.is_empty() {
             return Err(Status::invalid_argument("no command"));
         }
         self.require_started(&id)?;
-        let backend = Arc::clone(&self.backend);
-        blocking(move || backend.exec(&id, &cmd, tty).map_err(backend_status)).await
+        Ok(id)
     }
 
     /// Fails unless container `id` (a full ID) was started and runs.

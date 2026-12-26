@@ -432,6 +432,15 @@ nokd 재시작 시 같은 부팅의 번들 기록과 커널 프로필을 사용�
 - **퍼징:** `spdy_frame`(아래 퍼징 표).
 - **시험:** 단위 시험(프레임·zlib·세션·토큰·Status·resize·exec·attach·portforward·HTTP), VM `runtime` 사례 `exec`·`sandbox connect`(같은 pid namespace, tty, SIGTERM, Pod 네트워크 안 연결), `cargo xtask test cri`의 crictl `exec`·`exec -i`·`exec -it`(창 크기)·`exec --sync`(시간 제한)·`attach -i`·`port-forward`(호스트 프로세스로 흉내 낸 컨테이너, root 불필요), 클러스터 smoke의 `kubectl exec`·`kubectl port-forward`.
 
+#### ExecSync 등록 전 장애 주입 (#135)
+
+`cargo xtask test vm`은 `cri-stats` 부팅에만 `execsync-preregister-fixture` 기능으로 따로 빌드한 `nokd`를 넣습니다. 이 바이너리의 Cargo 출력은 `target/xtask/test-vm/cri-stats-target`에 분리됩니다. 디스크 이미지와 다른 VM 부팅은 일반 바이너리를 사용합니다.
+
+1. 전용 fixture Pod의 init을 식별하고, 게스트에서 `/proc/<init-host-pid>/root/tmp/nok-execsync-pre-register.sock`에 Unix 스트림 리스너를 엽니다. 실제 CRI `ExecSync`의 명령은 `[/bin/check, payload, execsync-reap, pre-register-helper]`이며, `StopPodSandbox` 경합에는 `pre-register-stop`을 사용합니다.
+2. 연결 수락은 직접 자식이 OCI 보안 적용, fork, 전용 PGID 설정, 자기 pidfd 열기를 끝내고 아직 `Register`를 보내지 않았다는 표식입니다. `SO_PEERCRED`의 게스트 PID를 시작 시각, cgroup, PID namespace와 대조하고, 직접 부모가 해당 nokd의 helper인지 확인한 뒤 두 pidfd를 확보합니다. 자식은 여기서 대기하므로 helper의 pidfd에만 SIGKILL을 보내고 그 종료를 확인할 수 있습니다.
+3. 리스너는 연결에 ASCII `G` 한 바이트를 써서 자식이 기존 `Register` 절차로 들어가게 합니다. 연결 실패, EOF, 그 밖의 바이트, 3초 대기 만료에는 자식이 등록과 workload 실행 없이 끝납니다. 배리어 소켓은 어느 경우에도 함수 반환 시 닫히며, fixture가 리스너 경로를 정리합니다. CRI의 기존 등록·요청 기한도 계속 적용됩니다.
+4. 경합 사례는 `G`를 보내지 않고 연결을 유지한 채 별도 CRI 연결에서 `StopPodSandbox`를 호출합니다. 판정에는 자식의 등록 또는 EOF, 같은 pidfd로 식별한 자식의 재부모화·종료·회수, 두 RPC와 Pod 정리 결과를 각각 기록합니다. pidfd의 종료 관측만으로 회수를 판정할 수 없습니다. `Register` 없는 EOF만으로는 fork 미실행과 등록 전 자식 종료를 구별할 수 없습니다.
+
 ### 보안 기본값 (WBS 2.10)
 
 결정과 이유는 이슈 #74에 있습니다. 설정은 OCI 필드(`process.capabilities`, `process.noNewPrivileges`, `linux.seccomp`, `linux.maskedPaths`, `linux.readonlyPaths`)이고, 지원하지 않는 값은 거부합니다.

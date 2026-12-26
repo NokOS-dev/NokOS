@@ -2,14 +2,58 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::marker::PhantomData;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::rc::Rc;
 
-use rustix::fs::{Mode, OFlags};
+use rustix::fs::{Dir, Mode, OFlags, PROC_SUPER_MAGIC};
 use rustix::thread::UnshareFlags;
 
 use super::{CONFIG, ERROR, PID, init};
 use crate::config::{Config, NamespaceType};
+
+/// A one-use permission to fork from the fresh runtime-init entry point.
+pub(super) struct FreshHelper(PhantomData<Rc<()>>);
+
+impl FreshHelper {
+    fn check() -> io::Result<Self> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let task_dir = rustix::fs::open("/proc/self/task", flags, Mode::empty())?;
+        if rustix::fs::fstatfs(&task_dir)?.f_type != PROC_SUPER_MAGIC
+            || rustix::thread::gettid() != rustix::process::getpid()
+        {
+            return Err(io::Error::other(
+                "runtime-init requires the main thread and procfs",
+            ));
+        }
+        let tid = rustix::thread::gettid().as_raw_nonzero().to_string();
+        let mut found = false;
+        for entry in Dir::read_from(&task_dir)? {
+            let entry = entry?;
+            match entry.file_name().to_bytes() {
+                b"." | b".." => {}
+                name if name == tid.as_bytes() && !found => found = true,
+                _ => return Err(io::Error::other("runtime-init must have one thread")),
+            }
+        }
+        if !found {
+            return Err(io::Error::other(
+                "runtime-init thread is missing from procfs",
+            ));
+        }
+        Ok(Self(PhantomData))
+    }
+
+    pub(super) fn fork(self) -> nix::Result<nix::unistd::ForkResult> {
+        // SAFETY: this one-use token is created only in the fresh runtime-init
+        // entry, before setns, after checking its single main thread. Neither
+        // the container-init nor ExecSync preparation starts threads, executes
+        // callbacks, or carries lock guards here. Their owned descriptors are
+        // prepared with CLOEXEC, and each fork branch drops the unused ends.
+        unsafe { nix::unistd::fork() }
+    }
+}
 
 /// Runs the helper and returns its exit code: 0 once the container's init is
 /// ready, 1 after writing the reason to the `error` file.
@@ -33,7 +77,7 @@ pub fn helper_main(args: &[String]) -> i32 {
     if let [mode, rest @ ..] = args
         && mode == "exec"
     {
-        return super::exec::helper_main(rest);
+        return super::exec::helper_main(rest, FreshHelper::check);
     }
     let [dir, cgroup] = args else {
         eprintln!("usage: runtime-init <container dir> <cgroup dir> | sandbox <sandbox dir>");
@@ -54,7 +98,10 @@ pub fn helper_main(args: &[String]) -> i32 {
             return 1;
         }
     };
-    match run(Path::new(dir), &dir_fd, Path::new(cgroup)) {
+    match FreshHelper::check()
+        .map_err(|error| error.to_string())
+        .and_then(|fresh| run(Path::new(dir), &dir_fd, Path::new(cgroup), fresh))
+    {
         Ok(code) => code,
         Err(reason) => {
             let _ = write_in(&dir_fd, ERROR, reason.as_bytes());
@@ -63,7 +110,7 @@ pub fn helper_main(args: &[String]) -> i32 {
     }
 }
 
-fn run(dir: &Path, dir_fd: &OwnedFd, cgroup: &Path) -> Result<i32, String> {
+fn run(dir: &Path, dir_fd: &OwnedFd, cgroup: &Path, fresh: FreshHelper) -> Result<i32, String> {
     let json = fs::read(dir.join(CONFIG)).map_err(|e| format!("read {CONFIG}: {e}"))?;
     let config: Config =
         serde_json::from_slice(&json).map_err(|e| format!("parse {CONFIG}: {e}"))?;
@@ -100,10 +147,7 @@ fn run(dir: &Path, dir_fd: &OwnedFd, cgroup: &Path) -> Result<i32, String> {
 
     let (ready_read, ready_write) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
         .map_err(|e| format!("pipe: {e}"))?;
-    // SAFETY: this process has one thread (see `helper_main`), so the child
-    // may allocate and run any code. It is the first process of the new PID
-    // namespace.
-    match unsafe { nix::unistd::fork() }.map_err(|e| format!("fork: {e}"))? {
+    match fresh.fork().map_err(|e| format!("fork: {e}"))? {
         nix::unistd::ForkResult::Child => {
             drop(ready_read);
             init::run(dir, &config, ready_write)

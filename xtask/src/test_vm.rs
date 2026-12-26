@@ -564,11 +564,18 @@ const CASES: &[Case] = &[
             "cri-stats: PodSandboxStats ok",
             "early SIGTERM waiting for PID 1 readiness",
             "cri-stats: StopContainer after start ok",
+            "cri-stats: ExecSync normal reaped and pod removed",
+            "cri-stats: ExecSync timeout reaped and pod removed",
+            "cri-stats: ExecSync cancel left concurrent peer intact",
+            "cri-stats: ExecSync cancel reaped and pod removed",
+            "cri-stats: ExecSync helper reaped and pod removed",
+            "cri-stats: ExecSync pre-register-helper reaped and pod removed",
             "cri-stats: SupplementalGroupsPolicy advertised before restart",
             "cri-stats: SupplementalGroupsPolicy Merge before restart ok",
             "cri-stats: SupplementalGroupsPolicy Strict before restart ok",
             "cri-stats: overlapping writable bind rejected",
             "cri-stats: ReopenContainerLog old/new logs ok",
+            "cri-stats: ExecSync restart reaped and pod removed",
             "cri-stats: ReopenContainerLog after nokd restart ok",
             "cri-stats: recursive read-only mounts after nokd restart ok",
             "cri-stats: SupplementalGroupsPolicy advertised after restart",
@@ -1066,11 +1073,6 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
             0o755,
             read(&examples.join("cri-stats-check"))?,
         ),
-        (
-            "usr/bin/nokd-real",
-            0o755,
-            read(&init.with_file_name("nokd"))?,
-        ),
         ("etc/nok-test/pki/ca.crt", 0o644, read(&pki.join("ca.crt"))?),
         (
             "etc/nok-test/pki/node.crt",
@@ -1099,6 +1101,17 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     for (path, data) in &plugins {
         files.push((path, 0o755, data.clone()));
     }
+    let cri_stats_initrd = work.join("initramfs-cri-stats.cpio");
+    let fixture_nokd = build_cri_stats_nokd(&work)?;
+    let common_files = files.len();
+    files.push(("usr/bin/nokd-real", 0o755, read(&fixture_nokd)?));
+    fs::write(&cri_stats_initrd, initramfs(&files)?)?;
+    files.truncate(common_files);
+    files.push((
+        "usr/bin/nokd-real",
+        0o755,
+        read(&init.with_file_name("nokd"))?,
+    ));
     fs::write(&initrd, initramfs(&files)?)?;
 
     let apparmor_initrd = work.join("initramfs-apparmor.cpio");
@@ -1137,6 +1150,7 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     let files = Files {
         kernel: &kernel,
         initrd: &initrd,
+        cri_stats_initrd: &cri_stats_initrd,
         apparmor_initrd: &apparmor_initrd,
         work: &work,
         nokctl: &nokctl,
@@ -1170,10 +1184,34 @@ pub fn run(kernel: Option<PathBuf>, timeout: Duration) -> Result<()> {
     Ok(())
 }
 
+fn build_cri_stats_nokd(work: &Path) -> Result<PathBuf> {
+    let arch = Arch::X86_64;
+    let target_dir = work.join("cri-stats-target");
+    let mut cargo = Command::new(util::env_or("CARGO", "cargo"));
+    cargo
+        .current_dir(util::workspace_root())
+        .args([
+            "build",
+            "--release",
+            "--package",
+            "nokd",
+            "--features",
+            "nok-runtime/execsync-preregister-fixture",
+            "--target",
+            arch.musl_target(),
+            "--target-dir",
+        ])
+        .arg(&target_dir);
+    crate::cc::configure(&mut cargo, arch)?;
+    util::run(cargo)?;
+    Ok(target_dir.join(arch.musl_target()).join("release/nokd"))
+}
+
 /// What every boot uses.
 struct Files<'a> {
     kernel: &'a Path,
     initrd: &'a Path,
+    cri_stats_initrd: &'a Path,
     apparmor_initrd: &'a Path,
     work: &'a Path,
     nokctl: &'a Path,
@@ -1260,10 +1298,10 @@ fn boot(case: &Case, files: &Files<'_>, timeout: Duration) -> Result<()> {
             code: files.firmware.0,
             vars: &vars,
         }),
-        initrd: Some(if case.name == "cri-apparmor" {
-            files.apparmor_initrd
-        } else {
-            files.initrd
+        initrd: Some(match case.name {
+            "cri-stats" => files.cri_stats_initrd,
+            "cri-apparmor" => files.apparmor_initrd,
+            _ => files.initrd,
         }),
         disk: drive.as_deref(),
         config_drive: config.as_deref(),

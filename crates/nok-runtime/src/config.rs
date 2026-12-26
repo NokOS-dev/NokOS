@@ -437,6 +437,24 @@ fn clean_absolute(path: &str) -> bool {
 }
 
 impl Config {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn exec_sync_test_eligible(&self) -> bool {
+        // CRI omits seccomp for privileged containers. A PID namespace
+        // joined by path or omitted altogether is not a dedicated one.
+        self.linux.seccomp.is_some()
+            && self
+                .linux
+                .namespaces
+                .iter()
+                .any(|ns| ns.typ == NamespaceType::Pid && ns.path.is_none())
+            && self.process.capabilities.as_ref().is_none_or(|caps| {
+                [&caps.effective, &caps.permitted, &caps.bounding]
+                    .into_iter()
+                    .flatten()
+                    .all(|cap| cap != "CAP_SYS_PTRACE")
+            })
+    }
+
     /// Checks everything that can be checked without the machine.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let major = self.oci_version.split('.').next();
@@ -814,6 +832,39 @@ mod tests {
                 masked_paths: masked_paths(2),
                 readonly_paths: DEFAULT_READONLY_PATHS.map(str::to_owned).to_vec(),
             },
+        }
+    }
+
+    #[test]
+    fn managed_exec_sync_test_excludes_unfiltered_shared_pid_and_ptrace() {
+        let allowed = config();
+        assert!(allowed.exec_sync_test_eligible());
+
+        let mut unfiltered = allowed.clone();
+        unfiltered.linux.seccomp = None;
+        assert!(!unfiltered.exec_sync_test_eligible());
+
+        let mut joined = allowed.clone();
+        let pid_ns = joined
+            .linux
+            .namespaces
+            .iter_mut()
+            .find(|ns| ns.typ == NamespaceType::Pid)
+            .unwrap();
+        pid_ns.path = Some("/run/nok/pod/pid".to_owned());
+        assert!(!joined.exec_sync_test_eligible());
+        joined
+            .linux
+            .namespaces
+            .retain(|ns| ns.typ != NamespaceType::Pid);
+        assert!(!joined.exec_sync_test_eligible());
+
+        for name in ["effective", "permitted", "bounding"] {
+            let mut ptrace = allowed.clone();
+            ptrace.process.capabilities = Some(
+                serde_json::from_value(serde_json::json!({ (name): ["CAP_SYS_PTRACE"] })).unwrap(),
+            );
+            assert!(!ptrace.exec_sync_test_eligible(), "{name}");
         }
     }
 

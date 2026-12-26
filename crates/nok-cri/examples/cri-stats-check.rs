@@ -12,6 +12,10 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/execsync_reap.rs"]
+mod execsync_reap;
+
+#[cfg(target_os = "linux")]
 #[path = "cri-stats-check/groups.rs"]
 mod groups;
 
@@ -168,6 +172,7 @@ mod linux {
             .await?;
             super::stop_start::check(&mut client, &pod.pod_sandbox_id, &sandbox, image.clone())
                 .await?;
+            super::execsync_reap::check(&mut client, &sandbox, &image).await?;
             let groups =
                 super::groups::start(&mut client, &pod.pod_sandbox_id, &sandbox, &image).await?;
             let mounts =
