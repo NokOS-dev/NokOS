@@ -92,7 +92,30 @@ enum Source {
 
 /// Builds `rootfs.erofs` and its manifest in `out` from binaries already built.
 pub fn make(arch: Arch, out: &Path) -> Result<()> {
+    make_with_kubelet_launcher(arch, out, None)
+}
+
+/// Builds a cluster-test rootfs with the original kubelet behind a test launcher.
+pub(crate) fn make_with_kubelet_launcher(
+    arch: Arch,
+    out: &Path,
+    launcher: Option<&Path>,
+) -> Result<()> {
     let mut entries = entries(arch, &kernel::licenses(&out.join("linux-licenses"))?)?;
+    if let Some(launcher) = launcher {
+        let (path, _) = entries
+            .iter_mut()
+            .find(|(path, _)| path == "usr/bin/kubelet")
+            .context("kubelet missing from cluster-test rootfs")?;
+        *path = "usr/bin/kubelet-cadvisor-real".to_owned();
+        entries.push((
+            "usr/bin/kubelet".to_owned(),
+            Entry::File {
+                from: Source::Path(launcher.to_owned()),
+                mode: 0o755,
+            },
+        ));
+    }
     if let Some(bundle) = std::env::var_os("NOK_APPARMOR_BUNDLE") {
         let bundle = PathBuf::from(bundle);
         let destination = "usr/share/nokos/apparmor";
