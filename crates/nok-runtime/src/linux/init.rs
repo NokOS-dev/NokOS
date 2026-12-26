@@ -23,6 +23,8 @@ use crate::capability;
 use crate::config::{Capabilities, Config, Mount, MountOptions, Propagation, resolve_executable};
 use crate::seccomp;
 
+mod recursive_read_only;
+
 /// Host devices bound into the container's `/dev`.
 const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
 
@@ -134,8 +136,13 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
     .map_err(|e| format!("open {}: {e}", root.display()))?;
 
     dev(&root_fd)?;
+    let mut recursive_mounts = Vec::new();
     for mount in &config.mounts {
-        mount_one(&root_fd, mount).map_err(|e| format!("mount {}: {e}", mount.destination))?;
+        if let Some(tree) =
+            mount_one(&root_fd, mount).map_err(|e| format!("mount {}: {e}", mount.destination))?
+        {
+            recursive_mounts.push((mount.destination.as_str(), tree));
+        }
     }
     // After the mounts they hide parts of (/proc, /sys).
     for path in &config.linux.masked_paths {
@@ -144,6 +151,9 @@ fn prepare(dir: &Path, config: &Config, ready: OwnedFd) -> Result<String, String
     for path in &config.linux.readonly_paths {
         read_only(&root_fd, path).map_err(|e| format!("make {path} read-only: {e}"))?;
     }
+
+    recursive_read_only::verify(&root_fd, &recursive_mounts)?;
+    drop(recursive_mounts);
 
     rustix::process::fchdir(&root_fd).map_err(|e| format!("chdir to the root: {e}"))?;
     pivot_to_cwd()?;
@@ -368,8 +378,12 @@ fn read_only(root: &OwnedFd, path: &str) -> rustix::io::Result<()> {
     )
 }
 
-fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
+fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<Option<OwnedFd>, String> {
     let o = mount.options().map_err(|e| e.to_string())?;
+    if o.recursive_read_only {
+        let source = mount.source.as_deref().ok_or("bind source missing")?;
+        return recursive_read_only::bind(root, source, &mount.destination).map(Some);
+    }
     let flags = flags(&o);
     if o.bind {
         let source = mount.source.as_deref().unwrap_or_default();
@@ -404,7 +418,7 @@ fn mount_one(root: &OwnedFd, mount: &Mount) -> Result<(), String> {
         let data = (!o.data.is_empty()).then_some(data.as_c_str());
         rustix::mount::mount(source, fd_path(&at), typ, flags, data).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The last steps before exec, in the order of ADR-004 and runc (#74):
