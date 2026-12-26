@@ -101,6 +101,21 @@ fn check_image(work: &Path, check: &[u8]) -> Result<Repository> {
         entry(&mut tar, dir, true, 0o755, b"");
     }
     entry(&mut tar, "bin/check", false, 0o755, check);
+    // The groups fixture gets 50000 from image membership and 1234 from CRI.
+    entry(
+        &mut tar,
+        "etc/passwd",
+        false,
+        0o644,
+        b"root:x:0:0:root:/tmp:/bin/check\ngroups-test:x:1000:1000:groups test:/tmp:/bin/check\n",
+    );
+    entry(
+        &mut tar,
+        "etc/group",
+        false,
+        0o644,
+        b"root:x:0:\ngroups-primary:x:1000:\ngroups-image:x:50000:groups-test\n",
+    );
     tar.extend_from_slice(&[0; 1024]);
     let layer = Blob::new(work, LAYER, tar)?;
     let config = format!(
