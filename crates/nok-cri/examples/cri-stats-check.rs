@@ -12,6 +12,10 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/block_io.rs"]
+mod block_io;
+
+#[cfg(target_os = "linux")]
 #[path = "cri-stats-check/groups.rs"]
 mod groups;
 
@@ -446,6 +450,8 @@ mod linux {
         super::metrics::check(&cgroup, before, &stats, &sandbox)?;
         super::metrics::check_processes(&cgroup, &stats, &sandbox).await?;
         super::metrics::check_filesystem(client, &stats, &sandbox).await?;
+        let identity = super::metrics::labels(&stats, &sandbox)?;
+        super::block_io::check(client, identity, &cgroup).await?;
         super::metrics::check_network()?;
 
         let filter = ContainerStatsFilter {

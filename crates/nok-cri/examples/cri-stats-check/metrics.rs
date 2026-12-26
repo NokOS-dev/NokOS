@@ -184,7 +184,7 @@ pub(super) fn check(
     Ok(())
 }
 
-fn labels<'a>(
+pub(super) fn labels<'a>(
     legacy: &'a ContainerStats,
     sandbox: &'a PodSandboxConfig,
 ) -> Result<ContainerLabels<'a>> {
