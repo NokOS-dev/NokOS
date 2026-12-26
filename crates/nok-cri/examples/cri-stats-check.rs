@@ -20,6 +20,10 @@ mod groups;
 mod reopen;
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/rro.rs"]
+mod rro;
+
+#[cfg(target_os = "linux")]
 #[path = "cri-stats-check/stop_start.rs"]
 mod stop_start;
 
@@ -164,6 +168,7 @@ mod linux {
             .await?;
             super::stop_start::check(&mut client, &pod.pod_sandbox_id, &sandbox, image.clone())
                 .await?;
+            super::rro::check(&mut client, &pod.pod_sandbox_id, &sandbox, &image).await?;
             let groups =
                 super::groups::start(&mut client, &pod.pod_sandbox_id, &sandbox, &image).await?;
             super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await?;

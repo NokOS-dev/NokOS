@@ -564,6 +564,7 @@ const CASES: &[Case] = &[
             "cri-stats: PodSandboxStats ok",
             "early SIGTERM waiting for PID 1 readiness",
             "cri-stats: StopContainer after start ok",
+            "cri-stats: recursive read-only mounts ok",
             "cri-stats: SupplementalGroupsPolicy advertised before restart",
             "cri-stats: SupplementalGroupsPolicy Merge before restart ok",
             "cri-stats: SupplementalGroupsPolicy Strict before restart ok",
