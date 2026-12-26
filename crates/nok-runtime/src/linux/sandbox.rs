@@ -7,6 +7,8 @@
 //! `/proc/self/ns/<kind>` onto `<dir>/ns/<kind>` and exits. The bind mounts
 //! keep the namespaces alive with no process in them.
 
+mod network_namespace;
+
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
