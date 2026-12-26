@@ -24,6 +24,8 @@
 //! the logs of nok-init, nokd and kubelet. `--worker-os ubuntu` gives Ubuntu
 //! workers instead, for comparison.
 
+mod cadvisor;
+
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -114,6 +116,9 @@ pub enum ClusterCmd {
     Smoke {
         #[arg(long, default_value_t = 10)]
         timeout_min: u64,
+        /// Also validate the smoke Pod's CRI metrics on the test-image kubelet.
+        #[arg(long)]
+        cadvisor_metrics: bool,
     },
     /// Print serial console tails and node setup logs (for CI failures).
     Logs {
@@ -230,7 +235,10 @@ pub fn run(cmd: ClusterCmd) -> Result<()> {
             cadvisor_metrics,
         ),
         ClusterCmd::Status => status(),
-        ClusterCmd::Smoke { timeout_min } => smoke(Duration::from_secs(timeout_min * 60)),
+        ClusterCmd::Smoke {
+            timeout_min,
+            cadvisor_metrics,
+        } => smoke(Duration::from_secs(timeout_min * 60), cadvisor_metrics),
         ClusterCmd::Logs { lines } => logs(lines),
         ClusterCmd::Ssh { node, cmd } => {
             let node = saved_nodes()?
@@ -839,7 +847,7 @@ fn wait_ready(nodes: &[Node], deadline: Instant) -> Result<()> {
     }
 }
 
-fn smoke(timeout: Duration) -> Result<()> {
+fn smoke(timeout: Duration, cadvisor_metrics: bool) -> Result<()> {
     let cp = control_plane()?;
     // flannel and kube-proxy run on every node, the workers included (WBS 3.10).
     let admin = "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf";
@@ -885,8 +893,13 @@ fn smoke(timeout: Duration) -> Result<()> {
             &cp,
             &format!("{kubectl} get pods -l app=server -o jsonpath='{{.items[*].spec.nodeName}}'"),
         )?;
-        server_on_worker(&placed, &saved_nodes()?)?;
-        streaming(&cp, kubectl)
+        let nodes = saved_nodes()?;
+        server_on_worker(&placed, &nodes)?;
+        streaming(&cp, kubectl)?;
+        if cadvisor_metrics {
+            cadvisor::check(&state_dir(), &nodes)?;
+        }
+        Ok(())
     });
     let _ = ssh_run(&cp, &format!("{kubectl} get pods -o wide"));
     if result.is_err() {
