@@ -310,6 +310,10 @@ impl Containers {
             .ok_or_else(|| Status::not_found(format!("container {id} not found")))
     }
 
+    pub(crate) fn supports_recursive_read_only(&self) -> bool {
+        self.backend.supports_recursive_read_only()
+    }
+
     pub async fn create(
         &self,
         sandbox_id: &str,
@@ -358,6 +362,13 @@ impl Containers {
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
         super::mounts::validate_recursive_read_only(config)
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
+        if config.mounts.iter().any(|mount| mount.recursive_read_only)
+            && !self.supports_recursive_read_only()
+        {
+            return Err(Status::failed_precondition(
+                "the active container backend does not support recursive read-only mounts",
+            ));
+        }
         let log_path = log_path(&sandbox.log_directory, &config.log_path)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
         let resolv = resolv_conf(sandbox_config.and_then(|c| c.dns_config.as_ref()))

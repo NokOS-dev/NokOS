@@ -41,6 +41,11 @@ pub struct State {
 }
 
 pub trait Backend: Send + Sync + 'static {
+    /// Whether this backend can apply a private recursive read-only bind.
+    fn supports_recursive_read_only(&self) -> bool {
+        false
+    }
+
     /// Unpacks `image` (a name or ID, as kubelet gives it) and mounts the
     /// root filesystem of container `id`. Also reads the image's
     /// `/etc/passwd` and `/etc/group`, without leaving the root.

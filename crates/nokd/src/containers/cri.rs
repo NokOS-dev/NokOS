@@ -135,6 +135,10 @@ pub(super) fn verify_apparmor(
 }
 
 impl Backend for Cri {
+    fn supports_recursive_read_only(&self) -> bool {
+        true
+    }
+
     fn apparmor(&self, profile: Profile) -> Result<Option<AppArmor>, BackendError> {
         self.1.select(profile)
     }
