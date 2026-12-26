@@ -12,6 +12,10 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "cri-stats-check/groups.rs"]
+mod groups;
+
+#[cfg(target_os = "linux")]
 #[path = "cri-stats-check/reopen.rs"]
 mod reopen;
 
@@ -160,7 +164,10 @@ mod linux {
             .await?;
             super::stop_start::check(&mut client, &pod.pod_sandbox_id, &sandbox, image.clone())
                 .await?;
-            super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await
+            let groups =
+                super::groups::start(&mut client, &pod.pod_sandbox_id, &sandbox, &image).await?;
+            super::reopen::check(&mut client, &pod.pod_sandbox_id, &sandbox, image).await?;
+            super::groups::check_recovered(&mut client, &groups).await
         }
         .await;
         let removed: std::result::Result<RemovePodSandboxResponse, _> = rpc(
