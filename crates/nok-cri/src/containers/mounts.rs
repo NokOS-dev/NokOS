@@ -114,6 +114,21 @@ fn fail(path: &str, reason: &str) -> ConvertError {
     }
 }
 
+/// Check the CRI recursive read-only flags before creating host paths.
+pub(super) fn validate_recursive_read_only(config: &ContainerConfig) -> Result<(), ConvertError> {
+    for mount in &config.mounts {
+        if mount.recursive_read_only
+            && (!mount.readonly || mount.propagation != MountPropagation::PropagationPrivate as i32)
+        {
+            return Err(fail(
+                &mount.container_path,
+                "recursive read-only requires readonly and private propagation",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Every mount of the container, parents before what is mounted on them.
 /// kubelet's mounts replace defaults at the same place.
 pub fn mounts(
@@ -129,6 +144,7 @@ pub fn mounts(
     if !config.cdi_devices.is_empty() {
         return Err(ConvertError::Unsupported("CDI devices".to_owned()));
     }
+    validate_recursive_read_only(config)?;
     let mut asked = Vec::new();
     for m in &config.mounts {
         let path = m.container_path.as_str();
@@ -143,11 +159,6 @@ pub fn mounts(
         }
         if !m.uid_mappings.is_empty() || !m.gid_mappings.is_empty() {
             return Err(ConvertError::Unsupported("ID-mapped mounts".to_owned()));
-        }
-        if m.recursive_read_only {
-            return Err(ConvertError::Unsupported(
-                "recursive read-only mounts".to_owned(),
-            ));
         }
         if !m.mount_options.is_empty() {
             return Err(ConvertError::Unsupported("mount options".to_owned()));
@@ -164,6 +175,9 @@ pub fn mounts(
         let mut options = vec!["rbind", propagation];
         if m.readonly {
             options.push("ro");
+        }
+        if m.recursive_read_only {
+            options.push("rro");
         }
         asked.push(bind(path, Path::new(&m.host_path), &options));
     }
@@ -281,10 +295,41 @@ mod tests {
     }
 
     #[test]
+    fn recursive_read_only_requires_read_only_and_private_propagation() {
+        let mut mount = cri_mount("/data", "/host");
+        mount.readonly = true;
+        mount.recursive_read_only = true;
+        let config = |mount| ContainerConfig {
+            mounts: vec![mount],
+            ..Default::default()
+        };
+        let converted = mounts(&config(mount.clone()), false, &Files::default()).unwrap();
+        let data = converted
+            .iter()
+            .find(|mount| mount.destination == "/data")
+            .unwrap();
+        assert_eq!(data.options, ["rbind", "rprivate", "ro", "rro"]);
+
+        for (readonly, propagation) in [
+            (false, MountPropagation::PropagationPrivate as i32),
+            (true, MountPropagation::PropagationHostToContainer as i32),
+            (true, MountPropagation::PropagationBidirectional as i32),
+            (true, 42),
+        ] {
+            let mut invalid = mount.clone();
+            invalid.readonly = readonly;
+            invalid.propagation = propagation;
+            assert!(matches!(
+                mounts(&config(invalid), false, &Files::default()),
+                Err(ConvertError::Mount { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn unsupported_mounts_are_refused() {
-        let cases: [fn(&mut CriMount); 5] = [
+        let cases: [fn(&mut CriMount); 4] = [
             |m| m.propagation = MountPropagation::PropagationBidirectional as i32,
-            |m| m.recursive_read_only = true,
             |m| m.container_path = "/a/../b".into(),
             |m| m.host_path = "relative".into(),
             |m| m.image = Some(Default::default()),
