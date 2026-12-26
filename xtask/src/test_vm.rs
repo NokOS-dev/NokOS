@@ -559,7 +559,9 @@ const CASES: &[Case] = &[
         messages: &[
             "cri-stats: ContainerStats ok",
             "cri-stats: cgroup files memory.swap.current=",
+            "cri-stats: live swap and CPU control metrics ok",
             "cri-stats: cgroup metrics and legacy ContainerStats ok",
+            "cri-stats: upper metrics write and delete ok",
             "cri-stats: ListPodSandboxStats ok",
             "cri-stats: UpdateContainerResources ok",
             "cri-stats: ListContainerStats ok",

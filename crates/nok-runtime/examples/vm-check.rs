@@ -1067,6 +1067,25 @@ mod linux {
                 0
             }
             "exec-inspect" => super::exec::inspect(),
+            "metrics-write" | "metrics-unlink" => {
+                const PATH: &str = "/tmp/nok-metrics-usage";
+                let result = if mode == "metrics-write" {
+                    use std::io::Write as _;
+                    fs::File::create(PATH).and_then(|mut file| {
+                        file.write_all(&[0x5a; 64 * 1024])?;
+                        file.sync_all()
+                    })
+                } else {
+                    fs::remove_file(PATH)
+                };
+                match result {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("{mode}: {error}");
+                        1
+                    }
+                }
+            }
             "rro-probe" | "ro-probe" => match probe_read_only_mounts(mode) {
                 Ok(()) => 0,
                 Err(error) => {

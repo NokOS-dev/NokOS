@@ -221,6 +221,7 @@ mod linux {
             linux: Some(LinuxContainerConfig {
                 resources: Some(LinuxContainerResources {
                     memory_limit_in_bytes: MEMORY_LIMIT as i64,
+                    memory_swap_limit_in_bytes: MEMORY_LIMIT as i64,
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -443,6 +444,7 @@ mod linux {
         }
         println!("cri-stats: ContainerStats ok");
         super::metrics::check(&cgroup, before, &stats, &sandbox)?;
+        super::metrics::check_filesystem(client, &stats, &sandbox).await?;
 
         let filter = ContainerStatsFilter {
             id: id.clone(),
