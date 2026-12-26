@@ -322,44 +322,22 @@ const FILESYSTEM: [Spec; 4] = [
     .labels(DEVICE),
 ];
 
-fn cpu_shares(weight: u64) -> Option<u64> {
-    (1..=10_000)
-        .contains(&weight)
-        .then(|| 2 + (weight - 1) * 262_142 / 9_999)
-}
-
-// These definitions pin the descriptor schema. Their providers have to be
-// implemented and verified before the catalog is offered over CRI.
-const OTHER_PROVIDERS: &[Spec] = &[
-    Spec::counter(
-        "container_blkio_device_usage_total",
-        "Cumulative cgroup block I/O bytes by device and operation.",
-    )
-    .labels(BLOCK_IO),
+const PROCESS: [Spec; 3] = [
+    Spec::gauge(
+        "container_processes",
+        "Processes in the cgroup and its descendants.",
+    ),
     Spec::gauge(
         "container_file_descriptors",
         "Open file descriptors held by processes in the cgroup.",
     ),
-    Spec::counter(
-        "container_fs_reads_bytes_total",
-        "Cumulative bytes read from a block device by the cgroup.",
-    )
-    .labels(DEVICE),
-    Spec::counter(
-        "container_fs_reads_total",
-        "Cumulative block read operations by the cgroup.",
-    )
-    .labels(DEVICE),
-    Spec::counter(
-        "container_fs_writes_bytes_total",
-        "Cumulative bytes written to a block device by the cgroup.",
-    )
-    .labels(DEVICE),
-    Spec::counter(
-        "container_fs_writes_total",
-        "Cumulative block write operations by the cgroup.",
-    )
-    .labels(DEVICE),
+    Spec::gauge(
+        "container_sockets",
+        "Open socket file descriptors held by processes in the cgroup.",
+    ),
+];
+
+const NETWORK: [Spec; 8] = [
     Spec::counter(
         "container_network_receive_bytes_total",
         "Bytes received by the sandbox interface.",
@@ -400,14 +378,42 @@ const OTHER_PROVIDERS: &[Spec] = &[
         "Packets transmitted by the sandbox interface.",
     )
     .labels(INTERFACE),
-    Spec::gauge(
-        "container_processes",
-        "Processes in the cgroup and its descendants.",
-    ),
-    Spec::gauge(
-        "container_sockets",
-        "Open socket file descriptors held by processes in the cgroup.",
-    ),
+];
+
+fn cpu_shares(weight: u64) -> Option<u64> {
+    (1..=10_000)
+        .contains(&weight)
+        .then(|| 2 + (weight - 1) * 262_142 / 9_999)
+}
+
+// These definitions pin the descriptor schema. Their providers have to be
+// implemented and verified before the catalog is offered over CRI.
+const OTHER_PROVIDERS: &[Spec] = &[
+    Spec::counter(
+        "container_blkio_device_usage_total",
+        "Cumulative cgroup block I/O bytes by device and operation.",
+    )
+    .labels(BLOCK_IO),
+    Spec::counter(
+        "container_fs_reads_bytes_total",
+        "Cumulative bytes read from a block device by the cgroup.",
+    )
+    .labels(DEVICE),
+    Spec::counter(
+        "container_fs_reads_total",
+        "Cumulative block read operations by the cgroup.",
+    )
+    .labels(DEVICE),
+    Spec::counter(
+        "container_fs_writes_bytes_total",
+        "Cumulative bytes written to a block device by the cgroup.",
+    )
+    .labels(DEVICE),
+    Spec::counter(
+        "container_fs_writes_total",
+        "Cumulative block write operations by the cgroup.",
+    )
+    .labels(DEVICE),
 ];
 
 /// The schema under development. It is not the currently supported catalog.
@@ -416,6 +422,8 @@ pub fn planned_descriptors() -> Vec<MetricDescriptor> {
         .iter()
         .map(|(spec, _)| spec.descriptor())
         .chain(FILESYSTEM.iter().map(|spec| spec.descriptor()))
+        .chain(NETWORK.iter().map(|spec| spec.descriptor()))
+        .chain(PROCESS.iter().map(|spec| spec.descriptor()))
         .chain([PAGE_FAULTS.descriptor()])
         .chain(OTHER_PROVIDERS.iter().map(|spec| spec.descriptor()))
         .collect();
@@ -489,6 +497,59 @@ pub fn filesystem_samples(
         .collect()
 }
 
+/// Converts process counts for a verified, live container cgroup.
+pub fn process_samples(
+    identity: ContainerLabels<'_>,
+    sample: &nok_runtime::process_metrics::ProcessMetrics,
+) -> [Metric; 3] {
+    let labels = [
+        identity.container,
+        identity.id,
+        identity.namespace,
+        identity.pod,
+    ];
+    let values = [sample.processes, sample.file_descriptors, sample.sockets];
+    std::array::from_fn(|index| PROCESS[index].metric(values[index], &labels))
+}
+
+/// Identity of a verified non-host network sandbox.
+#[derive(Debug, Clone, Copy)]
+pub struct PodLabels<'a> {
+    pub id: &'a str,
+    pub namespace: &'a str,
+    pub pod: &'a str,
+}
+
+/// A single direction's observed interface counters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterfaceCounters {
+    pub bytes: u64,
+    pub errors: u64,
+    pub dropped: u64,
+    pub packets: u64,
+}
+
+/// Converts counters from one interface of a Pod's own network namespace.
+pub fn network_samples(
+    pod: PodLabels<'_>,
+    interface: &str,
+    receive: InterfaceCounters,
+    transmit: InterfaceCounters,
+) -> [Metric; 8] {
+    let labels = ["", pod.id, interface, pod.namespace, pod.pod];
+    let values = [
+        receive.bytes,
+        receive.errors,
+        receive.dropped,
+        receive.packets,
+        transmit.bytes,
+        transmit.errors,
+        transmit.dropped,
+        transmit.packets,
+    ];
+    std::array::from_fn(|index| NETWORK[index].metric(values[index], &labels))
+}
+
 #[cfg(test)]
 mod tests {
     use nok_runtime::cgroup::metrics::{CpuMetrics, MemoryMetrics};
@@ -509,6 +570,44 @@ mod tests {
             assert!(!spec.label_keys.is_empty());
             assert!(spec.label_keys.windows(2).all(|pair| pair[0] < pair[1]));
         }
+    }
+
+    #[test]
+    fn network_samples_are_pod_scoped_and_keep_zero() {
+        let samples = network_samples(
+            PodLabels {
+                id: "sandbox-id",
+                namespace: "default",
+                pod: "web",
+            },
+            "eth0",
+            InterfaceCounters {
+                bytes: 64,
+                errors: 0,
+                dropped: 0,
+                packets: 1,
+            },
+            InterfaceCounters {
+                bytes: 128,
+                errors: 0,
+                dropped: 0,
+                packets: 2,
+            },
+        );
+        assert_eq!(
+            samples[0].label_values,
+            ["", "sandbox-id", "eth0", "default", "web"]
+        );
+        assert_eq!(samples[0].name, "container_network_receive_bytes_total");
+        assert_eq!(samples[0].value.unwrap().value, 64);
+        assert_eq!(samples[1].value.unwrap().value, 0);
+        assert_eq!(samples[7].name, "container_network_transmit_packets_total");
+        assert_eq!(samples[7].value.unwrap().value, 2);
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.metric_type() == MetricType::Counter)
+        );
     }
 
     #[test]
