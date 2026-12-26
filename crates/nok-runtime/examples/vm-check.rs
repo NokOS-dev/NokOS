@@ -1041,6 +1041,22 @@ mod linux {
                 0
             }
             "exec-inspect" => super::exec::inspect(),
+            "groups" => match fs::read_to_string("/proc/self/status") {
+                Ok(status) => {
+                    for line in status.lines().filter(|line| {
+                        ["Uid:", "Gid:", "Groups:"]
+                            .into_iter()
+                            .any(|field| line.starts_with(field))
+                    }) {
+                        println!("{line}");
+                    }
+                    0
+                }
+                Err(error) => {
+                    eprintln!("groups payload: {error}");
+                    1
+                }
+            },
             "apparmor-probe" | "apparmor-wait" => {
                 let label = fs::read_to_string("/proc/self/attr/apparmor/current")
                     .expect("probe AppArmor label");
@@ -1072,7 +1088,10 @@ mod linux {
                 println!("got {}", line.trim());
                 0
             }
-            "sleep" => {
+            "sleep" | "groups-init" => {
+                if mode == "groups-init" {
+                    println!("groups ready");
+                }
                 std::thread::sleep(Duration::from_secs(60));
                 0
             }
